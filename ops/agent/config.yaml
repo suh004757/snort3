@@ -1,0 +1,30 @@
+# Snort3 Ops Agent Configuration
+
+agent:
+  name: "snort3-self-healing-agent"
+  log_level: "INFO"
+  dry_run: true  # Set to false to enable real nftables enforcement
+
+snort:
+  alert_log_path: "/var/log/snort/alert_json.txt" # Adjust based on deployment
+  check_interval: 1.0 # Seconds between tailing polls
+
+policy:
+  thresholds:
+    # Example: If SID 123 appears 5 times in 60 seconds, trigger BAN_IP
+    default_limit: 5
+    window_seconds: 60
+  
+  # TTL Escalation Strategy: 10m -> 1h -> 24h
+  ttl_steps: [600, 3600, 86400]
+  
+  # Safe by Design: Never block these IPs
+  allowlist:
+    - "127.0.0.1"
+    - "192.168.1.1" # Example Gateway
+
+enforcement:
+  nftables:
+    table_name: "snort3_ops"
+    set_name: "blocked_ips"
+    chain_name: "input"
