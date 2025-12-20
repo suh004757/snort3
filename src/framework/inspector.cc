@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -26,6 +26,7 @@
 #include "main/thread_config.h"
 #include "protocols/packet.h"
 #include "stream/stream_splitter.h"
+#include "utils/util.h"
 
 namespace snort
 {
@@ -46,8 +47,6 @@ using namespace snort;
 // packet handler stuff
 //-------------------------------------------------------------------------
 
-unsigned THREAD_LOCAL Inspector::slot = 0;
-
 Inspector::Inspector()
 {
     unsigned max = ThreadConfig::get_instance_max();
@@ -58,14 +57,11 @@ Inspector::Inspector()
 
 Inspector::~Inspector()
 {
-    unsigned total = 0;
-
     for (unsigned i = 0; i < ThreadConfig::get_instance_max(); ++i )
-        total += ref_count[i];
-
-    assert(!total);
+        assert(0 == ref_count[i]);
 
     delete[] ref_count;
+    delete[] alias_name;
 }
 
 bool Inspector::is_inactive()
@@ -124,10 +120,10 @@ bool Inspector::likes(Packet* p)
 }
 
 void Inspector::add_ref()
-{ ++ref_count[slot]; }
+{ ++ref_count[get_instance_id()]; }
 
 void Inspector::rem_ref()
-{ --ref_count[slot]; }
+{ --ref_count[get_instance_id()]; }
 
 void Inspector::add_global_ref()
 { ++ref_count[0]; }
@@ -149,10 +145,16 @@ void Inspector::copy_thread_storage(Inspector* ins)
 }
 
 void Inspector::set_thread_specific_data(void* tsd)
-{ thread_specific_data->data[slot] = tsd; }
+{ thread_specific_data->data[get_instance_id()] = tsd; }
 
 void* Inspector::get_thread_specific_data() const
-{ return thread_specific_data->data[slot]; }
+{ return thread_specific_data->data[get_instance_id()]; }
+
+void Inspector::set_alias_name(const char* name)
+{
+    delete[] alias_name;
+    alias_name = snort_strdup(name);
+}
 
 static const char* InspectorTypeNames[IT_MAX] =
 {
@@ -166,6 +168,7 @@ static const char* InspectorTypeNames[IT_MAX] =
     "control",
     "probe",
     "file",
+    "probe_first",
 };
 
 const char* InspectApi::get_type(InspectorType type)

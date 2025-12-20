@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -145,7 +145,7 @@ bool FtpServer::parse_alt_max_cmd(std::istringstream& stream)
             Command c;
             c.name = std::string(elem);
             c.length = len;
-            commands.push_back(c);
+            commands.push_back(std::move(c));
             updated = true;
         }
         else
@@ -203,26 +203,26 @@ bool FtpServer::parse_cmd_validity_cmd(std::istringstream& data_stream)
     if (it == commands.end())
     {
         Command c;
-        c.name = std::string(command);
-        c.format = std::string(format);
+        c.name = std::string(std::move(command));
+        c.format = std::string(std::move(format));
         c.length = command_default_len;
-        commands.push_back(c);
+        commands.push_back(std::move(c));
         updated = true;
     }
     // command exists, but format unspecified (length likely specified)
     else if (it->format.empty())
     {
-        it->format = std::string(format);
+        it->format = std::string(std::move(format));
         updated = true;
     }
     // command && format exists, but format is different. create new command
     else if (format != it->format)
     {
         Command c;
-        c.name = std::string(command);
-        c.format = std::string(format);
+        c.name = std::string(std::move(command));
+        c.format = std::string(std::move(format));
         c.length = it->length;
-        commands.push_back(c);
+        commands.push_back(std::move(c));
         updated = true;
     }
     else
@@ -299,8 +299,8 @@ std::set<std::string> ftp_format_commands =
 
 struct FtpDefaultCmd
 {
-    std::string default_name;
-    std::set<std::string> cmd_set;
+    std::string default_name;   // cppcheck-suppress unusedStructMember
+    std::set<std::string> cmd_set;  // cppcheck-suppress unusedStructMember
 };
 
 // Use these defaults for the entries that the original config didn't provide.
@@ -530,7 +530,7 @@ bool FtpServer::convert(std::istringstream& data_stream)
     {
         table_api.open_table("cmd_validity");
 
-        for (auto c : commands)
+        for (auto& c : commands)
         {
             table_api.open_table();
             bool tmpval1 = table_api.add_option("command", c.name);
@@ -742,7 +742,10 @@ bool Telnet::convert(std::istringstream& data_stream)
             int i_val;
 
             if (data_stream >> i_val)
+            {
+                 // coverity[tainted_scalar]
                 tmpval = table_api.add_option("ayt_attack_thresh", i_val);
+            }
             else
                 tmpval = false;
         }

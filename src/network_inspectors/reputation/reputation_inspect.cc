@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -25,15 +25,12 @@
 
 #include "reputation_inspect.h"
 
-#include "detection/detect.h"
 #include "detection/detection_engine.h"
-#include "events/event_queue.h"
 #include "log/messages.h"
 #include "main/snort.h"
 #include "main/snort_config.h"
-#include "managers/inspector_manager.h"
-#include "network_inspectors/packet_tracer/packet_tracer.h"
 #include "packet_io/active.h"
+#include "packet_io/packet_tracer.h"
 #include "profiler/profiler.h"
 #include "protocols/packet.h"
 #include "pub_sub/auxiliary_ip_event.h"
@@ -348,7 +345,7 @@ static void populate_trace_data(IPdecision& decision, Packet* p, uint32_t iplist
     sfip_ntop(ip, addr, sizeof(addr));
 
     PacketTracer::daq_log("SI-IP+%" PRId64"+%s list id %u+Matched ip %s, action %s$",
-        TO_NSECS(pt_timer->get()),
+        PacketTracer::get_time(),
         (TRUSTED_SRC == decision or TRUSTED_DST == decision)?"Do_not_block":"Block",
         iplist_id, addr, to_string(decision));
 }
@@ -377,8 +374,6 @@ static void snort_reputation(const ReputationConfig& config, ReputationData& dat
         // disable all preproc analysis and detection for this packet
         DetectionEngine::disable_all(p);
         act->block_session(p, true);
-        if (p->flow)
-            p->flow->set_state(Flow::FlowState::BLOCK);
         act->set_drop_reason("reputation");
         reputationstats.blocked++;
         if (PacketTracer::is_active())
@@ -392,11 +387,14 @@ static void snort_reputation(const ReputationConfig& config, ReputationData& dat
 
     if ( p->flow and p->flow->reload_id > 0 )
     {
-        const auto& aux_ip_list =  p->flow->stash->get_aux_ip_list();
-        for ( const auto& ip : aux_ip_list )
+        const auto* aux_ip_list = p->flow->get_aux_ip_list();
+        if (aux_ip_list)
         {
-            if ( BLOCKED == snort_reputation_aux_ip(config, data, p, &ip) )
-                return;
+            for ( const auto& ip : *aux_ip_list )
+            {
+                if ( BLOCKED == snort_reputation_aux_ip(config, data, p, &ip) )
+                    return;
+            }
         }
     }
 
@@ -474,6 +472,7 @@ private:
 
 void IpRepHandler::handle(DataEvent& event, Flow*)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(reputation_perf_stats);
     Packet* p = const_cast<Packet*>(event.get_packet());
     assert(p);
@@ -481,7 +480,7 @@ void IpRepHandler::handle(DataEvent& event, Flow*)
         return;
 
     if (PacketTracer::is_daq_activated())
-        PacketTracer::pt_timer_start();
+        PacketTracer::restart_timer();
 
     ReputationData* data = static_cast<ReputationData*>(inspector.get_thread_specific_data());
     assert(data);
@@ -503,6 +502,7 @@ private:
 
 void AuxiliaryIpRepHandler::handle(DataEvent& event, Flow*)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(reputation_perf_stats);
     ReputationData* data = static_cast<ReputationData*>(inspector.get_thread_specific_data());
     assert(data);
@@ -586,7 +586,9 @@ bool Reputation::configure(SnortConfig*)
     DataBus::subscribe_network(intrinsic_pub_key, IntrinsicEventIds::AUXILIARY_IP, new AuxiliaryIpRepHandler(*this));
     DataBus::subscribe_network(intrinsic_pub_key, IntrinsicEventIds::PKT_WITHOUT_FLOW, new IpRepHandler(*this));
 
-    pub_id = DataBus::get_id(reputation_pub_key);
+    if (!pub_id)
+        pub_id = DataBus::get_id(reputation_pub_key);
+
     return true;
 }
 

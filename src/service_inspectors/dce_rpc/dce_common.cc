@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,15 +25,13 @@
 #include "dce_common.h"
 
 #include "detection/detection_engine.h"
-#include "ips_options/extract.h"
+#include "detection/extract.h"
 #include "log/messages.h"
 #include "utils/safec.h"
 
 #include "dce_context_data.h"
 #include "dce_http_proxy_module.h"
 #include "dce_http_server_module.h"
-#include "dce_smb1.h"
-#include "dce_smb_common.h"
 #include "dce_smb_utils.h"
 #include "dce_tcp.h"
 #include "dce_udp.h"
@@ -141,9 +139,14 @@ bool dce2_paf_abort(DCE2_SsnData* sd)
     return false;
 }
 
+void reset_using_rpkt()
+{
+    using_rpkt = false;
+}
+
 void DCE2_Detect(DCE2_SsnData* sd)
 {
-    if (!sd) return ;
+    if (!sd) return;
     DceContextData::set_current_ropts(sd);
     if ( using_rpkt )
     {
@@ -272,6 +275,14 @@ static void dce2_fill_rpkt_info(Packet* rpkt, Packet* p)
     rpkt->ptrs = p->ptrs;
     rpkt->flow = p->flow;
     rpkt->proto_bits = p->proto_bits;
+
+    if (p->proto_bits & PROTO_BIT__VLAN)
+    {
+        memcpy(rpkt->layers, p->layers, p->num_layers * sizeof(Layer));
+        rpkt->num_layers = p->num_layers;
+        rpkt->vlan_idx = p->vlan_idx;
+    }
+
     rpkt->packet_flags = p->packet_flags;
     rpkt->packet_flags |= PKT_PSEUDO;
     rpkt->user_inspection_policy_id = p->user_inspection_policy_id;

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -124,6 +124,7 @@ bool Dcerpc::parse_int_and_add_to_all(const std::string& opt_name, std::istrings
 
     if (stream >> val)
     {
+        // coverity[tainted_scalar]
         return add_option_to_all(opt_name, val, co_only);
     }
 

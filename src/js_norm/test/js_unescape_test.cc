@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2022-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2022-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -1396,6 +1396,16 @@ TEST_CASE("Internal limits", "[JSNormalizer]")
             "d\\d|2[0-4]\\d|25[0-4]))|(?:(?:[a-z 0-9a-z][a-z 0-9a-z_-]{0,62})?["
             "a-z 0-9a-z]\\.)+(?:[a-z a-z]{2,}\\.?))(?::\\d{2,5})?(?:[/?#]\\S*)?"
             "$/i).test(var_0001)}"
+        );
+    }
+
+    SECTION("Out of range value")
+    {
+        test_normalization(
+            "String.fromCodePoint(0xFFFFFFFFFFFF);"
+            "String.fromCharCode(0xFFFFFFFFFFFF);",
+            "'\xf7\xbf\xbf\xbf';"
+            "'\xf7\xbf\xbf\xbf';"
         );
     }
 }

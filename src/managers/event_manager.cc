@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -76,7 +76,7 @@ void EventManager::release_plugins()
 {
     s_loggers.outputs.clear();
 
-    for ( auto* p : s_outputs )
+    for ( const auto* p : s_outputs )
         delete p;
 
     s_outputs.clear();
@@ -146,9 +146,10 @@ void EventManager::add_output(OutputSet** ofn, Logger* eh)
     (*ofn)->outputs.emplace_back(eh);
 }
 
-void EventManager::copy_outputs(OutputSet* dst, OutputSet* src)
+void EventManager::copy_outputs(OutputSet* dst, const OutputSet* src)
 {
-    dst->outputs = src->outputs;
+    if (dst && src && src->outputs.size())
+        dst->outputs = src->outputs;
 }
 
 //-------------------------------------------------------------------------

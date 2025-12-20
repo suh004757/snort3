@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2019-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2019-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,7 +23,6 @@
 
 #include "framework/data_bus.h"
 #include "main/snort_config.h"
-#include "main/thread.h"
 #include "utils/stats.h"
 
 #include <CppUTest/CommandLineTestRunner.h>
@@ -35,7 +34,7 @@ using namespace snort;
 //--------------------------------------------------------------------------
 // mocks
 //--------------------------------------------------------------------------
-InspectionPolicy::InspectionPolicy(unsigned int) {}
+InspectionPolicy::InspectionPolicy(unsigned int) : framework_policy(nullptr), cloned(false) {}
 InspectionPolicy::~InspectionPolicy() = default;
 NetworkPolicy::NetworkPolicy(unsigned int, unsigned int) {}
 NetworkPolicy::~NetworkPolicy() = default;
@@ -68,6 +67,10 @@ InspectionPolicy* get_inspection_policy()
         (InspectionPolicy*)mock().getData("my_inspection_policy").getObjectPointer();
     return my_inspection_policy;
 }
+void set_network_policy(NetworkPolicy*)
+{ }
+void set_inspection_policy(InspectionPolicy*)
+{ }
 
 THREAD_LOCAL PacketCount pc;
 }
@@ -120,7 +123,7 @@ TEST_GROUP(data_bus)
 {
     InspectionPolicy my_inspection_policy;
     NetworkPolicy my_network_policy;
-    unsigned pub_id = 0;  // cppcheck-suppress variableScope
+    unsigned pub_id = 0;
 
     void setup() override
     {
@@ -139,22 +142,16 @@ TEST_GROUP(data_bus)
 
 TEST(data_bus, subscribe_global)
 {
-    UTestHandler h;
-    DataBus::subscribe_global(pub_key, DbUtIds::EVENT, &h, *snort_conf);
+    UTestHandler* h = new UTestHandler();
+    DataBus::subscribe_global(pub_key, DbUtIds::EVENT, h, *snort_conf);
 
     UTestEvent event(100);
     DataBus::publish(pub_id, DbUtIds::EVENT, event);
-    CHECK(100 == h.evt_msg);
+    CHECK(100 == h->evt_msg);
 
     UTestEvent event1(200);
     DataBus::publish(pub_id, DbUtIds::EVENT, event1);
-    CHECK(200 == h.evt_msg);
-
-    DataBus::unsubscribe_global(pub_key, DbUtIds::EVENT, &h, *snort_conf);
-
-    UTestEvent event2(300);
-    DataBus::publish(pub_id, DbUtIds::EVENT, event2);
-    CHECK(200 == h.evt_msg); // unsubscribed!
+    CHECK(200 == h->evt_msg);
 }
 
 TEST(data_bus, subscribe_network)
@@ -169,14 +166,6 @@ TEST(data_bus, subscribe_network)
     UTestEvent event1(200);
     DataBus::publish(pub_id, DbUtIds::EVENT, event1);
     CHECK(200 == h->evt_msg);
-
-    DataBus::unsubscribe_network(pub_key, DbUtIds::EVENT, h);
-
-    UTestEvent event2(300);
-    DataBus::publish(pub_id, DbUtIds::EVENT, event2);
-    CHECK(200 == h->evt_msg); // unsubscribed!
-
-    delete h;
 }
 
 TEST(data_bus, subscribe)
@@ -191,14 +180,6 @@ TEST(data_bus, subscribe)
     UTestEvent event1(200);
     DataBus::publish(pub_id, DbUtIds::EVENT, event1);
     CHECK(200 == h->evt_msg);
-
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h);
-
-    UTestEvent event2(300);
-    DataBus::publish(pub_id, DbUtIds::EVENT, event2);
-    CHECK(200 == h->evt_msg); // unsubscribed!
-
-    delete h;
 }
 
 TEST(data_bus, order1)
@@ -219,14 +200,6 @@ TEST(data_bus, order1)
     CHECK(1 == h1->seq);
     CHECK(2 == h9->seq);
     CHECK(3 == h0->seq);
-
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h0);
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h1);
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h9);
-
-    delete h0;
-    delete h1;
-    delete h9;
 }
 
 TEST(data_bus, order2)
@@ -247,14 +220,6 @@ TEST(data_bus, order2)
     CHECK(1 == h1->seq);
     CHECK(2 == h9->seq);
     CHECK(3 == h0->seq);
-
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h0);
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h1);
-    DataBus::unsubscribe(pub_key, DbUtIds::EVENT, h9);
-
-    delete h0;
-    delete h1;
-    delete h9;
 }
 
 //-------------------------------------------------------------------------

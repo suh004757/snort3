@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -61,6 +61,7 @@ struct SO_PUBLIC Parameter
         PT_INT_LIST,   // string that contains ints
         PT_ADDR_LIST,  // Snort 2 ip list in [ ]
         PT_IMPLIED,    // rule option args w/o values eg relative
+        PT_STR_LIST,   // string that contains strings
         PT_MAX
     };
     const char* name;
@@ -98,8 +99,13 @@ struct SO_PUBLIC Parameter
     // 0-based; -1 if not found; list is | delimited
     static int index(const char* list, const char* key);
 
-    // convert string to long (including 'maxN' literals)
+    // convert string to long long (including 'maxN' literals)
     static int64_t get_int(const char*);
+    static int64_t get_int(const char*, bool&);
+
+    // convert string to unsigned long long (including 'maxN' literals)
+    static uint64_t get_uint(const char*);
+    static uint64_t get_uint(const char*, bool&);
 };
 }
 #endif

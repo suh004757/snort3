@@ -13,6 +13,7 @@ add_subdirectory(imap)
 add_subdirectory(mms)
 add_subdirectory(modbus)
 add_subdirectory(netflow)
+add_subdirectory(opcua)
 add_subdirectory(pop)
 add_subdirectory(rpc_decode)
 add_subdirectory(s7commplus)
@@ -20,6 +21,7 @@ add_subdirectory(sip)
 add_subdirectory(smtp)
 add_subdirectory(ssh)
 add_subdirectory(ssl)
+add_subdirectory(tlv_pdu)
 add_subdirectory(wizard)
 
 if (STATIC_INSPECTORS)
@@ -28,7 +30,6 @@ if (STATIC_INSPECTORS)
         $<TARGET_OBJECTS:cip>
         $<TARGET_OBJECTS:dce_rpc>
         $<TARGET_OBJECTS:dnp3>
-        $<TARGET_OBJECTS:dns>
         $<TARGET_OBJECTS:ftp_telnet>
         $<TARGET_OBJECTS:gtp_inspect>
         $<TARGET_OBJECTS:iec104>
@@ -36,11 +37,14 @@ if (STATIC_INSPECTORS)
         $<TARGET_OBJECTS:mms>
         $<TARGET_OBJECTS:modbus>
         $<TARGET_OBJECTS:netflow>
+        $<TARGET_OBJECTS:opcua>
         $<TARGET_OBJECTS:pop>
         $<TARGET_OBJECTS:rpc_decode>
         $<TARGET_OBJECTS:s7commplus>
         $<TARGET_OBJECTS:smtp>
         $<TARGET_OBJECTS:ssh>
+        $<TARGET_OBJECTS:ssl>
+        $<TARGET_OBJECTS:tlv_pdu>
         $<TARGET_OBJECTS:wizard>
     )
 endif()
@@ -49,7 +53,7 @@ set(STATIC_SERVICE_INSPECTOR_PLUGINS
     $<TARGET_OBJECTS:http_inspect>
     $<TARGET_OBJECTS:http2_inspect>
     $<TARGET_OBJECTS:sip>
-    $<TARGET_OBJECTS:ssl>
+    $<TARGET_OBJECTS:dns>
     ${STATIC_INSPECTOR_OBJS}
     CACHE INTERNAL "STATIC_SERVICE_INSPECTOR_PLUGINS"
 )

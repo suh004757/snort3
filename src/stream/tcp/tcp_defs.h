@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -22,7 +22,7 @@
 #ifndef TCP_DEFS_H
 #define TCP_DEFS_H
 
-#include "main/thread.h"
+#include <cstdint>
 
 namespace snort
 {
@@ -49,46 +49,84 @@ struct Packet;
 #define PAWS_WINDOW         60
 #define PAWS_24DAYS         2073600         /* 24 days in seconds */
 
-#define STREAM_UNALIGNED       0
-#define STREAM_ALIGNED         1
-
-#define MQ_NONE    0
-#define MQ_BYTES   1
-#define MQ_SEGS    2
-
 #define STREAM_DEFAULT_MAX_SMALL_SEG_SIZE 0    /* disabled */
 #define STREAM_DEFAULT_CONSEC_SMALL_SEGS 0     /* disabled */
 
 #define SLAM_MAX 4
 
-// target-based policy types - changes to this enum require changes to stream.h::TCP_POLICIES
-enum StreamPolicy : uint8_t
+#define MAX_ZERO_WIN_PROBE_LEN 1
+#define MAX_KEEP_ALIVE_PROBE_LEN 1
+
+// The normalizer policy options FIRST thru VISTA are user configurable normalizer polices and this sequence
+// must match with the configuration strings defined by TCP_POLICIES in stream.h.  The normalizer policy types 
+// defined after VISTA are determined dynamically and assigned to a flow when appropriate, they are not configurable.
+namespace Normalizer
 {
-    OS_FIRST = 0,
-    OS_LAST,
-    OS_LINUX,
-    OS_OLD_LINUX,
-    OS_BSD,
-    OS_MACOS,
-    OS_SOLARIS,
-    OS_IRIX,
-    OS_HPUX11,
-    OS_HPUX10,
-    OS_WINDOWS,
-    OS_WINDOWS2K3,
-    OS_VISTA,
-    OS_PROXY,
-    OS_END_OF_LIST,
-    OS_DEFAULT = OS_BSD
-};
+    enum Policy : uint8_t
+    {
+        FIRST = 0,
+        LAST,
+        OS_LINUX,
+        OS_OLD_LINUX,
+        OS_BSD,
+        OS_MACOS,
+        OS_SOLARIS,
+        OS_IRIX,
+        OS_HPUX11,
+        OS_HPUX10,
+        OS_WINDOWS,
+        OS_WINDOWS2K3,
+        OS_VISTA,
+        PROXY,
+        MISSED_3WHS,
+        MAX_NORM_POLICY,
+        DEFAULT = OS_BSD
+    };
+}
 
 // increment operator...
-inline StreamPolicy& operator++(StreamPolicy& c, int)
+inline Normalizer::Policy& operator++(Normalizer::Policy& c, int)
 {
-    if ( c < StreamPolicy::OS_END_OF_LIST )
-        c = static_cast<StreamPolicy>( static_cast<int>(c) + 1 );
+    if ( c < Normalizer::Policy::MAX_NORM_POLICY )
+        c = static_cast<Normalizer::Policy>( static_cast<int>(c) + 1 );
     else
-        c = StreamPolicy::OS_END_OF_LIST;
+        c = Normalizer::Policy::MAX_NORM_POLICY;
+
+    return c;
+}
+
+// The overlap policy options FIRST thru VISTA are user configurable normalizer polices and this sequence
+// must match with the configuration strings defined by TCP_POLICIES in stream.h.  Note that the FIRST overlap
+// policy is configurable but is also the policy used for all flows when stream is configured to be in IPS mode.
+namespace Overlap
+{
+    enum Policy : uint8_t
+    {
+        FIRST = 0,
+        LAST,
+        OS_LINUX,
+        OS_OLD_LINUX,
+        OS_BSD,
+        OS_MACOS,
+        OS_SOLARIS,
+        OS_IRIX,
+        OS_HPUX11,
+        OS_HPUX10,
+        OS_WINDOWS,
+        OS_WINDOWS2K3,
+        OS_VISTA,
+        MAX_OVERLAP_POLICY,
+        DEFAULT_POLICY = OS_BSD
+    };
+}
+
+// increment operator...
+inline Overlap::Policy& operator++(Overlap::Policy& c, int)
+{
+    if ( c < Overlap::Policy::MAX_OVERLAP_POLICY )
+        c = static_cast<Overlap::Policy>( static_cast<int>(c) + 1 );
+    else
+        c = Overlap::Policy::MAX_OVERLAP_POLICY;
 
     return c;
 }

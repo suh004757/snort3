@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -386,7 +386,7 @@ void AttributeTable::parse_entry()
 
     // add this pair to the map.
     if (!id.empty() && !value.empty())
-        attr_map[id] = value;
+        attr_map[id] = std::move(value);
 }
 
 void AttributeTable::parse_map_entries()
@@ -435,7 +435,7 @@ bool AttributeTable::convert(std::istringstream& data_stream)
             data_api.failed_conversion(data_stream, error_string);
             return false;
         }
-        file = full_file;
+        file = std::move(full_file);
     }
 
     table_api.open_table("hosts");

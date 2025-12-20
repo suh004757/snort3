@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -89,7 +89,13 @@ private:
     bool use_daq_channel;
 };
 
-static constexpr uint8_t HA_MESSAGE_VERSION = 3;
+
+// Ensure to increment both versions simultaneously to maintain consistency
+#ifndef DISABLE_TENANT_ID
+static constexpr uint8_t HA_MESSAGE_VERSION = 4;
+#else
+static constexpr uint8_t HA_MESSAGE_VERSION = 5;
+#endif
 
 // define message size and content constants.
 static constexpr uint8_t KEY_SIZE_IP6 = sizeof(FlowKey);
@@ -121,10 +127,6 @@ static inline bool is_ip6_key(const FlowKey* key)
 
 FlowHAState::FlowHAState()
 {
-    state = INITIAL_STATE;
-    state |= (NEW | NEW_SESSION);
-    pending = NONE_PENDING;
-
     // Set the initial update time to now+min_session_lifetime
     packet_gettimeofday(&next_update);
     timeradd(&next_update, &min_session_lifetime, &next_update);
@@ -200,12 +202,10 @@ void FlowHAState::reset()
     init_next_update();
 }
 
-FlowHAClient::FlowHAClient(uint8_t length, bool session_client)
+FlowHAClient::FlowHAClient(uint8_t length, bool session_client) : max_length(length)
 {
     if (!ha)
         return;
-
-    max_length = length;
 
     if (session_client)
     {
@@ -222,6 +222,11 @@ FlowHAClient::FlowHAClient(uint8_t length, bool session_client)
         }
 
         index = ha->handle_counter;
+        
+        // Guard against null index which could cause a shift by a negative amount
+        if (!index)
+            return;
+
         handle = (1 << (index - 1));
         ha->client_map[index] = this;
         ha->handle_counter++;
@@ -247,7 +252,7 @@ static uint8_t write_flow_key(const Flow& flow, HAMessage& msg)
     msg.advance_cursor(sizeof(key->ip_l[3]));
     memcpy(msg.cursor, &key->ip_h[3], sizeof(key->ip_h[3]));
     msg.advance_cursor(sizeof(key->ip_h[3]));
-    memcpy(msg.cursor, ((const uint8_t*) key) + 32, KEY_SIZE_IP4 - 8);
+    memcpy(msg.cursor, (reinterpret_cast<const uint8_t*>(key)) + 32, KEY_SIZE_IP4 - 8);
     msg.advance_cursor(KEY_SIZE_IP4 - 8);
 
     return KEY_TYPE_IP4;
@@ -288,7 +293,7 @@ static uint8_t read_flow_key(HAMessage& msg, const HAMessageHeader* hdr, FlowKey
         key.ip_h[2] = htonl(0xFFFF);
         msg.advance_cursor(sizeof(key.ip_h[3]));
         /* The remainder of the key */
-        memcpy(((uint8_t*) &key) + 32, msg.cursor, KEY_SIZE_IP4 - 8);
+        memcpy((reinterpret_cast<uint8_t*>(&key)) + 32, msg.cursor, KEY_SIZE_IP4 - 8);
         msg.advance_cursor(KEY_SIZE_IP4 - 8);
 
         return KEY_SIZE_IP4;
@@ -334,7 +339,7 @@ static uint16_t calculate_update_msg_content_length(Flow& flow, bool full)
 // at the beginning of the content section.
 static void write_msg_header(const Flow& flow, HAEvent event, uint16_t content_length, HAMessage& msg)
 {
-    HAMessageHeader* hdr = (HAMessageHeader*) msg.cursor;
+    HAMessageHeader* hdr = reinterpret_cast<HAMessageHeader*>(msg.cursor);
     hdr->event = (uint8_t) event;
     hdr->version = HA_MESSAGE_VERSION;
     hdr->total_length = content_length;
@@ -344,7 +349,7 @@ static void write_msg_header(const Flow& flow, HAEvent event, uint16_t content_l
 
 static uint16_t update_msg_header_length(const HAMessage& msg)
 {
-    HAMessageHeader* hdr = (HAMessageHeader*) msg.buffer;
+    HAMessageHeader* hdr = reinterpret_cast<HAMessageHeader*>(msg.buffer);
     hdr->total_length = msg.cursor_position();
     return hdr->total_length;
 }
@@ -359,7 +364,7 @@ static void write_update_msg_client(FlowHAClient* client, Flow& flow, HAMessage&
     // Preemptively insert the client header.  If production fails, roll back the message cursor
     // to its original position.
     uint8_t* original_cursor = msg.cursor;
-    HAClientHeader* header = (HAClientHeader*) original_cursor;
+    HAClientHeader* header = reinterpret_cast<HAClientHeader*>(original_cursor);
     header->client = client->index;
     msg.advance_cursor(sizeof(HAClientHeader));
     if (!client->produce(flow, msg))
@@ -410,7 +415,7 @@ static Flow* consume_ha_update_message(HAMessage& msg, const FlowKey& key, Packe
             break;
         }
 
-        HAClientHeader* header = (HAClientHeader*) msg.cursor;
+        HAClientHeader* header = reinterpret_cast<HAClientHeader*>(msg.cursor);
         if ((header->client >= ha->handle_counter) || (ha->client_map[header->client] == nullptr))
         {
             ErrorMessage("Consuming HA Update message - invalid client index\n");
@@ -444,6 +449,7 @@ static Flow* consume_ha_update_message(HAMessage& msg, const FlowKey& key, Packe
 
     if( p && no_flow_found && flow && flow->session )
     {
+        p->flow = flow;
         flow->session->setup(p);
         flow->set_direction(p);
         flow->set_client_initiate(p);
@@ -478,7 +484,7 @@ static Flow* consume_ha_message(HAMessage& msg,
         return nullptr;
     }
 
-    const HAMessageHeader* hdr = (HAMessageHeader*) msg.cursor;
+    const HAMessageHeader* hdr = reinterpret_cast<HAMessageHeader*>(msg.cursor);
 
     if (hdr->version != HA_MESSAGE_VERSION)
     {
@@ -498,7 +504,7 @@ static Flow* consume_ha_message(HAMessage& msg,
     if (read_flow_key(msg, hdr, key) == 0)
         return nullptr;
 
-    if (packet_key and !FlowKey::is_equal(packet_key, &key, 0))
+    if (packet_key and !FlowKey::is_equal(packet_key, &key))
     {
         ha_stats.key_mismatch++;
         return nullptr;
@@ -580,11 +586,13 @@ static void send_sc_update_message(Flow& flow, SideChannel& sc)
 
     SCMessage* sc_msg = sc.alloc_transmit_message((uint32_t) (header_len + content_len));
     assert(sc_msg);
+
     HAMessage ha_msg(sc_msg->content, sc_msg->content_length);
 
-    write_msg_header(flow, HA_UPDATE_EVENT, header_len + content_len, ha_msg);
+    write_msg_header(flow, HA_UPDATE_EVENT, sc_msg->content_length, ha_msg);
     write_update_msg_content(flow, ha_msg, false);
     update_msg_header_length(ha_msg);
+
     sc.transmit_message(sc_msg);
 }
 
@@ -636,7 +644,10 @@ void HighAvailability::process_update(Flow* flow, Packet* p)
 static void send_sc_deletion_message(Flow& flow, SideChannel& sc)
 {
     const uint32_t msg_len = calculate_msg_header_length(flow);
+
     SCMessage* sc_msg = sc.alloc_transmit_message(msg_len);
+    assert(sc_msg);
+
     HAMessage ha_msg(sc_msg->content, sc_msg->content_length);
 
     // No content, only header+key

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,7 +25,6 @@
 #include "flow/flow.h"
 #include "framework/counts.h"
 #include "framework/data_bus.h"
-#include "main/thread.h"
 #include "protocols/packet.h"
 
 #include "cip_definitions.h"
@@ -44,7 +43,8 @@ enum CipDataType
     CIP_DATA_TYPE_IMPLICIT,
     CIP_DATA_TYPE_OTHER,
     CIP_DATA_TYPE_ENIP_COMMAND,
-    CIP_DATA_TYPE_MALFORMED
+    CIP_DATA_TYPE_MALFORMED,
+    CIP_DATA_TYPE_CONNECTION_SAFETY
 };
 
 struct CipEventData
@@ -95,7 +95,7 @@ public:
 
 public:
     static unsigned inspector_id;
-    CipSessionData session;
+    CipSessionData session = {};
 };
 
 CipSessionData* get_cip_session_data(const snort::Flow*);

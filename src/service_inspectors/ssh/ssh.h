@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -32,6 +32,7 @@
 
 #include "flow/flow.h"
 #include "protocols/packet.h"
+#include "ssh_types.h"
 
 // FIXIT-L move these to ssh.cc
 // Session state flags for SSHData::state_flags
@@ -86,6 +87,7 @@
 #define SSH_VERSION_UNKNOWN (0x0)
 #define SSH_VERSION_1       (0x1)
 #define SSH_VERSION_2       (0x2)
+#define NON_SSH_TRAFFIC     (0xF)
 
 // Per-session data block containing current state
 // of the SSH inspector for the session.
@@ -95,6 +97,7 @@ struct SSHData
     uint16_t num_enc_pkts;     // encrypted packets seen on this session
     uint16_t num_client_bytes; // bytes of encrypted data sent by client without a server response
     uint32_t state_flags;      // Bit vector describing the current state of the session
+    bool ssh_aborted;       // Set when the session is not a ssh traffic
 };
 
 class SshFlowData : public snort::FlowData
@@ -108,7 +111,7 @@ public:
 
 public:
     static unsigned inspector_id;
-    SSHData session;
+    SSHData session = {};
 };
 
 #define SSH_BANNER "SSH-"
@@ -122,7 +125,6 @@ public:
 #define SSH_PACKET_MAX_SIZE 35000
 #define SSH_MAX_BANNER_LEN 255
 #define SSH2_COOKIE_SIZE 16
-#define NUM_KEXINIT_LISTS 10
 #define SSH_MIN_BANNER_LEN 9 //SSH-2.0-*\n
 #define SSH1_KEYX_MIN_SIZE (4 + 8 + 1) // length + padding + message
 

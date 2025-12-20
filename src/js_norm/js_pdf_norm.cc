@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2022-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2022-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -50,6 +50,7 @@ bool PDFJSNorm::pre_proc()
     }
 
     buf_pdf_in.pubsetbuf(nullptr, 0)
+        ->pubsetbuf(state_buf, state_len)
         ->pubsetbuf(const_cast<char*>((const char*)src_ptr), src_end - src_ptr);
     pdf_out.clear();
     delete[] buf_pdf_out.take_data();
@@ -60,16 +61,19 @@ bool PDFJSNorm::pre_proc()
     {
         trace_logf(2, js_trace, TRACE_PROC, DetectionEngine::get_current_packet(),
             "pdf processing failed: %d\n", (int)r);
-        return false;
+        alive = false;
     }
 
     src_ptr = (const uint8_t*)buf_pdf_out.data();
-    src_end = src_ptr + buf_pdf_out.data_len();
 
     // script object not found
     if (!src_ptr)
+    {
+        src_end = nullptr;
         return false;
+    }
 
+    src_end = src_ptr + buf_pdf_out.data_len();
     return true;
 }
 

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,6 +21,7 @@
 #ifndef TCP_CONNECTOR_CONFIG_H
 #define TCP_CONNECTOR_CONFIG_H
 
+#include <string>
 #include <vector>
 
 #include "framework/connector.h"
@@ -29,15 +30,14 @@ class TcpConnectorConfig : public snort::ConnectorConfig
 {
 public:
     enum Setup { CALL, ANSWER };
+
     TcpConnectorConfig()
     { direction = snort::Connector::CONN_DUPLEX; async_receive = true; }
 
-    uint16_t base_port = 0;
+    std::vector<std::string> ports;
     std::string address;
     Setup setup = {};
     bool async_receive;
-
-    typedef std::vector<TcpConnectorConfig*> TcpConnectorConfigSet;
 };
 
 #endif

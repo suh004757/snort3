@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2009-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -29,7 +29,7 @@ struct Packet;
 struct SnortConfig;
 }
 struct RateFilterConfig;
-struct tSFRFConfigNode;
+class tSFRFConfigNode;
 struct OptTreeNode;
 
 RateFilterConfig* RateFilter_ConfigNew();

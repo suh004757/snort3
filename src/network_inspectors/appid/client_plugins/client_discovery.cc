@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -65,19 +65,19 @@ void ClientDiscovery::initialize(AppIdInspector& inspector)
     new TnsClientDetector(this);
     new VncClientDetector(this);
 
-    for ( auto kv : tcp_detectors )
+    for ( auto& kv : tcp_detectors )
         kv.second->initialize(inspector);
 
-    for ( auto kv : udp_detectors )
+    for ( auto& kv : udp_detectors )
         kv.second->initialize(inspector);
 }
 
 void ClientDiscovery::reload()
 {
-    for ( auto kv : tcp_detectors )
-        kv.second->reload();
-    for ( auto kv : udp_detectors )
-        kv.second->reload();
+    for ( auto& kv : tcp_detectors )
+        kv.second->do_custom_reload();
+    for ( auto& kv : udp_detectors )
+        kv.second->do_custom_reload();
 }
 
 void ClientDiscovery::finalize_client_patterns()
@@ -90,6 +90,20 @@ void ClientDiscovery::reload_client_patterns()
 {
     tcp_patterns.reload();
     udp_patterns.reload();
+}
+
+unsigned ClientDiscovery::get_pattern_count()
+{
+    return tcp_pattern_count + udp_pattern_count;
+}
+
+ClientDetector* ClientDiscovery::get_client_detector(const std::string& name) const
+{
+    auto det = tcp_detectors.find(name);
+    if (det != tcp_detectors.end())
+        return (ClientDetector*) det->second;
+
+    return nullptr;
 }
 
 /*
@@ -254,10 +268,9 @@ void ClientDiscovery::exec_client_detectors(AppIdSession& asd, Packet* p,
     {
         AppIdDiscoveryArgs disco_args(p->data, p->dsize, direction, asd, p, change_bits);
         ret = asd.client_detector->validate(disco_args);
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s %s client detector returned %s (%d)\n",
-                appidDebug->get_debug_session(), asd.client_detector->get_log_name().c_str(),
-                asd.client_detector->get_code_string((APPID_STATUS_CODE)ret), ret);
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "%s client detector returned %s (%d)\n",
+            asd.client_detector->get_log_name().c_str(),
+            asd.client_detector->get_code_string((APPID_STATUS_CODE)ret), ret);
     }
     else
     {
@@ -265,10 +278,9 @@ void ClientDiscovery::exec_client_detectors(AppIdSession& asd, Packet* p,
         {
             AppIdDiscoveryArgs disco_args(p->data, p->dsize, direction, asd, p, change_bits);
             int result = kv->second->validate(disco_args);
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s %s client candidate returned %s (%d)\n",
-                    appidDebug->get_debug_session(), kv->second->get_log_name().c_str(),
-                    kv->second->get_code_string((APPID_STATUS_CODE)result), result);
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "%s client candidate returned %s (%d)\n",
+                kv->second->get_log_name().c_str(),
+                kv->second->get_code_string((APPID_STATUS_CODE)result), result);
 
             if (result == APPID_SUCCESS)
             {
@@ -301,7 +313,6 @@ bool ClientDiscovery::do_client_discovery(AppIdSession& asd, Packet* p,
 {
     bool is_discovery_done = false;
     AppInfoTableEntry* entry;
-    bool was_service = asd.is_service_detected();
     AppId tp_app_id = asd.get_tp_app_id();
 
     if (asd.client_disco_state == APPID_DISCO_STATE_NONE and
@@ -317,6 +328,13 @@ bool ClientDiscovery::do_client_discovery(AppIdSession& asd, Packet* p,
             is_discovery_done = true;
             asd.client_disco_state = APPID_DISCO_STATE_STATEFUL;
         }
+    }
+
+    if (asd.is_encrypted_oportunistic_tls_session() and asd.encrypted.client_id > 0)
+    {
+        asd.set_client_id(asd.encrypted.client_id);
+        asd.set_client_detected();
+        asd.client_disco_state = APPID_DISCO_STATE_FINISHED;
     }
 
     if (asd.client_disco_state == APPID_DISCO_STATE_STATEFUL)
@@ -360,9 +378,6 @@ bool ClientDiscovery::do_client_discovery(AppIdSession& asd, Packet* p,
             exec_client_detectors(asd, p, direction, change_bits);
         }
     }
-
-    if ( !was_service && asd.is_service_detected() )
-        asd.sync_with_snort_protocol_id(asd.get_service_id(), p);
 
     return is_discovery_done;
 }

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,7 +27,10 @@
 #include <chrono>
 
 #include "main/snort_config.h"
+#include "main/reload_tuner.h"
 #include "trace/trace.h"
+#include "latency/packet_latency.h"
+#include "latency/rule_latency.h"
 
 #include "latency_config.h"
 #include "latency_rules.h"
@@ -111,7 +114,7 @@ static const PegInfo latency_pegs[] =
 {
     { CountType::SUM, "total_packets", "total packets monitored" },
     { CountType::SUM, "total_usecs", "total usecs elapsed" },
-    { CountType::SUM, "max_usecs", "maximum usecs elapsed" },
+    { CountType::MAX, "max_usecs", "maximum usecs elapsed" },
     { CountType::SUM, "packet_timeouts", "packets that timed out" },
     { CountType::SUM, "total_rule_evals", "total rule evals monitored" },
     { CountType::SUM, "rule_eval_timeouts", "rule evals that timed out" },
@@ -171,6 +174,36 @@ static inline bool latency_set(const Value& v, RuleLatencyConfig& config)
     return true;
 }
 
+class LatencyTuner : public snort::ReloadResourceTuner
+{
+public:
+    explicit LatencyTuner(bool enable_packet, bool enable_rule)
+        : enable_packet(enable_packet), enable_rule(enable_rule)
+    {}
+    ~LatencyTuner() override = default;
+
+    const char* name() const override
+    { return "LatencyTuner"; }
+
+    bool tinit() override
+    {
+        packet_latency::set_force_enable(enable_packet);
+        rule_latency::set_force_enable(enable_rule);
+
+        return false;
+    }
+
+    bool tune_packet_context() override
+    { return true; }
+
+    bool tune_idle_context() override
+    { return true; }
+
+private:
+    bool enable_packet = false;
+    bool enable_rule = false;
+};
+
 LatencyModule::LatencyModule() : Module(s_name, s_help, s_params)
 { }
 
@@ -201,12 +234,20 @@ bool LatencyModule::set(const char* fqn, Value& v, SnortConfig* sc)
     return true;
 }
 
-bool LatencyModule::end(const char*, int, SnortConfig* sc)
+bool LatencyModule::end(const char* fqn, int, SnortConfig* sc)
 {
-    PacketLatencyConfig& config = sc->latency->packet_latency;
+    const PacketLatencyConfig& packet_config = sc->latency->packet_latency;
+    const RuleLatencyConfig& rule_config = sc->latency->rule_latency;
 
-    if (config.max_time > CLOCK_ZERO)
-        config.force_enable = true;
+    if ( packet_config.max_time > CLOCK_ZERO )
+        packet_latency::set_force_enable(true);
+
+    if ( rule_config.max_time > CLOCK_ZERO )
+        rule_latency::set_force_enable(true);
+
+    if ( strcmp(fqn, "latency") == 0 )
+        sc->register_reload_handler(new LatencyTuner(packet_latency::force_enabled(), 
+            rule_latency::force_enabled()));
 
     return true;
 }
@@ -222,3 +263,18 @@ const PegInfo* LatencyModule::get_pegs() const
 
 PegCount* LatencyModule::get_counts() const
 { return reinterpret_cast<PegCount*>(&latency_stats); }
+
+#ifdef UNIT_TEST
+
+#include "catch/snort_catch.h"
+
+#include <memory.h>
+
+TEST_CASE("Latency tuner name", "[latency_module]")
+{
+    LatencyTuner tuner(true, false);
+
+    REQUIRE(strcmp(tuner.name(), "LatencyTuner") == 0);
+}
+
+#endif

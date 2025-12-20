@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -22,13 +22,16 @@
 #endif
 
 #include "messages.h"
+#include "log_errors.h"
 
 #include <syslog.h>
 
 #include <cassert>
 #include <cstring>
 
+#include "log/batched_logger.h"
 #include "main/snort_config.h"
+#include "main/thread.h"
 #include "parser/parser.h"
 #include "time/packet_time.h"
 #include "utils/util_cstring.h"
@@ -99,7 +102,7 @@ namespace snort
 {
 void ParseWarning(WarningGroup wg, const char* format, ...)
 {
-    if ( !(SnortConfig::get_conf()->warning_flags & (1 << wg)) )
+    if ( SnortConfig::get_conf() and !(SnortConfig::get_conf()->warning_flags & (1 << wg)) )
         return;
 
     char buf[STD_BUF+1];
@@ -176,15 +179,25 @@ void ReloadError(const char* format, ...)
 
 static void WriteLogMessage(FILE* fh, bool prefer_fh, const char* format, va_list& ap)
 {
-    if ( prefer_fh or !SnortConfig::log_syslog() )
-    {
-        vfprintf(fh, format, ap);
-        return;
-    }
-    char buf[STD_BUF+1];
-    vsnprintf(buf, STD_BUF, format, ap);
-    buf[STD_BUF] = '\0';
-    syslog(LOG_DAEMON | LOG_NOTICE, "%s", buf);
+    const SnortConfig* sc = SnortConfig::get_conf();
+    
+    if ( sc && sc->use_log_buffered() )
+        {
+            bool syslog_option = ( prefer_fh or !SnortConfig::log_syslog() ) ? false : true;
+            BatchedLogger::BatchedLogManager::log(fh, syslog_option, format, ap);
+        }
+    else
+        {
+            if ( prefer_fh or !SnortConfig::log_syslog() )
+            {
+                vfprintf(fh, format, ap);
+                return;
+            }
+            char buf[STD_BUF+1];
+            vsnprintf(buf, STD_BUF, format, ap);
+            buf[STD_BUF] = '\0';
+            syslog(LOG_DAEMON | LOG_NOTICE, "%s", buf);
+        }
 }
 
 // print an info message to stdout or syslog
@@ -222,12 +235,8 @@ void LogMessage(FILE* fh, const char* format,...)
 }
 
 // print a warning message to stderr or syslog
-void WarningMessage(const char* format,...)
+void WarningMessage(const char* format, va_list& ap)
 {
-    va_list ap;
-
-    va_start(ap, format);
-
     if ( SnortConfig::log_syslog() )
     {
         char buf[STD_BUF+1];
@@ -239,17 +248,21 @@ void WarningMessage(const char* format,...)
     {
         vfprintf(stderr, format, ap);
     }
+}
+
+void WarningMessage(const char* format, ...)
+{
+    va_list ap;
+    va_start(ap, format);
+
+    WarningMessage(format, ap);
 
     va_end(ap);
 }
 
-// print a warning message to stderr or syslog
-void ErrorMessage(const char* format,...)
+// print an error message to stderr or syslog
+void ErrorMessage(const char* format, va_list& ap)
 {
-    va_list ap;
-
-    va_start(ap, format);
-
     if ( SnortConfig::log_syslog() )
     {
         char buf[STD_BUF+1];
@@ -261,6 +274,16 @@ void ErrorMessage(const char* format,...)
     {
         vfprintf(stderr, format, ap);
     }
+}
+
+void ErrorMessage(const char* format,...)
+{
+    va_list ap;
+
+    va_start(ap, format);
+
+    ErrorMessage(format, ap);
+
     va_end(ap);
 }
 

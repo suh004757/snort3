@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -24,6 +24,8 @@
 #endif
 
 #include "detector_dns.h"
+
+#include "flow/stream_flow.h"
 
 #include "appid_config.h"
 #include "appid_dns_session.h"
@@ -131,14 +133,82 @@ struct DNSAnswerData
 enum DNSState
 {
     DNS_STATE_QUERY,
-    DNS_STATE_RESPONSE
+    DNS_STATE_RESPONSE,
+    DNS_STATE_MULTI_QUERY
 };
 
-struct ServiceDNSData
+class ServiceDNSData : public AppIdFlowData
 {
-    DNSState state;
-    uint16_t id;
+public:
+    ServiceDNSData() = default;
+    ~ServiceDNSData() override;
+    void save_dns_cache(uint16_t size, const uint8_t* data);
+    void free_dns_cache();
+
+    DNSState state = DNS_STATE_QUERY;
+    uint8_t* cached_data = nullptr;
+    uint16_t cached_len = 0;
+    uint16_t id = 0;
 };
+
+void ServiceDNSData::save_dns_cache(uint16_t size, const uint8_t* data)
+{
+    if(size > 0)
+    {
+        cached_data = (uint8_t*)snort_calloc(size, sizeof(uint8_t));
+        if(cached_data)
+        {
+            memcpy(cached_data, data, size);
+        }
+        cached_len = size;
+    }
+}
+
+void ServiceDNSData::free_dns_cache()
+{
+    if(cached_data)
+    {
+        snort_free(cached_data);
+        cached_data = nullptr;
+    }
+
+    cached_len = 0;
+}
+
+ServiceDNSData::~ServiceDNSData()
+{
+    free_dns_cache();
+}
+
+class ServiceDNSDoQData : public AppIdFlowData
+{
+public:
+    ServiceDNSDoQData() = default;
+    ~ServiceDNSDoQData() override;
+
+    std::unordered_map<int64_t, ServiceDNSData*> service_dns_data;
+    ServiceDNSData* get_stream_dns_data(int64_t stream_id)
+    {
+        auto it = service_dns_data.find(stream_id);
+        if (it != service_dns_data.end())
+            return it->second;
+        else
+            return nullptr;
+    }
+    ServiceDNSData* create_stream_dns_data(int64_t stream_id)
+    {
+        ServiceDNSData* dns_data = new ServiceDNSData();
+        service_dns_data[stream_id] = dns_data;
+        return dns_data;
+    }
+};
+
+ServiceDNSDoQData::~ServiceDNSDoQData()
+{
+    for (auto& it: service_dns_data)
+        delete it.second;
+    service_dns_data.clear();
+}
 
 DnsTcpServiceDetector::DnsTcpServiceDetector(ServiceDiscovery* sd)
 {
@@ -187,7 +257,7 @@ DnsUdpServiceDetector::DnsUdpServiceDetector(ServiceDiscovery* sd)
 
 APPID_STATUS_CODE DnsValidator::add_dns_query_info(AppIdSession& asd, uint16_t id,
     const uint8_t* host, uint8_t host_len, uint16_t host_offset, uint16_t record_type,
-    AppidChangeBits& change_bits)
+    uint16_t options_offset, AppidChangeBits& change_bits)
 {
     AppIdDnsSession* dsession = asd.get_dns_session();
     if (!dsession)
@@ -209,8 +279,9 @@ APPID_STATUS_CODE DnsValidator::add_dns_query_info(AppIdSession& asd, uint16_t i
             char* new_host = dns_parse_host(host, host_len);
             if (!new_host)
                 return APPID_NOMATCH;
-            dsession->set_host(new_host, change_bits);
+            dsession->set_host(new_host, change_bits, true);
             dsession->set_host_offset(host_offset);
+            dsession->set_options_offset(options_offset);
             snort_free(new_host);
        }
     }
@@ -243,7 +314,7 @@ APPID_STATUS_CODE DnsValidator::add_dns_response_info(AppIdSession& asd, uint16_
             char* new_host = dns_parse_host(host, host_len);
             if (!new_host)
                 return APPID_NOMATCH;
-            dsession->set_host(new_host, change_bits);
+            dsession->set_host(new_host, change_bits, false);
             dsession->set_host_offset(host_offset);
             snort_free(new_host);
         }
@@ -282,7 +353,8 @@ APPID_STATUS_CODE DnsValidator::dns_validate_label(const uint8_t* data, uint16_t
             offset += offsetof(DNSLabel, name);
             if (!lbl->len)
             {
-                len--;    // take off the extra '.' at the end
+                if (len > 0)
+                    len--;    // take off the extra '.' at the end
                 return APPID_SUCCESS;
             }
             offset += lbl->len;
@@ -322,50 +394,50 @@ int DnsValidator::dns_validate_query(const uint8_t* data, uint16_t* offset, uint
     uint16_t id, bool host_reporting, AppIdSession& asd, AppidChangeBits& change_bits)
 {
     int ret;
-    const uint8_t* host;
-    uint8_t host_len;
-    bool host_len_valid;
-    uint16_t host_offset;
+    const uint8_t* host = data + *offset;
+    uint8_t host_len = 0;
+    bool host_len_valid = false;
+    uint16_t host_offset = *offset;
 
-    host = data + *offset;
-    host_offset = *offset;
     ret = dns_validate_label(data, *offset, size, host_len, host_len_valid);
 
-    if (ret == APPID_SUCCESS)
+    if ((ret == APPID_SUCCESS) and (host_reporting))
     {
+        if ((*offset > size) || ((size - *offset) < (uint16_t)sizeof(DNSQueryFixed)))
+            return APPID_NOMATCH;
+
         const DNSQueryFixed* query = (const DNSQueryFixed*)(data + *offset);
+
         *offset += sizeof(DNSQueryFixed);
 
-        if (host_reporting)
-        {
-            uint16_t record_type = ntohs(query->QType);
+        uint16_t record_type = ntohs(query->QType);
 
-            if ((host_len == 0) || (!host_len_valid))
-            {
-                host        = nullptr;
-                host_len    = 0;
-                host_offset = 0;
-            }
-            switch (record_type)
-            {
-            case PATTERN_A_REC:
-            case PATTERN_AAAA_REC:
-            case PATTERN_CNAME_REC:
-            case PATTERN_SRV_REC:
-            case PATTERN_TXT_REC:
-            case PATTERN_MX_REC:
-            case PATTERN_SOA_REC:
-            case PATTERN_NS_REC:
-            case PATTERN_ANY_REC:
-                ret = add_dns_query_info(asd, id, host, host_len, host_offset, record_type, change_bits);
-                break;
-            case PATTERN_PTR_REC:
-                ret = add_dns_query_info(asd, id, nullptr, 0, 0, record_type, change_bits);
-                break;
-            default:
-                break;
-            }
+        if ((host_len == 0) || (!host_len_valid))
+        {
+            host        = nullptr;
+            host_len    = 0;
+            host_offset = 0;
         }
+        switch (record_type)
+        {
+        case PATTERN_A_REC:
+        case PATTERN_AAAA_REC:
+        case PATTERN_CNAME_REC:
+        case PATTERN_SRV_REC:
+        case PATTERN_TXT_REC:
+        case PATTERN_MX_REC:
+        case PATTERN_SOA_REC:
+        case PATTERN_NS_REC:
+        case PATTERN_ANY_REC:
+            ret = add_dns_query_info(asd, id, host, host_len, host_offset, record_type, *offset, change_bits);
+            break;
+        case PATTERN_PTR_REC:
+            ret = add_dns_query_info(asd, id, nullptr, 0, 0, record_type, *offset, change_bits);
+            break;
+        default:
+            break;
+        }
+    
     }
     return ret;
 }
@@ -470,6 +542,12 @@ int DnsValidator::validate_packet(const uint8_t* data, uint16_t size, const int,
 
     offset = sizeof(DNSHeader);
 
+    if (!hdr->QDCount and !hdr->QR and !hdr->ARCount)
+    {
+        // Query with no questions and cookies is invalid (RFC1035 and RFC7873)
+        return APPID_NOMATCH;
+    }
+
     if (hdr->QDCount)
     {
         count = ntohs(hdr->QDCount);
@@ -528,6 +606,27 @@ int DnsValidator::validate_packet(const uint8_t* data, uint16_t size, const int,
     return APPID_SUCCESS;
 }
 
+int DnsUdpServiceDetector::validate_doh(AppIdDiscoveryArgs& args)
+{
+    int rval;
+
+    if (!args.size)
+        return APPID_INPROCESS;
+
+    if (args.size < sizeof(DNSHeader))
+        return APPID_NOMATCH;
+
+    if ((rval = dns_validate_header(args.dir, (const DNSHeader*)args.data,
+        args.asd.get_odp_ctxt().dns_host_reporting, args.asd)) != APPID_SUCCESS)
+        return rval;
+
+    // Coverity doesn't realize that validate_packet() checks the packet data for valid values
+    // coverity[tainted_scalar]
+    rval = validate_packet(args.data, args.size, args.dir,
+        args.asd.get_odp_ctxt().dns_host_reporting, args.asd, args.change_bits);
+    return rval;
+}
+
 int DnsUdpServiceDetector::validate(AppIdDiscoveryArgs& args)
 {
     int rval;
@@ -562,6 +661,8 @@ int DnsUdpServiceDetector::validate(AppIdDiscoveryArgs& args)
             {
                 // To get here, we missed the initial query, but now we've got
                 // a response.
+                // Coverity doesn't realize that validate_packet() checks the packet data for valid values
+                // coverity[tainted_scalar]
                 rval = validate_packet(args.data, args.size, args.dir,
                     args.asd.get_odp_ctxt().dns_host_reporting, args.asd, args.change_bits);
                 if (rval == APPID_SUCCESS)
@@ -576,6 +677,8 @@ int DnsUdpServiceDetector::validate(AppIdDiscoveryArgs& args)
         goto udp_done;
     }
 
+    // Coverity doesn't realize that validate_packet() checks the packet data for valid values
+    // coverity[tainted_scalar]
     rval = validate_packet(args.data, args.size, args.dir,
         args.asd.get_odp_ctxt().dns_host_reporting, args.asd, args.change_bits);
     if ((rval == APPID_SUCCESS) && (args.dir == APP_ID_FROM_INITIATOR))
@@ -609,14 +712,18 @@ inprocess:
         return rval;
     }
 }
-
-int DnsTcpServiceDetector::validate(AppIdDiscoveryArgs& args)
+int DnsTcpServiceDetector::validate_doq(AppIdDiscoveryArgs& args)
 {
     int rval;
-
+    uint8_t* reallocated_data = nullptr;
+    const uint8_t* data = args.data;
+    uint16_t size = args.size;
+    ServiceDNSDoQData* dd_doq;
+    ServiceDNSData* dd;
     {
         if (!args.size)
             goto inprocess;
+
         if (args.size < sizeof(DNSTCPHeader))
         {
             if (args.dir == APP_ID_FROM_INITIATOR)
@@ -624,10 +731,52 @@ int DnsTcpServiceDetector::validate(AppIdDiscoveryArgs& args)
             else
                 goto fail;
         }
-        const DNSTCPHeader* hdr = (const DNSTCPHeader*)args.data;
-        const uint8_t* data = args.data + sizeof(DNSTCPHeader);
-        uint16_t size = args.size - sizeof(DNSTCPHeader);
+        if (args.asd.flow->stream_intf)
+        {
+            dd_doq = static_cast<ServiceDNSDoQData*>(data_get(args.asd));
+            if (!dd_doq)
+            {
+                dd_doq = new ServiceDNSDoQData;
+                data_add(args.asd, dd_doq);
+            }
+            int64_t stream_id;
+            args.asd.flow->stream_intf->get_stream_id(args.asd.flow, stream_id);
+            dd = dd_doq->get_stream_dns_data(stream_id);
+            if (!dd)
+                dd = dd_doq->create_stream_dns_data(stream_id);
+        }
+        else
+        {
+            dd = static_cast<ServiceDNSData*>(data_get(args.asd));
+            if (!dd)
+            {
+                dd = new ServiceDNSData;
+                data_add(args.asd, dd);
+            }
+        }
+        if (dd->cached_data and dd->cached_len and args.dir == APP_ID_FROM_INITIATOR)
+        {
+            reallocated_data = static_cast<uint8_t*>(snort_calloc(dd->cached_len + args.size, sizeof(uint8_t)));
+            memcpy(reallocated_data, dd->cached_data, dd->cached_len);
+            memcpy(reallocated_data + dd->cached_len, args.data, args.size);
+            size = dd->cached_len + args.size;
+            dd->free_dns_cache();
+            data = reallocated_data;
+        }
+
+        const DNSTCPHeader* hdr = (const DNSTCPHeader*)data;
+        data = data + sizeof(DNSTCPHeader);
+        size = size - sizeof(DNSTCPHeader);
         uint16_t tmp = ntohs(hdr->length);
+
+        if (tmp > size and args.dir == APP_ID_FROM_INITIATOR)
+        {
+            dd->save_dns_cache(args.size, args.data);
+            goto inprocess;
+        } else if (tmp > size and args.dir == APP_ID_FROM_RESPONDER) {
+            goto not_compatible;
+        }
+
         if (tmp < sizeof(DNSHeader) || dns_validate_header(args.dir, (const DNSHeader*)data,
             args.asd.get_odp_ctxt().dns_host_reporting, args.asd))
         {
@@ -637,34 +786,149 @@ int DnsTcpServiceDetector::validate(AppIdDiscoveryArgs& args)
                 goto fail;
         }
 
-        if (tmp > size)
-            goto not_compatible;
+        // Coverity doesn't realize that validate_packet() checks the packet data for valid values
+        // coverity[tainted_scalar]
         rval = validate_packet(data, size, args.dir,
             args.asd.get_odp_ctxt().dns_host_reporting, args.asd, args.change_bits);
         if (rval != APPID_SUCCESS)
             goto tcp_done;
 
-        ServiceDNSData* dd = static_cast<ServiceDNSData*>(data_get(args.asd));
-        if (!dd)
-        {
-            dd = static_cast<ServiceDNSData*>(snort_calloc(sizeof(ServiceDNSData)));
-            if (data_add(args.asd, dd, &snort_free))
-                dd->state = DNS_STATE_QUERY;
-        }
-
-        if (dd->state == DNS_STATE_QUERY)
+        if (dd->state == DNS_STATE_QUERY || dd->state == DNS_STATE_MULTI_QUERY)
         {
             if (args.dir != APP_ID_FROM_INITIATOR)
                 goto fail;
             dd->id = ((const DNSHeader*)data)->id;
+            DNSState current_state = dd->state;
             dd->state = DNS_STATE_RESPONSE;
-            goto inprocess;
+            if (current_state == DNS_STATE_QUERY)
+                goto inprocess;
+            goto success;
         }
+        else if (args.dir == APP_ID_FROM_RESPONDER && dd->id == ((const DNSHeader*)data)->id)
+            dd->state = DNS_STATE_MULTI_QUERY;
         else
+            goto fail;
+    }
+
+tcp_done:
+    switch (rval)
+    {
+    case APPID_SUCCESS:
+        goto success;
+    case APPID_INVALID_CLIENT:
+        goto not_compatible;
+    case APPID_NOMATCH:
+        goto fail;
+    case APPID_INPROCESS:
+        goto inprocess;
+    default:
+        dd->free_dns_cache();
+        return rval;
+    }
+
+success:
+    if (reallocated_data)
+        snort_free(reallocated_data);
+    args.asd.set_session_flags(APPID_SESSION_CONTINUE);
+    return APPID_SUCCESS;
+
+not_compatible:
+    if (reallocated_data)
+        snort_free(reallocated_data);
+    return APPID_NOT_COMPATIBLE;
+
+fail:
+    if (reallocated_data)
+        snort_free(reallocated_data);
+    return APPID_NOMATCH;
+
+inprocess:
+    if (reallocated_data)
+        snort_free(reallocated_data);
+    return APPID_INPROCESS;
+
+}
+
+int DnsTcpServiceDetector::validate(AppIdDiscoveryArgs& args)
+{
+    int rval;
+    uint8_t* reallocated_data = nullptr;
+    const uint8_t* data = args.data;
+    uint16_t size = args.size;
+    ServiceDNSData* dd = static_cast<ServiceDNSData*>(data_get(args.asd));
+
+    {
+        if (!args.size)
+            goto inprocess;
+
+        if (args.size < sizeof(DNSTCPHeader))
         {
-            if (args.dir != APP_ID_FROM_RESPONDER || dd->id != ((const DNSHeader*)data)->id)
+            if (args.dir == APP_ID_FROM_INITIATOR)
+                goto not_compatible;
+            else
                 goto fail;
         }
+
+        if (!dd)
+        {
+            dd = new ServiceDNSData;
+            data_add(args.asd, dd);
+        }
+
+        if (dd->cached_data and dd->cached_len and args.dir == APP_ID_FROM_INITIATOR)
+        {
+            reallocated_data = static_cast<uint8_t*>(snort_calloc(dd->cached_len + args.size, sizeof(uint8_t)));
+            memcpy(reallocated_data, dd->cached_data, dd->cached_len);
+            memcpy(reallocated_data + dd->cached_len, args.data, args.size);
+            size = dd->cached_len + args.size;
+            dd->free_dns_cache();
+            data = reallocated_data;
+        }
+
+        const DNSTCPHeader* hdr = (const DNSTCPHeader*)data;
+        data = data + sizeof(DNSTCPHeader);
+        size = size - sizeof(DNSTCPHeader);
+        uint16_t tmp = ntohs(hdr->length);
+
+        if (tmp > size and args.dir == APP_ID_FROM_INITIATOR)
+        {
+            dd->save_dns_cache(args.size, args.data);
+            goto inprocess;
+        } else if (tmp > size and args.dir == APP_ID_FROM_RESPONDER) {
+            goto not_compatible;
+        }
+
+        if (tmp < sizeof(DNSHeader) || dns_validate_header(args.dir, (const DNSHeader*)data,
+            args.asd.get_odp_ctxt().dns_host_reporting, args.asd))
+        {
+            if (args.dir == APP_ID_FROM_INITIATOR)
+                goto not_compatible;
+            else
+                goto fail;
+        }
+
+        // Coverity doesn't realize that validate_packet() checks the packet data for valid values
+        // coverity[tainted_scalar]
+        rval = validate_packet(data, size, args.dir,
+            args.asd.get_odp_ctxt().dns_host_reporting, args.asd, args.change_bits);
+        if (rval != APPID_SUCCESS)
+            goto tcp_done;
+
+        if (dd->state == DNS_STATE_QUERY || dd->state == DNS_STATE_MULTI_QUERY)
+        {
+            if (args.dir != APP_ID_FROM_INITIATOR)
+                goto fail;
+            dd->id = ((const DNSHeader*)data)->id;
+            DNSState current_state = dd->state;
+            dd->state = DNS_STATE_RESPONSE;
+            if (current_state == DNS_STATE_QUERY)
+                goto inprocess;
+            goto success;
+        }
+        else if (args.dir == APP_ID_FROM_RESPONDER && dd->id == ((const DNSHeader*)data)->id)
+            dd->state = DNS_STATE_MULTI_QUERY;
+        else
+            goto fail;
     }
 tcp_done:
     switch (rval)
@@ -678,22 +942,31 @@ tcp_done:
     case APPID_INPROCESS:
         goto inprocess;
     default:
+        dd->free_dns_cache();
         return rval;
     }
 
 success:
+    if (reallocated_data)
+        snort_free(reallocated_data);
     args.asd.set_session_flags(APPID_SESSION_CONTINUE);
     return add_service(args.change_bits, args.asd, args.pkt, args.dir, APP_ID_DNS);
 
 not_compatible:
+    if (reallocated_data)
+        snort_free(reallocated_data);
     incompatible_data(args.asd, args.pkt, args.dir);
     return APPID_NOT_COMPATIBLE;
 
 fail:
+    if (reallocated_data)
+        snort_free(reallocated_data);
     fail_service(args.asd, args.pkt, args.dir);
     return APPID_NOMATCH;
 
 inprocess:
+    if (reallocated_data)
+        snort_free(reallocated_data);
     add_app(args.asd, APP_ID_NONE, APP_ID_DNS, nullptr, args.change_bits);
     service_inprocess(args.asd, args.pkt, args.dir);
     return APPID_INPROCESS;

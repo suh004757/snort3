@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -46,8 +46,8 @@ using namespace std;
 namespace snort
 {
 AppIdApi appid_api;
-AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&) :
-        StashGenericObject(STASH_GENERIC_OBJECT_APPID) { }
+AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&)
+{ }
 AppIdSession* AppIdApi::get_appid_session(Flow const&) { return session; }
 
 Packet::Packet(bool) { }
@@ -60,6 +60,8 @@ Packet* DetectionEngine::get_current_packet()
 }
 }
 
+void appid_log(const snort::Packet*, unsigned char, char const*, ...) { }
+
 AppIdSession* AppIdSession::allocate_session(const Packet*, IpProtocol,
     AppidSessionDirection, AppIdInspector&, OdpContext&)
 {
@@ -71,7 +73,7 @@ void AppIdSession::publish_appid_event(AppidChangeBits&, const Packet&, bool, ui
     return;
 }
 
-bool SslPatternMatchers::scan_hostname(const uint8_t*, size_t, AppId&, AppId& payload)
+bool HostPatternMatchers::scan_hostname(const uint8_t*, size_t, AppId&, AppId& payload)
 {
     payload = APPID_UT_ID + 1;
     return true;
@@ -87,6 +89,8 @@ void AppIdSession::set_client_appid_data(AppId, char*, bool)
     set_client_id(APPID_UT_ID);
     return;
 }
+
+void AppIdSession::examine_ssl_metadata(AppidChangeBits&,bool) {}
 
 void ApplicationDescriptor::set_id(const Packet&, AppIdSession&, AppidSessionDirection,
     AppId, AppidChangeBits&) { }
@@ -117,7 +121,11 @@ TEST_GROUP(appid_eve_process_event_handler_tests)
     void setup() override
     {
         SfIp ip;
-        session = new AppIdSession(IpProtocol::TCP, &ip, 0, dummy_appid_inspector, stub_odp_ctxt);
+        session = new AppIdSession(IpProtocol::TCP, &ip, 0, dummy_appid_inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+        ,0
+#endif
+        );
         pkt_thread_odp_ctxt = &stub_odp_ctxt;
         appidDebug = new AppIdDebug();
         appidDebug->activate(nullptr, nullptr, false);
@@ -137,7 +145,7 @@ TEST(appid_eve_process_event_handler_tests, eve_process_event_handler)
     EveProcessEvent event(p, "firefox", 90);
     event.set_client_process_mapping(true);
     AppIdEveProcessEventHandler event_handler(dummy_appid_inspector);
-    Flow* flow = new Flow();
+    Flow* flow = new Flow;
     event_handler.handle(event, flow);
     CHECK(session->get_eve_client_app_id() == APPID_UT_ID);
     delete flow;
@@ -149,7 +157,7 @@ TEST(appid_eve_process_event_handler_tests, eve_user_agent_event_handler)
     EveProcessEvent event(p, "firefox", 90);
     event.set_user_agent("chrome");
     AppIdEveProcessEventHandler event_handler(dummy_appid_inspector);
-    Flow* flow = new Flow();
+    Flow* flow = new Flow;
     event_handler.handle(event, flow);
     CHECK(session->get_client_id() == APPID_UT_ID);
     delete flow;
@@ -161,9 +169,9 @@ TEST(appid_eve_process_event_handler_tests, eve_server_name_event_handler)
     EveProcessEvent event(p, "firefox", 90);
     event.set_server_name("www.google.com");
     AppIdEveProcessEventHandler event_handler(dummy_appid_inspector);
-    Flow* flow = new Flow();
+    Flow* flow = new Flow;
     event_handler.handle(event, flow);
-    CHECK(session->get_payload_id() == APPID_UT_ID + 1);
+    STRCMP_EQUAL(session->tsession->get_tls_sni(),"www.google.com");
     delete flow;
 }
 
@@ -175,7 +183,7 @@ TEST(appid_eve_process_event_handler_tests, eve_alpn_event_handler)
     event.set_alpn(alpn);
     event.set_quic(true);
     AppIdEveProcessEventHandler event_handler(dummy_appid_inspector);
-    Flow* flow = new Flow();
+    Flow* flow = new Flow;
     event_handler.handle(event, flow);
     CHECK(session->get_alpn_service_app_id() == APPID_UT_ID + 2);
     delete flow;
@@ -189,7 +197,7 @@ TEST(appid_eve_process_event_handler_tests, eve_unknown_alpn_event_handler)
     event.set_alpn(alpn);
     event.set_quic(true);
     AppIdEveProcessEventHandler event_handler(dummy_appid_inspector);
-    Flow* flow = new Flow();
+    Flow* flow = new Flow;
     event_handler.handle(event, flow);
     CHECK(session->get_alpn_service_app_id() == APP_ID_NONE);
     delete flow;

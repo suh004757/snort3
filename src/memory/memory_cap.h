@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -45,7 +45,14 @@ struct MemoryCounts
     PegCount reap_cycles;
     PegCount reap_attempts;
     PegCount reap_failures;
-    PegCount pruned;
+    PegCount reap_aborts;
+    PegCount reap_decrease;
+    PegCount reap_increase;
+    // reporting only
+    PegCount app_all;
+    PegCount active;
+    PegCount resident;
+    PegCount retained;
 };
 
 typedef bool (*PruneHandler)();
@@ -73,11 +80,15 @@ public:
 
     // main and packet threads
     static MemoryCounts& get_mem_stats();
+    static void update_global_stats();
 
     // main thread - shutdown
     static void update_pegs(PegCount*);
 
     static void dump_mem_stats(ControlConn*);
+    static void heap_profile_config(bool enable, uint64_t sample_rate);
+    static void dump_heap_profile(ControlConn*);
+    static void show_heap_profile_config(ControlConn*);
 #if defined(REG_TEST) || defined(UNIT_TEST)
     static void test_main_check();
 #endif

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,7 +27,6 @@
 #include "iec104_decode.h"
 
 #include "detection/detection_engine.h"
-#include "events/event_queue.h"
 #include "log/messages.h"
 #include "protocols/packet.h"
 #include "trace/trace_api.h"
@@ -46,13 +45,13 @@ using namespace snort;
 // Function to determine the APCI type of the current message based on the
 // major and (where needed) minor codes
 // returns an ApciType enum value corresponding to the determined APCI
-static uint32_t getApciType(Packet* p)
+static uint32_t getApciType(const Packet* p)
 {
     // overlay a generic apci struct over the first three bytes of the stream
     const Iec104GenericApci* apci = (const Iec104GenericApci*) p->data;
 
     // default apci type to a non-used value
-    // if this somehow makes it through it errors out in the apci type switch 
+    // if this somehow makes it through it errors out in the apci type switch
     uint32_t curApciType = IEC104_NO_APCI;
 
     // Check the APCI Major type flag
@@ -89,12 +88,12 @@ bool Iec104Decode(Packet* p, Iec104FlowData* iec104fd)
     // build the correct APCI based on the returned type
     uint32_t apciType = getApciType(p);
 
-    if (apciType > 2) 
+    if (apciType > 2)
     {
         // An APCI type cannot be determined. Message does not appear to be IEC104
         return false;
     }
-    else 
+    else
     {
         // apply the appropriate structure to the packet buffer based on the
         // earlier type determination
@@ -149,7 +148,7 @@ bool Iec104Decode(Packet* p, Iec104FlowData* iec104fd)
 
             // print out the APCI
             print_debug_information(p, "Information Transfer Format APCI\n");
-            parseIec104ApciI(apci);
+            parseIec104ApciI(apci, p->dsize);
 
             break;
         }

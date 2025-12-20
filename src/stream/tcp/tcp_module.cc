@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -22,14 +22,15 @@
 #include "config.h"
 #endif
 
-#include "tcp_module.h"
-#include "tcp_normalizer.h"
-
 #include "main/snort_config.h"
 #include "profiler/profiler_defs.h"
 #include "stream/paf.h"
+#include "stream/paf_stats.h"
 #include "trace/trace.h"
+#include "trace/trace_api.h"
 
+#include "tcp_module.h"
+#include "tcp_normalizer.h"
 #include "tcp_trace.h"
 
 using namespace snort;
@@ -41,8 +42,8 @@ using namespace snort;
 THREAD_LOCAL ProfileStats s5TcpPerfStats;
 
 THREAD_LOCAL const Trace* stream_tcp_trace = nullptr;
+THREAD_LOCAL bool stream_tcp_trace_enabled = false;
 
-#ifdef DEBUG_MSGS
 static const TraceOption stream_tcp_trace_options[] =
 {
     { "segments", TRACE_SEGMENTS, "enable stream TCP segments trace logging" },
@@ -50,7 +51,6 @@ static const TraceOption stream_tcp_trace_options[] =
 
     { nullptr, 0, nullptr }
 };
-#endif
 
 const PegInfo tcp_pegs[] =
 {
@@ -61,7 +61,10 @@ const PegInfo tcp_pegs[] =
     { CountType::SUM, "resyns", "SYN received on established session" },
     { CountType::SUM, "discards", "tcp packets discarded" },
     { CountType::SUM, "discards_skipped", "tcp packet discards skipped due to normalization disabled" },
-    { CountType::SUM, "invalid_seq_num", "tcp packets received with an invalid sequence number" },
+    { CountType::SUM, "invalid_seq_left", 
+        "tcp packets received that fall to the left of the current TCP window (spurious retransmits)" },
+    { CountType::SUM, "invalid_seq_right", 
+        "tcp packets received that fall to the right of the current TCP window" },
     { CountType::SUM, "invalid_ack", "tcp packets received with an invalid ack number" },
     { CountType::SUM, "no_flags_set", "tcp packets received with no TCP flags set" },
     { CountType::SUM, "events", "events generated" },
@@ -96,7 +99,13 @@ const PegInfo tcp_pegs[] =
     { CountType::NOW, "closing", "number of sessions currently closing" },
     { CountType::SUM, "syns", "number of syn packets" },
     { CountType::SUM, "syn_acks", "number of syn-ack packets" },
-    { CountType::SUM, "resets", "number of reset packets" },
+    { CountType::SUM, "rsts", "number of rst packets" },
+    { CountType::SUM, "rsts_ok_rfc793", "number of valid rst packets per RFC 793" },
+    { CountType::SUM, "rsts_ok_rfc5961", "number of valid rst packets per RFC 5961" },
+    { CountType::SUM, "rsts_in_window", "number of rst packets in window per RFC 5961" },
+    { CountType::SUM, "rsts_bad_seq", "number of invalid rst packets, seq out of window" },
+    { CountType::SUM, "rsts_ack_ok", "number of valid rst packets good ack (RST in syn sent)" },
+    { CountType::SUM, "rsts_ack_bad", "number of invalid rst packets bad ack (RST in syn sent)" },
     { CountType::SUM, "fins", "number of fin packets" },
     { CountType::SUM, "meta_acks", "number of meta acks processed" },
     { CountType::SUM, "packets_held", "number of packets held" },
@@ -112,9 +121,18 @@ const PegInfo tcp_pegs[] =
     { CountType::SUM, "partial_flush_bytes", "partial flush total bytes" },
     { CountType::SUM, "inspector_fallbacks", "count of fallbacks from assigned service inspector" },
     { CountType::SUM, "partial_fallbacks", "count of fallbacks from assigned service stream splitter" },
+    { CountType::SUM, "splitter_restarts", "count of splitter restarts from skipping seglist holes" },
     { CountType::MAX, "max_segs", "maximum number of segments queued in any flow" },
     { CountType::MAX, "max_bytes", "maximum number of bytes queued in any flow" },
     { CountType::SUM, "zero_len_tcp_opt", "number of zero length tcp options" },
+    { CountType::SUM, "zero_win_probes", "number of tcp zero window probes" },
+    { CountType::SUM, "keep_alive_probes", "number of tcp keep-alive probes" },
+    { CountType::SUM, "proxy_mode_flows", "number of flows set to proxy normalization policy" },
+    { CountType::SUM, "full_retransmits", "number of fully retransmitted segments" },
+    { CountType::SUM, "flush_on_asymmetric_flow", "number of flushes on asymmetric flows" },
+    { CountType::SUM, "asymmetric_flows", "number of completed flows having one-way traffic only" },
+    { CountType::SUM, "max_bytes_exceeded_hole", "number of times max bytes were exceeded due to a hole" },
+    { CountType::SUM, "max_segs_exceeded_hole", "number of times max segs were exceeded due to a hole" },
     { CountType::END, nullptr, nullptr }
 };
 
@@ -128,8 +146,6 @@ THREAD_LOCAL TcpStats tcpStats;
     "data sent on stream not accepting data"
 #define STREAM_TCP_BAD_TIMESTAMP_STR \
     "TCP timestamp is outside of PAWS window"
-#define STREAM_TCP_BAD_SEGMENT_STR \
-    "bad segment, adjusted size <= 0 (deprecated)"
 #define STREAM_TCP_WINDOW_TOO_LARGE_STR \
     "window size (after scaling) larger than policy allows"
 #define STREAM_TCP_EXCESSIVE_TCP_OVERLAPS_STR \
@@ -160,6 +176,10 @@ THREAD_LOCAL TcpStats tcpStats;
     "TCP window closed before receiving data"
 #define STREAM_TCP_NO_3WHS_STR \
     "TCP session without 3-way handshake"
+#define STREAM_TCP_MAX_QUEUED_BYTES_STR \
+    "TCP max queued reassembly bytes exceeded threshold"
+#define STREAM_TCP_MAX_QUEUED_SEGS_STR \
+    "TCP max queued reassembly segments exceeded threshold"
 
 static const Parameter stream_tcp_small_params[] =
 {
@@ -179,6 +199,9 @@ static const Parameter stream_queue_limit_params[] =
 
     { "max_segments", Parameter::PT_INT, "0:max32", "3072",
       "don't queue more than given segments per session and direction, 0 = unlimited" },
+
+    { "asymmetric_ids_flush_threshold", Parameter::PT_INT, "1:max31", "3145728",
+      "max bytes queued on asymmetric flow before flush in IDS mode" },
 
     { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
 };
@@ -207,7 +230,7 @@ static const Parameter s_params[] =
       "queue data for reassembly before traffic is seen in both directions" },
 
     { "require_3whs", Parameter::PT_INT, "-1:max31", "-1",
-      "don't track midstream sessions after given seconds from start up; -1 tracks all" },
+      "deprecated: use stream.require_3whs instead" },
 
     { "show_rebuilt_packets", Parameter::PT_BOOL, nullptr, "false",
       "enable cmg like output of reassembled packets" },
@@ -224,6 +247,12 @@ static const Parameter s_params[] =
     { "track_only", Parameter::PT_BOOL, nullptr, "false",
       "disable reassembly if true" },
 
+    { "embryonic_timeout", Parameter::PT_INT, "1:max31", "30",
+      "Non-established connection timeout" },
+
+    { "idle_timeout", Parameter::PT_INT, "1:max31", "3600",
+      "session deletion on idle " },
+
     { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
 };
 
@@ -233,7 +262,6 @@ static const RuleMap stream_tcp_rules[] =
     { STREAM_TCP_DATA_ON_SYN, STREAM_TCP_DATA_ON_SYN_STR },
     { STREAM_TCP_DATA_ON_CLOSED, STREAM_TCP_DATA_ON_CLOSED_STR },
     { STREAM_TCP_BAD_TIMESTAMP, STREAM_TCP_BAD_TIMESTAMP_STR },
-    { STREAM_TCP_BAD_SEGMENT, STREAM_TCP_BAD_SEGMENT_STR },
     { STREAM_TCP_WINDOW_TOO_LARGE, STREAM_TCP_WINDOW_TOO_LARGE_STR },
     { STREAM_TCP_EXCESSIVE_TCP_OVERLAPS, STREAM_TCP_EXCESSIVE_TCP_OVERLAPS_STR },
     { STREAM_TCP_DATA_AFTER_RESET, STREAM_TCP_DATA_AFTER_RESET_STR },
@@ -249,6 +277,8 @@ static const RuleMap stream_tcp_rules[] =
     { STREAM_TCP_DATA_AFTER_RST_RCVD, STREAM_TCP_DATA_AFTER_RST_RCVD_STR },
     { STREAM_TCP_WINDOW_SLAM, STREAM_TCP_WINDOW_SLAM_STR },
     { STREAM_TCP_NO_3WHS, STREAM_TCP_NO_3WHS_STR },
+    { STREAM_TCP_MAX_QUEUED_BYTES_EXCEEDED, STREAM_TCP_MAX_QUEUED_BYTES_STR },
+    { STREAM_TCP_MAX_QUEUED_SEGS_EXCEEDED, STREAM_TCP_MAX_QUEUED_SEGS_STR },
 
     { 0, nullptr }
 };
@@ -260,15 +290,15 @@ StreamTcpModule::StreamTcpModule() :
 }
 
 void StreamTcpModule::set_trace(const Trace* trace) const
-{ stream_tcp_trace = trace; }
+{
+    stream_tcp_trace = trace;
+    stream_tcp_trace_enabled = trace_enabled(stream_tcp_trace, TRACE_SEGMENTS) ||
+                                   trace_enabled(stream_tcp_trace, TRACE_STATE);
+}
 
 const TraceOption* StreamTcpModule::get_trace_options() const
 {
-#ifndef DEBUG_MSGS
-    return nullptr;
-#else
     return stream_tcp_trace_options;
-#endif
 }
 
 const RuleMap* StreamTcpModule::get_rules() const
@@ -316,6 +346,9 @@ bool StreamTcpModule::set(const char*, Value& v, SnortConfig*)
     else if ( v.is("max_segments") )
         config->max_queued_segs = v.get_uint32();
 
+    else if ( v.is("asymmetric_ids_flush_threshold") )
+        config->asymmetric_ids_flush_threshold = v.get_uint32();
+
     else if ( v.is("max_window") )
         config->max_window = v.get_uint32();
 
@@ -326,7 +359,7 @@ bool StreamTcpModule::set(const char*, Value& v, SnortConfig*)
         config->no_ack = v.get_bool();
 
     else if ( v.is("policy") )
-        config->policy = static_cast< StreamPolicy >( v.get_uint8() );
+        config->policy = static_cast< Normalizer::Policy >( v.get_uint8() );
 
     else if ( v.is("overlap_limit") )
         config->overlap_limit = v.get_uint32();
@@ -334,16 +367,23 @@ bool StreamTcpModule::set(const char*, Value& v, SnortConfig*)
     else if ( v.is("session_timeout") )
         config->session_timeout = v.get_uint32();
 
+    else if ( v.is("embryonic_timeout") )
+        config->embryonic_timeout = v.get_uint32();
+
+    else if ( v.is("idle_timeout") )
+        config->idle_timeout = v.get_uint32();
+
     else if ( v.is("reassemble_async") )
     {
-        if ( v.get_bool() )
-            config->flags &= ~STREAM_CONFIG_NO_ASYNC_REASSEMBLY;
-        else
-            config->flags |= STREAM_CONFIG_NO_ASYNC_REASSEMBLY;
+        // this option is deprecated, reassembly on asymmetric connections 
+        // is always enabled
     }
+
     else if ( v.is("require_3whs") )
     {
-        config->hs_timeout = v.get_int32();
+        int t = v.get_int32();
+        if ( t != -1 )
+            get_network_parse_policy()->hs_timeout = v.get_int32();
     }
     else if ( v.is("show_rebuilt_packets") )
     {
@@ -352,6 +392,7 @@ bool StreamTcpModule::set(const char*, Value& v, SnortConfig*)
         else
             config->flags &= ~STREAM_CONFIG_SHOW_PACKETS;
     }
+
     else if ( v.is("track_only") )
     {
         if ( v.get_bool() )
@@ -378,18 +419,11 @@ bool StreamTcpModule::begin(const char* fqn, int, SnortConfig*)
     return true;
 }
 
-bool StreamTcpModule::end(const char*, int, SnortConfig* sc)
-{
-    if ( config->hs_timeout >= 0 )
-        sc->set_run_flags(RUN_FLAG__TRACK_ON_SYN);
-    return true;
-}
-
 const PegInfo* StreamTcpModule::get_pegs() const
 { return tcp_pegs; }
 
 PegCount* StreamTcpModule::get_counts() const
-{ return (PegCount*)&tcpStats; }
+{ return reinterpret_cast<PegCount*>(&tcpStats); }
 
 void StreamTcpModule::reset_stats()
 {

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -40,6 +40,9 @@ IpOptionIterator::IpOptionIterator(const IP4Hdr* const ip4_header, const Packet*
     const uint8_t* const hdr = (const uint8_t*)ip4_header;
     start_ptr = hdr + IP4_HEADER_LEN;
     end_ptr = start_ptr;
+
+    if (!ip4_header->has_options())
+        return;
 
     for (int i = p->num_layers-1; i >= 0; --i)
     {

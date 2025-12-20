@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -25,9 +25,9 @@
 
 #include "daq_common.h"
 
-#include "actions/actions.h"
 #include "detection/detection_engine.h"
-#include "framework/file_policy.h"
+#include "file_api/file_policy.h"
+#include "framework/ips_action.h"
 #include "framework/policy_selector.h"
 #include "js_norm/js_config.h"
 #include "log/messages.h"
@@ -93,7 +93,7 @@ void NetworkPolicy::init(NetworkPolicy* other_network_policy, const char* exclud
         }
         user_inspection = other_network_policy->user_inspection;
         // Fix references to inspection_policy[0]
-        for ( auto p : other_network_policy->user_inspection )
+        for (  const auto& p : other_network_policy->user_inspection )
         {
             if ( p.second == other_network_policy->inspection_policy[0] )
                 user_inspection[p.first] = inspection_policy[0];
@@ -123,7 +123,13 @@ FilePolicy* NetworkPolicy::get_file_policy() const
 void NetworkPolicy::add_file_policy_rule(FileRule& file_rule)
 { file_policy->add_file_id(file_rule); }
 
-InspectionPolicy* NetworkPolicy::get_user_inspection_policy(unsigned user_id)
+void NetworkPolicy::setup_inspection_policies()
+{
+    std::for_each(inspection_policy.begin(), inspection_policy.end(),
+        [this](InspectionPolicy* ip){ set_user_inspection(ip); });
+}
+
+InspectionPolicy* NetworkPolicy::get_user_inspection_policy(uint64_t user_id) const
 {
     auto it = user_inspection.find(user_id);
     return it == user_inspection.end() ? nullptr : it->second;
@@ -182,10 +188,9 @@ void InspectionPolicy::configure()
 // detection policy
 //-------------------------------------------------------------------------
 
-IpsPolicy::IpsPolicy(PolicyId id) : action(Actions::get_max_types(), nullptr)
+IpsPolicy::IpsPolicy(PolicyId id) : action(IpsAction::get_max_types(), nullptr)
 {
     policy_id = id;
-    user_policy_id = 0;
     policy_mode = POLICY_MODE__MAX;
 
     var_table = nullptr;
@@ -277,12 +282,8 @@ PolicyMap::~PolicyMap()
 
 bool PolicyMap::setup_network_policies()
 {
-    for (auto* np : network_policy)
-    {
-        if (!set_user_network(np))
-            return false;
-    }
-    return true;
+    return std::none_of(network_policy.begin(), network_policy.end(),
+        [this](NetworkPolicy* np){ return !set_user_network(np); });
 }
 
 void PolicyMap::clone(PolicyMap *other_map, const char* exclude_name)
@@ -301,7 +302,7 @@ void PolicyMap::clone(PolicyMap *other_map, const char* exclude_name)
 
     shell_map = other_map->shell_map;
     // Fix references to network_policy[0] and inspection_policy[0]
-    for ( auto p : other_map->shell_map )
+    for ( auto& p : other_map->shell_map )
     {
         for ( unsigned idx = 0; idx < other_map->network_policy.size(); ++idx)
         {
@@ -377,7 +378,7 @@ std::shared_ptr<PolicyTuple> PolicyMap::get_policies(Shell* sh)
     return pt == shell_map.end() ? nullptr : pt->second;
 }
 
-NetworkPolicy* PolicyMap::get_user_network(unsigned user_id)
+NetworkPolicy* PolicyMap::get_user_network(uint64_t user_id) const
 {
     auto it = user_network.find(user_id);
     NetworkPolicy* np = (it == user_network.end()) ? nullptr : it->second;
@@ -387,9 +388,10 @@ NetworkPolicy* PolicyMap::get_user_network(unsigned user_id)
 bool PolicyMap::set_user_network(NetworkPolicy* p)
 {
     NetworkPolicy* current_np = get_user_network(p->user_policy_id);
-    if (current_np && p != current_np)
-        return false;
+    if (current_np)
+        return p == current_np;
     user_network[p->user_policy_id] = p;
+    p->setup_inspection_policies();
     return true;
 }
 
@@ -429,7 +431,7 @@ void set_inspection_policy(InspectionPolicy* p)
 void set_ips_policy(IpsPolicy* p)
 { s_detection_policy = p; }
 
-InspectionPolicy* get_user_inspection_policy(unsigned policy_id)
+InspectionPolicy* get_user_inspection_policy(uint64_t policy_id)
 {
     NetworkPolicy* np = get_network_policy();
     assert(np);

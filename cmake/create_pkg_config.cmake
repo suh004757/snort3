@@ -20,6 +20,12 @@ if(ENABLE_MEMORY_PROFILER)
     set(MEMORY_PROFILER_CPPFLAGS "-DENABLE_MEMORY_PROFILER")
 endif()
 
+if(DISABLE_TENANT_ID)
+    set (TENANT_ID_CPPFLAGS "-DDISABLE_TENANT_ID")
+    message(STATUS "Tenant ID support in FlowKey is disabled")
+endif()
+
+
 if(ENABLE_RULE_PROFILER)
     set(RULE_PROFILER_CPPFLAGS "-DENABLE_RULE_PROFILER")
 endif()
@@ -80,6 +86,9 @@ if(UUID_INCLUDE_DIR)
     set(UUID_CPPFLAGS "-I${UUID_INCLUDE_DIR}")
 endif()
 
+if(NUMA_INCLUDE_DIR)
+    set(NUMA_CPPFLAGS "-I${NUMA_INCLUDE_DIR}")
+endif()
 # create & install pkgconfig file
 
 configure_file(

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -49,6 +49,8 @@ public:
     ~HttpParaList();
     int64_t request_depth = -1;
     int64_t response_depth = -1;
+    int64_t partial_depth_header = 0;
+    int64_t partial_depth_body = 0;
 
     bool unzip = true;
     bool normalize_utf = true;
@@ -137,7 +139,7 @@ public:
 class ScriptFinder
 {
 public:
-    ScriptFinder(snort::LiteralSearch::Handle* h) : handle(h), 
+    ScriptFinder(snort::LiteralSearch::Handle* h) : handle(h),
         finder(snort::LiteralSearch::instantiate(h, (const uint8_t*)"</SCRIPT>", 9, true, true))
     {}
 

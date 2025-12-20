@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -28,8 +28,8 @@
 
 #include "pp_ftp.h"
 
+#include "detection/detection_buf.h"
 #include "detection/detection_engine.h"
-#include "detection/detection_util.h"
 #include "hash/hash_key_operations.h"
 #include "file_api/file_service.h"
 #include "protocols/packet.h"
@@ -753,8 +753,9 @@ static int validate_param(Packet* p,
         session->clientIP = ipAddr;
         session->clientPort = port;
         session->data_chan_state |= DATA_CHAN_PORT_CMD_ISSUED;
+
         if (session->data_chan_state & DATA_CHAN_PASV_CMD_ISSUED)
-        {
+        {   
             /*
              * If there was a PORT command previously in
              * a series of pipelined requests, this
@@ -765,6 +766,65 @@ static int validate_param(Packet* p,
 
         session->serverIP.clear();
         session->serverPort = 0;
+
+        if (session->clientIP.is_set())
+        {
+            /* This means we're not in passive mode. */
+            /* Server is listening/sending from its own IP,
+             * FTP Port -1 */
+            /* Client IP, Port specified via PORT command */
+            session->serverIP = *p->ptrs.ip_api.get_dst();
+
+            /* Can't necessarily guarantee this, especially
+             * in the case of a proxy'd connection where the
+             * data channel might not be on port 20 (or server
+             * port-1).  Comment it out for now.
+            */
+            /*
+             session->serverPort = ntohs(p->ptrs.tcph->th_sport) -1;
+            */
+            if ((FileService::get_max_file_depth() > 0) ||
+                   !(session->server_conf->data_chan))
+            {
+                FtpDataFlowData* fd = new FtpDataFlowData(p);
+                FTP_DATA_SESSION* ftpdata = &fd->session;
+
+                int result;
+                /* This is a active data transfer */
+                ftpdata->mode = FTPP_XFER_ACTIVE;
+                session->mode = FTPP_XFER_ACTIVE;
+                ftpdata->data_chan = session->server_conf->data_chan;
+                if (session->flags & FTP_FLG_MALWARE)
+                    session->datassn = ftpdata;
+
+                if (p->flow->flags.data_decrypted and
+                    (session->flags & FTP_PROTP_CMD_ACCEPT))
+                    fd->in_tls = true;
+
+                    /* Call into Streams to mark data channel as ftp-data */
+                result = Stream::set_snort_protocol_id_expected(
+                    p, PktType::TCP, IpProtocol::TCP,
+                    &session->serverIP, session->serverPort,
+                    &session->clientIP, session->clientPort,
+                    ftp_data_snort_protocol_id, fd, true);
+
+                if (result < 0)
+                {
+                    delete fd;
+                    session->datassn = nullptr;
+                }
+            }
+            else if (session->server_conf->data_chan)
+            {
+                 /* Call into Streams to mark data channel as something
+                  * to ignore. */
+                  Stream::ignore_flow(
+                      p, PktType::TCP, IpProtocol::TCP,
+                      &session->serverIP, session->serverPort,
+                      &session->clientIP, session->clientPort,
+                      SSN_DIR_BOTH, (new FtpDataFlowData(p)));
+            }
+        }
     }
     break;
     }
@@ -930,7 +990,7 @@ int initialize_ftp(FTP_SESSION* session, Packet* p, int iMode)
             (iMode == FTPP_SI_SERVER_MODE && session->server_conf->ignore_telnet_erase_cmds))
             ignoreTelnetErase = FTPP_IGNORE_TNC_ERASE_CMDS;
 
-        DataBuffer& buf = DetectionEngine::get_alt_buffer(p);
+        DataBuffer& buf = DetectionEngine::acquire_alt_buffer(p);
 
         iRet = normalize_telnet(nullptr, p, buf, iMode, ignoreTelnetErase, true);
 
@@ -938,6 +998,9 @@ int initialize_ftp(FTP_SESSION* session, Packet* p, int iMode)
         {
             if (iRet == FTPP_ALERT)
                 DetectionEngine::queue_event(GID_FTP, FTP_EVASIVE_TELNET_CMD);
+
+            else if (iRet == FTPP_AYT_FOUND)
+                DetectionEngine::queue_event(GID_FTP, FTP_TELNET_CMD);
 
             return iRet;
         }
@@ -1082,6 +1145,7 @@ static int do_stateful_checks(FTP_SESSION* session, Packet* p,
                                 int result;
                                 /* This is a passive data transfer */
                                 ftpdata->mode = FTPP_XFER_PASSIVE;
+                                session->mode = FTPP_XFER_PASSIVE;
                                 ftpdata->data_chan = session->server_conf->data_chan;
                                 if (session->flags & FTP_FLG_MALWARE)
                                     session->datassn = ftpdata;
@@ -1132,11 +1196,14 @@ static int do_stateful_checks(FTP_SESSION* session, Packet* p,
                             {
                                 /* Call into Streams to mark data channel as something
                                  * to ignore. */
-                                Stream::ignore_flow(
+                                FtpDataFlowData* fd = new FtpDataFlowData(p);
+                                int ret = Stream::ignore_flow(
                                     p, PktType::TCP, IpProtocol::TCP,
                                     &session->clientIP, session->clientPort,
                                     &session->serverIP, session->serverPort,
-                                    SSN_DIR_BOTH, (new FtpDataFlowData(p)));
+                                    SSN_DIR_BOTH, fd);
+                                if (ret)
+                                    delete fd;
                             }
                         }
                     }
@@ -1164,63 +1231,6 @@ static int do_stateful_checks(FTP_SESSION* session, Packet* p,
                     session->data_chan_state &= ~DATA_CHAN_PORT_CMD_ISSUED;
                     session->data_chan_state |= DATA_CHAN_PORT_CMD_ACCEPT;
                     session->data_chan_index = -1;
-                    if (session->clientIP.is_set())
-                    {
-                        /* This means we're not in passive mode. */
-                        /* Server is listening/sending from its own IP,
-                         * FTP Port -1 */
-                        /* Client IP, Port specified via PORT command */
-                        session->serverIP = *p->ptrs.ip_api.get_src();
-
-                        /* Can't necessarily guarantee this, especially
-                         * in the case of a proxy'd connection where the
-                         * data channel might not be on port 20 (or server
-                         * port-1).  Comment it out for now.
-                         */
-                        /*
-                        session->serverPort = ntohs(p->ptrs.tcph->th_sport) -1;
-                        */
-                        if ((FileService::get_max_file_depth() > 0) ||
-                            !(session->server_conf->data_chan))
-                        {
-                            FtpDataFlowData* fd = new FtpDataFlowData(p);
-                            FTP_DATA_SESSION* ftpdata = &fd->session;
-
-                            int result;
-                            /* This is a active data transfer */
-                            ftpdata->mode = FTPP_XFER_ACTIVE;
-                            ftpdata->data_chan = session->server_conf->data_chan;
-                            if (session->flags & FTP_FLG_MALWARE)
-                                session->datassn = ftpdata;
-
-                            if (p->flow->flags.data_decrypted and
-                                (session->flags & FTP_PROTP_CMD_ACCEPT))
-                                fd->in_tls = true;
-
-                            /* Call into Streams to mark data channel as ftp-data */
-                            result = Stream::set_snort_protocol_id_expected(
-                                p, PktType::TCP, IpProtocol::TCP,
-                                &session->serverIP, session->serverPort,
-                                &session->clientIP, session->clientPort,
-                                ftp_data_snort_protocol_id, fd, true);
-
-                            if (result < 0)
-                            {
-                                delete fd;
-                                session->datassn = nullptr;
-                            }
-                        }
-                        else if (session->server_conf->data_chan)
-                        {
-                            /* Call into Streams to mark data channel as something
-                             * to ignore. */
-                            Stream::ignore_flow(
-                                p, PktType::TCP, IpProtocol::TCP,
-                                &session->serverIP, session->serverPort,
-                                &session->clientIP, session->clientPort,
-                                SSN_DIR_BOTH, (new FtpDataFlowData(p)));
-                        }
-                    }
                 }
                 else if (ftp_cmd_pipe_index == session->data_chan_index)
                 {
@@ -1358,7 +1368,7 @@ int check_ftp(FTP_SESSION* ftpssn, Packet* p, int iMode)
 
     const unsigned char* end = p->data + p->dsize;
 
-    const DataBuffer& buf = DetectionEngine::get_alt_buffer(p);
+    const DataPointer& buf = DetectionEngine::get_alt_buffer(p);
     if ( buf.len )
         end = buf.data + buf.len;
 
@@ -1583,18 +1593,24 @@ int check_ftp(FTP_SESSION* ftpssn, Packet* p, int iMode)
                                 state = FTP_RESPONSE_ENDCONT;
                                 ftpssn->server.response.state = 0;
                             }
-                            else
+                            else if (req->cmd_size == 3)
                             {
                                 /* Single line response */
                                 state = FTP_RESPONSE;
                             }
+                            else
+                            {
+                                ftpssn->server.response.state = FTP_RESPONSE_INV;
+                            }
+
                         }
                     }
 
-                    if (ftpssn->server.response.state != 0)
+                    if (ftpssn->server.response.state > FTP_RESPONSE_INV)
                     {
                         req->cmd_begin = nullptr;
                         req->cmd_end = nullptr;
+                        req->cmd_size = 0;
                         if (*read_ptr != SP && read_ptr != p->data)
                             read_ptr--;
                         state = FTP_RESPONSE_CONT;
@@ -1615,12 +1631,16 @@ int check_ftp(FTP_SESSION* ftpssn, Packet* p, int iMode)
                             /* Continuation of previous response */
                             state = FTP_RESPONSE_CONT;
                         }
-                        else
+                        else if (req->cmd_size == 3)
                         {
                             /* Start of response, state stays as -2 */
                             state = FTP_RESPONSE_2BCONT;
                             ftpssn->server.response.state = resp_code;
                             rsp_code = resp_code;
+                        }
+                        else
+                        {
+                            ftpssn->server.response.state = FTP_RESPONSE_INV;
                         }
                     }
                     else
@@ -1689,6 +1709,15 @@ int check_ftp(FTP_SESSION* ftpssn, Packet* p, int iMode)
             req->pipeline_req = (const char*)read_ptr;
         else
             req->pipeline_req = nullptr;
+        
+        
+        if (ftpssn->server.response.state == FTP_RESPONSE_INV)
+        {
+            ftpssn->ft_ssn.fallback = true;
+            DetectionEngine::queue_event(GID_FTP, FTP_ABORTED_SESSION);
+            ++ftstats.aborted_sessions;
+            return FTPP_ALERT;
+        }
 
         switch (state)
         {

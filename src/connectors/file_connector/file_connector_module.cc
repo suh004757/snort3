@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -34,8 +34,8 @@ static const Parameter file_connector_params[] =
     { "name", Parameter::PT_STRING, nullptr, nullptr,
       "channel name" },
 
-    { "format", Parameter::PT_ENUM, "binary | text", nullptr,
-      "file format" },
+    { "text_format", Parameter::PT_BOOL, nullptr, "false",
+      "skip header and add newline at the end of the message" },
 
     { "direction", Parameter::PT_ENUM, "receive | transmit | duplex", nullptr,
       "usage" },
@@ -58,21 +58,22 @@ extern THREAD_LOCAL ProfileStats file_connector_perfstats;
 
 FileConnectorModule::FileConnectorModule() :
     Module(FILE_CONNECTOR_NAME, FILE_CONNECTOR_HELP, file_connector_params, true)
-{
-    config = nullptr;
-    config_set = new FileConnectorConfig::FileConnectorConfigSet;
-}
-
-FileConnectorModule::~FileConnectorModule()
-{
-    if ( config )
-        delete config;
-    if ( config_set )
-        delete config_set;
-}
+{ }
 
 ProfileStats* FileConnectorModule::get_profile() const
 { return &file_connector_perfstats; }
+
+// clear my working config and hand-over the compiled list to the caller
+ConnectorConfig::ConfigSet FileConnectorModule::get_and_clear_config()
+{ return std::move(config_set); }
+
+bool FileConnectorModule::begin(const char*, int, SnortConfig*)
+{
+    if (!config)
+        config = std::make_unique<FileConnectorConfig>();
+
+    return true;
+}
 
 bool FileConnectorModule::set(const char*, Value& v, SnortConfig*)
 {
@@ -82,8 +83,8 @@ bool FileConnectorModule::set(const char*, Value& v, SnortConfig*)
     else if ( v.is("name") )
         config->name = v.get_string();
 
-    else if ( v.is("format") )
-        config->text_format = ( v.get_uint8() == 1 );
+    else if ( v.is("text_format") )
+        config->text_format = v.get_bool();
 
     else if ( v.is("direction") )
     {
@@ -105,31 +106,10 @@ bool FileConnectorModule::set(const char*, Value& v, SnortConfig*)
     return true;
 }
 
-// clear my working config and hand-over the compiled list to the caller
-FileConnectorConfig::FileConnectorConfigSet* FileConnectorModule::get_and_clear_config()
-{
-    FileConnectorConfig::FileConnectorConfigSet* temp_config = config_set;
-    config = nullptr;
-    config_set = nullptr;
-    return temp_config;
-}
-
-bool FileConnectorModule::begin(const char*, int, SnortConfig*)
-{
-    if ( !config )
-    {
-        config = new FileConnectorConfig;
-    }
-    return true;
-}
-
 bool FileConnectorModule::end(const char*, int idx, SnortConfig*)
 {
     if (idx != 0)
-    {
-        config_set->emplace_back(config);
-        config = nullptr;
-    }
+        config_set.emplace_back(std::move(config));
 
     return true;
 }

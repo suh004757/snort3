@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,8 +28,9 @@
 #include <map>
 #include <unordered_map>
 
-#include "framework/connector.h"
 #include "log/messages.h"
+#include "main/thread.h"
+#include "main/thread_config.h"
 #include "utils/util.h"
 
 using namespace snort;
@@ -39,8 +40,12 @@ using namespace snort;
 // One ConnectorElem for each Connector within the ConnectorCommon configuration
 struct ConnectorElem
 {
-    ConnectorConfig* config;
-    std::unordered_map<pid_t, Connector*> thread_connectors;
+    ConnectorElem(const ConnectorConfig& config) : config(config),
+        thread_connectors(ThreadConfig::get_instance_max(), nullptr)
+    { }
+
+    const ConnectorConfig& config;
+    std::vector<Connector*> thread_connectors;
 };
 
 // One ConnectorCommonElem created for each ConnectorCommon configured
@@ -48,7 +53,7 @@ struct ConnectorCommonElem
 {
     const ConnectorApi* api;
     ConnectorCommon* connector_common;
-    std::map<std::string, ConnectorElem*> connectors;
+    std::map<std::string, ConnectorElem> connectors;
 
     ConnectorCommonElem(const ConnectorApi* p)
     {
@@ -72,7 +77,7 @@ void ConnectorManager::dump_plugins()
 {
     Dumper d("Connectors");
 
-    for ( auto& sc : s_connector_commons )
+    for ( const auto& sc : s_connector_commons )
         d.dump(sc.api->base.name, sc.api->base.version);
 }
 
@@ -82,9 +87,6 @@ void ConnectorManager::release_plugins()
     {
         if ( sc.api->dtor )
             sc.api->dtor(sc.connector_common);
-
-        for ( auto& conn : sc.connectors )
-            delete conn.second;
 
         sc.connectors.clear();
 
@@ -97,22 +99,43 @@ void ConnectorManager::release_plugins()
 
 Connector* ConnectorManager::get_connector(const std::string& connector_name)
 {
+    unsigned instance = get_instance_id();
+
     for ( auto& sc : s_connector_commons )
     {
-        pid_t tid = gettid();
-        if ( sc.connectors.count(connector_name) > 0 )
+        auto connector_ptr = sc.connectors.find(connector_name);
+
+        if ( connector_ptr != sc.connectors.end() )
         {
-            ConnectorElem* map = sc.connectors[connector_name];
-            if ( map->thread_connectors.count(tid) == 1 )
-                return ( map->thread_connectors[tid] );
+            if ( connector_ptr->second.thread_connectors[instance] )
+                return ( connector_ptr->second.thread_connectors[instance] );
         }
     }
     return ( nullptr );
 }
 
+void ConnectorManager::update_thread_connector(const std::string& connector_name, int instance_id, snort::Connector* connector)
+{
+    for (auto& sc : s_connector_commons)
+    {
+        auto connector_ptr = sc.connectors.find(connector_name);
+
+        if (connector_ptr != sc.connectors.end())
+        {
+            if (connector_ptr->second.thread_connectors[instance_id]) {
+                if (connector != connector_ptr->second.thread_connectors[instance_id])
+                    sc.api->tterm(connector_ptr->second.thread_connectors[instance_id]);
+            }
+
+            connector_ptr->second.thread_connectors[instance_id] = connector;
+            break;
+        }
+    }
+}
+
 void ConnectorManager::thread_init()
 {
-    pid_t tid = gettid();
+    unsigned instance = get_instance_id();
 
     for ( auto& sc : s_connector_commons )
     {
@@ -120,19 +143,32 @@ void ConnectorManager::thread_init()
         {
             for ( auto& conn : sc.connectors )
             {
-                /* There must NOT be a connector for this thread present. */
-                assert(conn.second->thread_connectors.count(tid) == 0);
+                assert(!conn.second.thread_connectors[instance]);
 
-                Connector* connector = sc.api->tinit(conn.second->config);
-                conn.second->thread_connectors.emplace(tid, std::move(connector));
+                Connector* connector = sc.api->tinit(conn.second.config);
+                conn.second.thread_connectors[instance] = std::move(connector);
             }
+        }
+    }
+}
+
+void ConnectorManager::thread_reinit()
+{
+    unsigned instance = get_instance_id();
+
+    for ( auto& sc : s_connector_commons )
+    {
+        for ( auto& conn : sc.connectors )
+        {
+            if (conn.second.thread_connectors[instance])
+                conn.second.thread_connectors[instance]->reinit();
         }
     }
 }
 
 void ConnectorManager::thread_term()
 {
-    pid_t tid = gettid();
+    unsigned instance = get_instance_id();
 
     for ( auto& sc : s_connector_commons )
     {
@@ -140,12 +176,11 @@ void ConnectorManager::thread_term()
         {
             for ( auto& conn : sc.connectors )
             {
-                /* There must be a connector for this thread present. */
-                assert(conn.second->thread_connectors.count(tid) != 0);
-
-                sc.api->tterm(conn.second->thread_connectors[tid]);
-
-                conn.second->thread_connectors.clear();
+                if ( conn.second.thread_connectors[instance] )
+                {
+                    sc.api->tterm(conn.second.thread_connectors[instance]);
+                    conn.second.thread_connectors[instance] = nullptr;
+                }
             }
         }
     }
@@ -160,16 +195,32 @@ void ConnectorManager::instantiate(const ConnectorApi* api, Module* mod, SnortCo
     assert(connector_common);
 
     c.connector_common = connector_common;
-    ConnectorConfig::ConfigSet* config_set = connector_common->config_set;
 
     // iterate through the config_set and create the connector entries
-    for ( auto cfg : *config_set )
+    for ( auto& cfg : connector_common->config_set )
     {
-        ConnectorElem* connector_elem = new ConnectorElem;
-        connector_elem->config = &*cfg;
+        if ( is_instantiated(cfg->connector_name) != Connector::CONN_UNDEFINED )
+        {
+            ParseError("redefinition of \"%s\" connector", cfg->connector_name.c_str());
+            continue;
+        }
+
+        ConnectorElem connector_elem(*cfg);
         c.connectors.emplace(cfg->connector_name, std::move(connector_elem));
     }
 
     s_connector_commons.emplace_back(c);
 }
 
+Connector::Direction ConnectorManager::is_instantiated(const std::string& name)
+{
+    for ( auto& conn : s_connector_commons )
+    {
+        auto connector_ptr = conn.connectors.find(name);
+
+        if ( connector_ptr != conn.connectors.end() )
+            return connector_ptr->second.config.direction;
+    }
+
+    return Connector::CONN_UNDEFINED;
+}

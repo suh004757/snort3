@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -30,19 +30,22 @@
 #include <string>
 #include <unistd.h>
 
+#include "log/messages.h"
 #include "log/unified2.h"
 #include "main/snort_config.h"
 #include "target_based/snort_protocols.h"
 #include "utils/util_cstring.h"
+
 #include "appid_api.h"
 #include "appid_config.h"
+#include "appid_debug.h"
 #include "appid_inspector.h"
 #include "appid_peg_counts.h"
+#include "user_data_map.h"
 
 using namespace snort;
 
 #define MAX_TABLE_LINE_LEN      1024
-static const char* CONF_SEPARATORS = "\t\n\r";
 static const int MIN_MAX_TP_FLOW_DEPTH = 1;
 static const int MAX_MAX_TP_FLOW_DEPTH = 1000000;
 static const int MIN_HOST_PORT_APP_CACHE_LOOKUP_INTERVAL = 1;
@@ -53,14 +56,14 @@ static const char* APP_CONFIG_FILE = "appid.conf";
 static const char* USR_CONFIG_FILE = "userappid.conf";
 const char* APP_MAPPING_FILE = "appMapping.data";
 
-AppInfoTableEntry::AppInfoTableEntry(AppId id, char* name)
-    : appId(id), serviceId(id), clientId(id), payloadId(id), app_name(name)
+AppInfoTableEntry::AppInfoTableEntry(AppId id, char* name, uint32_t attr)
+    : appId(id), serviceId(id), clientId(id), payloadId(id), app_name(name), attributes(attr)
 {
     app_name_key = AppInfoManager::strdup_to_lower(name);
 }
 
-AppInfoTableEntry::AppInfoTableEntry(AppId id, char* name, AppId sid, AppId cid, AppId pid) :
-    appId(id), serviceId(sid), clientId(cid), payloadId(pid), app_name(name)
+AppInfoTableEntry::AppInfoTableEntry(AppId id, char* name, AppId sid, AppId cid, AppId pid, uint32_t attr) :
+    appId(id), serviceId(sid), clientId(cid), payloadId(pid), app_name(name), attributes(attr)
 {
     app_name_key = AppInfoManager::strdup_to_lower(name);
 }
@@ -104,8 +107,8 @@ bool AppInfoManager::add_entry_to_app_info_name_table(const char* app_name,
         app_info_name_table[app_name] = entry;
     else
     {
-        WarningMessage("App name, \"%s\" is a duplicate entry will be shared by each detector.\n",
-            app_name);
+        APPID_LOG(nullptr, TRACE_WARNING_LEVEL, "App name, \"%s\" is a duplicate entry will be "
+            "shared by each detector.\n", app_name);
         added = false;
     }
     return added;
@@ -170,7 +173,7 @@ AppInfoTableEntry* AppInfoManager::add_dynamic_app_entry(const char* app_name)
 {
     if (!app_name || strlen(app_name) >= MAX_EVENT_APPNAME_LEN)
     {
-        ErrorMessage("Appname invalid or too long: %s\n", app_name);
+        APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Appname invalid or too long: %s\n", app_name);
         return nullptr;
     }
 
@@ -191,11 +194,11 @@ AppInfoTableEntry* AppInfoManager::add_dynamic_app_entry(const char* app_name)
 
 void AppInfoManager::cleanup_appid_info_table()
 {
-    for (auto& kv: app_info_table)
+    for (const auto& kv: app_info_table)
         delete(kv.second);
     app_info_table.erase(app_info_table.begin(), app_info_table.end());
 
-    for (auto& kv: custom_app_info_table)
+    for (const auto& kv: custom_app_info_table)
         delete(kv.second);
 
     custom_app_info_table.erase(custom_app_info_table.begin(), custom_app_info_table.end());
@@ -204,14 +207,14 @@ void AppInfoManager::cleanup_appid_info_table()
 
 void AppInfoManager::dump_app_info_table()
 {
-    LogMessage("Cisco provided detectors:\n");
+    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "Cisco provided detectors:\n");
     for (auto& kv: app_info_table)
-        LogMessage("%s\t%d\t%s\n", kv.second->app_name, kv.second->appId,
+        APPID_LOG(nullptr, TRACE_INFO_LEVEL, "%s\t%d\t%s\n", kv.second->app_name, kv.second->appId,
             (kv.second->flags & APPINFO_FLAG_ACTIVE) ? "active" : "inactive");
 
-    LogMessage("User provided detectors:\n");
+    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "User provided detectors:\n");
     for (auto& kv: custom_app_info_table)
-        LogMessage("%s\t%d\t%s\n", kv.second->app_name, kv.second->appId,
+        APPID_LOG(nullptr, TRACE_INFO_LEVEL, "%s\t%d\t%s\n", kv.second->app_name, kv.second->appId,
             (kv.second->flags & APPINFO_FLAG_ACTIVE) ? "active" : "inactive");
 }
 
@@ -267,6 +270,7 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
 {
     char buf[MAX_TABLE_LINE_LEN];
     unsigned line = 0;
+    const char* CONF_SEPARATORS = "\t\n\r ";
 
     FILE* config_file = fopen(path, "r");
     if (config_file == nullptr)
@@ -301,7 +305,6 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
         }
         char* conf_val = token;
 
-        /* APPID configurations are for anything else - currently we only have ssl_reinspect */
         if (!(strcasecmp(conf_type, "appid")))
         {
             if (!(strcasecmp(conf_key, "max_tp_flow_depth")))
@@ -385,6 +388,13 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
                     odp_ctxt.allow_port_wildcard_host_cache = true;
                 }
             }
+            else if (!(strcasecmp(conf_key, "allow_port_wildcard_firstpkt_cache")))
+            {
+                if (!(strcasecmp(conf_val, "enabled")))
+                {
+                    odp_ctxt.allow_port_wildcard_firstpkt_cache = true;
+                }
+            }
             else if (!(strcasecmp(conf_key, "recheck_for_portservice_appid")))
             {
                 if (!(strcasecmp(conf_val, "enabled")))
@@ -395,7 +405,8 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
             else if (!(strcasecmp(conf_key, "bittorrent_aggressiveness")))
             {
                 int aggressiveness = atoi(conf_val);
-                LogMessage("AppId: bittorrent_aggressiveness %d\n", aggressiveness);
+                APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: bittorrent_aggressiveness %d\n",
+                    aggressiveness);
                 if (aggressiveness >= 50)
                 {
                     odp_ctxt.host_port_app_cache_lookup_interval = 5;
@@ -403,59 +414,77 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
                     set_app_info_flags(APP_ID_BITTORRENT, APPINFO_FLAG_DEFER);
                     set_app_info_flags(APP_ID_BITTORRENT, APPINFO_FLAG_DEFER_PAYLOAD);
                     odp_ctxt.max_tp_flow_depth = 25;
-                    LogMessage("AppId: host_port_app_cache_lookup_interval %d\n",
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: "
+                        "host_port_app_cache_lookup_interval %d\n",
                         odp_ctxt.host_port_app_cache_lookup_interval);
-                    LogMessage("AppId: recheck_for_portservice_appid enabled\n");
-                    LogMessage("AppId: defer_to_thirdparty %d\n", APP_ID_BITTORRENT);
-                    LogMessage("AppId: defer_payload_to_thirdparty %d\n", APP_ID_BITTORRENT);
-                    LogMessage("AppId: max_tp_flow_depth %d\n", odp_ctxt.max_tp_flow_depth);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: recheck_for_portservice_appid "
+                        "enabled\n");
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: defer_to_thirdparty %d\n",
+                        APP_ID_BITTORRENT);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: defer_payload_to_thirdparty %d\n",
+                        APP_ID_BITTORRENT);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: max_tp_flow_depth %d\n",
+                        odp_ctxt.max_tp_flow_depth);
                 }
                 if (aggressiveness >= 80)
                 {
                     odp_ctxt.allow_port_wildcard_host_cache = true;
-                    LogMessage("AppId: allow_port_wildcard_host_cache enabled\n");
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: allow_port_wildcard_host_cache "
+                        "enabled\n");
                 }
             }
             else if (!(strcasecmp(conf_key, "ultrasurf_aggressiveness")))
             {
                 int aggressiveness = atoi(conf_val);
-                LogMessage("AppId: ultrasurf_aggressiveness %d\n", aggressiveness);
+                APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: ultrasurf_aggressiveness %d\n",
+                    aggressiveness);
                 if (aggressiveness >= 50)
                 {
                     odp_ctxt.check_host_cache_unknown_ssl = true;
                     set_app_info_flags(APP_ID_ULTRASURF, APPINFO_FLAG_DEFER);
                     set_app_info_flags(APP_ID_ULTRASURF, APPINFO_FLAG_DEFER_PAYLOAD);
                     odp_ctxt.max_tp_flow_depth = 25;
-                    LogMessage("AppId: check_host_cache_unknown_ssl enabled\n");
-                    LogMessage("AppId: defer_to_thirdparty %d\n", APP_ID_ULTRASURF);
-                    LogMessage("AppId: defer_payload_to_thirdparty %d\n", APP_ID_ULTRASURF);
-                    LogMessage("AppId: max_tp_flow_depth %d\n", odp_ctxt.max_tp_flow_depth);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: check_host_cache_unknown_ssl "
+                        "enabled\n");
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: defer_to_thirdparty %d\n",
+                        APP_ID_ULTRASURF);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: defer_payload_to_thirdparty %d\n",
+                        APP_ID_ULTRASURF);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: max_tp_flow_depth %d\n",
+                        odp_ctxt.max_tp_flow_depth);
                 }
                 if (aggressiveness >= 80)
                 {
                     odp_ctxt.allow_port_wildcard_host_cache = true;
-                    LogMessage("AppId: allow_port_wildcard_host_cache enabled\n");
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: allow_port_wildcard_host_cache "
+                        "enabled\n");
                 }
             }
             else if (!(strcasecmp(conf_key, "psiphon_aggressiveness")))
             {
                 int aggressiveness = atoi(conf_val);
-                LogMessage("AppId: psiphon_aggressiveness %d\n", aggressiveness);
+                APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: psiphon_aggressiveness %d\n",
+                    aggressiveness);
                 if (aggressiveness >= 50)
                 {
                     odp_ctxt.check_host_cache_unknown_ssl = true;
                     set_app_info_flags(APP_ID_PSIPHON, APPINFO_FLAG_DEFER);
                     set_app_info_flags(APP_ID_PSIPHON, APPINFO_FLAG_DEFER_PAYLOAD);
                     odp_ctxt.max_tp_flow_depth = 25;
-                    LogMessage("AppId: check_host_cache_unknown_ssl enabled\n");
-                    LogMessage("AppId: defer_to_thirdparty %d\n", APP_ID_PSIPHON);
-                    LogMessage("AppId: defer_payload_to_thirdparty %d\n", APP_ID_PSIPHON);
-                    LogMessage("AppId: max_tp_flow_depth %d\n", odp_ctxt.max_tp_flow_depth);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: check_host_cache_unknown_ssl "
+                        "enabled\n");
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: defer_to_thirdparty %d\n",
+                        APP_ID_PSIPHON);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: defer_payload_to_thirdparty %d\n",
+                        APP_ID_PSIPHON);
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: max_tp_flow_depth %d\n",
+                        odp_ctxt.max_tp_flow_depth);
                 }
                 if (aggressiveness >= 80)
                 {
                     odp_ctxt.allow_port_wildcard_host_cache = true;
-                    LogMessage("AppId: allow_port_wildcard_host_cache enabled\n");
+                    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: allow_port_wildcard_host_cache "
+                        "enabled\n");
                 }
             }
             else if (!(strcasecmp(conf_key, "tp_allow_probes")))
@@ -510,9 +539,9 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
                 uint64_t max_bytes_before_service_fail = atoi(conf_val);
                 if (max_bytes_before_service_fail < MIN_MAX_BYTES_BEFORE_SERVICE_FAIL)
                 {
-                    ParseWarning(WARN_CONF, "appid: invalid max_bytes_before_service_fail "
-                        "%" PRIu64 " must be greater than %u.\n", max_bytes_before_service_fail,
-                        MIN_MAX_BYTES_BEFORE_SERVICE_FAIL);
+                    APPID_LOG(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "max_bytes_before_service_fail %" PRIu64 ", must be greater than %u.\n",
+                        max_bytes_before_service_fail, MIN_MAX_BYTES_BEFORE_SERVICE_FAIL);
                 }
                 else
                 {
@@ -524,9 +553,9 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
                 uint16_t max_packet_before_service_fail = atoi(conf_val);
                 if (max_packet_before_service_fail < MIN_MAX_PKTS_BEFORE_SERVICE_FAIL)
                 {
-                    ParseWarning(WARN_CONF, "appid: invalid max_packet_before_service_fail "
-                        "%" PRIu16 ", must be greater than %u.\n", max_packet_before_service_fail,
-                        MIN_MAX_PKTS_BEFORE_SERVICE_FAIL);
+                    APPID_LOG(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "max_packet_before_service_fail %" PRIu16 ", must be greater than %u.\n",
+                        max_packet_before_service_fail, MIN_MAX_PKTS_BEFORE_SERVICE_FAIL);
                 }
                 else
                 {
@@ -539,15 +568,67 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
                 if (max_packet_service_fail_ignore_bytes <
                     MIN_MAX_PKT_BEFORE_SERVICE_FAIL_IGNORE_BYTES)
                 {
-                    ParseWarning(WARN_CONF, "appid: invalid max_packet_service_fail_ignore_bytes"
-                        "%" PRIu16 ", must be greater than %u.\n",
-                        max_packet_service_fail_ignore_bytes,
+                    APPID_LOG(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "max_packet_service_fail_ignore_bytes %" PRIu16 ", must be greater than "
+                        "%u.\n", max_packet_service_fail_ignore_bytes,
                         MIN_MAX_PKT_BEFORE_SERVICE_FAIL_IGNORE_BYTES);
                 }
                 else
                 {
                     odp_ctxt.max_packet_service_fail_ignore_bytes =
                         max_packet_service_fail_ignore_bytes;
+                }
+            }
+            else if (!(strcasecmp(conf_key, "failed_state_expiration_secs")))
+            {
+                int32_t brute_force_failed_state_expiration_secs = atoi(conf_val);
+                if (brute_force_failed_state_expiration_secs < MIN_BRUTE_FORCE_FAILED_EXPIRATION_SECS)
+                {
+                    appid_log(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "failed_state_expiration_secs %" PRIi32 ", must be greater than "
+                        "%u.\n", brute_force_failed_state_expiration_secs,
+                        MIN_BRUTE_FORCE_FAILED_EXPIRATION_SECS);
+                }
+                else if (brute_force_failed_state_expiration_secs > MAX_BRUTE_FORCE_FAILED_EXPIRATION_SECS)
+                {
+                    appid_log(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "failed_state_expiration_secs %" PRIi32 ", must be less than "
+                        "%u.\n", brute_force_failed_state_expiration_secs,
+                        MAX_BRUTE_FORCE_FAILED_EXPIRATION_SECS);
+                }
+                else
+                {
+                    odp_ctxt.failed_state_expiration_secs = brute_force_failed_state_expiration_secs;
+                }
+            }
+            else if (!(strcasecmp(conf_key, "brute_force_inprocess_threshold")))
+            {
+                int32_t brute_force_inprocess_threshold = atoi(conf_val);
+                if (brute_force_inprocess_threshold < MIN_BRUTE_FORCE_INPROCESS_STATE_THRESHOLD)
+                {
+                    appid_log(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "brute_force_inprocess_state_threshold %" PRIi32 ", must be greater than "
+                        "%u.\n", brute_force_inprocess_threshold,
+                        MIN_BRUTE_FORCE_INPROCESS_STATE_THRESHOLD);
+                }
+                else if (brute_force_inprocess_threshold > MAX_BRUTE_FORCE_INPROCESS_STATE_THRESHOLD)
+                {
+                    appid_log(nullptr, TRACE_WARNING_LEVEL, "appid: invalid "
+                        "brute_force_inprocess_state_threshold %" PRIi32 ", must be less than "
+                        "%u.\n", brute_force_inprocess_threshold,
+                        MAX_BRUTE_FORCE_INPROCESS_STATE_THRESHOLD);
+                }
+                else
+                {
+                    odp_ctxt.brute_force_inprocess_threshold = brute_force_inprocess_threshold;
+                }
+            }
+            else if (!(strcasecmp(conf_key, "inspect_ooo_flows")))
+            {
+                if (!(strcasecmp(conf_val, "enabled")))
+                {
+                    odp_ctxt.inspect_ooo_flows = true;
+                    continue;
                 }
             }
             /* App Priority bit set*/
@@ -558,7 +639,8 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
                 token = strtok_r(nullptr, CONF_SEPARATORS, &context);
                 if (token == nullptr)
                 {
-                    ParseWarning(WARN_CONF, "appid: Could not read app_priority at line %u\n", line);
+                    ParseWarning(WARN_CONF, "appid: Could not read app_priority at line %u\n",
+                        line);
                     continue;
                 }
                 conf_val = token;
@@ -613,6 +695,34 @@ void AppInfoManager::load_odp_config(OdpContext& odp_ctxt, const char* path)
             {
                 odp_ctxt.eve_http_client = atoi(conf_val) ? true : false;
             }
+            else if (!(strcasecmp(conf_key, "appid_cpu_profiling")))
+            {
+                if (!(strcasecmp(conf_val, "disabled")))
+                {
+                    odp_ctxt.appid_cpu_profiler = false;
+                }
+            }
+            else if (!(strcasecmp(conf_key, "user_detector_data_item")))
+            {
+                token = strtok_r(nullptr, CONF_SEPARATORS, &context);
+                if (token == nullptr)
+                {
+                    ParseWarning(WARN_CONF, "appid: user_detector_data directive requires "
+                        "table, key, and value at line %s:%u\n", path, line);
+                    continue;
+                }
+                char* token2 = strtok_r(nullptr, CONF_SEPARATORS, &context);
+                if (token2 == nullptr)
+                {
+                    ParseWarning(WARN_CONF, "appid: user_detector_data directive requires "
+                        "table, key, and value at line %s:%u\n", path, line);
+                    continue;
+                }
+                const std::string user_table(conf_val);
+                const std::string user_key(token);
+                const std::string user_value(token2);
+                odp_ctxt.get_user_data_map().add_user_data(user_table, user_key, user_value, false);
+            }
             else
                 ParseWarning(WARN_CONF, "appid: unsupported configuration: %s\n", conf_key);
         }
@@ -627,10 +737,10 @@ void AppInfoManager::dump_appid_configurations(const std::string& file_path) con
     if (!conf_file.is_open())
         return;
 
-    LogMessage("AppId: Configuration file %s\n", file_path.c_str());
+    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "AppId: Configuration file %s\n", file_path.c_str());
     std::string line;
     while (getline(conf_file, line))
-        LogMessage("%s\n", line.c_str());
+        APPID_LOG(nullptr, TRACE_INFO_LEVEL, "%s\n", line.c_str());
 
     conf_file.close();
 }
@@ -663,18 +773,18 @@ void AppInfoManager::init_appid_info_table(const AppIdConfig& config,
     else
     {
         char buf[MAX_TABLE_LINE_LEN];
-
+        const char* CONF_SEPARATORS = "\t\n\r";
         while (fgets(buf, sizeof(buf), tableFile))
         {
             AppId app_id;
-            uint32_t client_id, service_id, payload_id;
+            uint32_t client_id, service_id, payload_id, attributes = 0;
             char* app_name;
             char* context;
 
             const char* token = strtok_r(buf, CONF_SEPARATORS, &context);
             if (!token)
             {
-                ErrorMessage("Could not read id for AppId\n");
+                APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Could not read id for AppId\n");
                 continue;
             }
             app_id = strtol(token, nullptr, 10);
@@ -682,7 +792,7 @@ void AppInfoManager::init_appid_info_table(const AppIdConfig& config,
             token = strtok_r(nullptr, CONF_SEPARATORS, &context);
             if (!token)
             {
-                ErrorMessage("Could not read app_name. Line %s\n", buf);
+                APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Could not read app_name. Line %s\n", buf);
                 continue;
             }
             app_name = snort_strdup(token);
@@ -690,7 +800,7 @@ void AppInfoManager::init_appid_info_table(const AppIdConfig& config,
             token = strtok_r(nullptr, CONF_SEPARATORS, &context);
             if (!token)
             {
-                ErrorMessage("Could not read service id for AppId\n");
+                APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Could not read service id for AppId\n");
                 snort_free(app_name);
                 continue;
             }
@@ -699,7 +809,7 @@ void AppInfoManager::init_appid_info_table(const AppIdConfig& config,
             token = strtok_r(nullptr, CONF_SEPARATORS, &context);
             if (!token)
             {
-                ErrorMessage("Could not read client id for AppId\n");
+                APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Could not read client id for AppId\n");
                 snort_free(app_name);
                 continue;
             }
@@ -708,25 +818,59 @@ void AppInfoManager::init_appid_info_table(const AppIdConfig& config,
             token = strtok_r(nullptr, CONF_SEPARATORS, &context);
             if (!token)
             {
-                ErrorMessage("Could not read payload id for AppId\n");
+                APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Could not read payload id for AppId\n");
                 snort_free(app_name);
                 continue;
             }
             payload_id = strtoul(token, nullptr, 10);
 
-            AppInfoTableEntry* entry = new AppInfoTableEntry(app_id, app_name, service_id,
-                client_id, payload_id);
-
             /* snort service key, if it exists */
+            const char* snort_service_key = strtok_r(nullptr, CONF_SEPARATORS, &context); 
+            /* skipping 7th column app_snort_key*/
+            strtok_r(nullptr, CONF_SEPARATORS, &context);
+            /* parsing 8th column attributes*/
             token = strtok_r(nullptr, CONF_SEPARATORS, &context);
+            if (token) 
+            { 
+                char attr_token_buffer[MAX_TABLE_LINE_LEN]; 
+                strncpy(attr_token_buffer, token, sizeof(attr_token_buffer) - 1); 
+                attr_token_buffer[sizeof(attr_token_buffer) - 1] = '\0';
+                char* attr_token; 
+                char* attr_context; 
+                attr_token = strtok_r(attr_token_buffer, ",", &attr_context); 
+                while (attr_token) 
+                { 
+                    if (strcmp(attr_token, "~") == 0) 
+                    { 
+                        attributes |= ATTR_EMPTY; 
+                        break; 
+                    } 
+                    if (strcmp(attr_token, "evasivevpn") == 0) 
+                    { 
+                        attributes |= ATTR_APPEVASIVEVPN; 
+                    } 
+                    else if (strcmp(attr_token, "encrypteddns") == 0) 
+                    { 
+                        attributes |= ATTR_APPENCRYPTEDDNS; 
+                    } 
+                    else if (strcmp(attr_token, "multihopproxy")== 0) 
+                    { 
+                        attributes |=  ATTR_APPMULTIHOPPROXY;  
+                    } 
+                attr_token = strtok_r(nullptr, ",", &attr_context); 
+                } 
+            }
 
-            // FIXIT-RC: Sometimes the token is "~". Should we ignore those?
-            if (token)
-                entry->snort_protocol_id = add_appid_protocol_reference(token, sc);
+            AppInfoTableEntry* entry = new AppInfoTableEntry(app_id, app_name, service_id,
+                client_id, payload_id, attributes);
+
+            //Ignore "~" service key, which is used to indicate an empty service key
+            if (snort_service_key and (strcmp(snort_service_key, "~") != 0))
+                entry->snort_protocol_id = add_appid_protocol_reference(snort_service_key, sc);
 
             if (!add_entry_to_app_info_name_table(entry->app_name_key, entry))
                 delete entry;
-            else 
+            else
             {
                 if ((app_id = get_static_app_info_entry(entry->appId)))
                 {
@@ -753,5 +897,14 @@ void AppInfoManager::init_appid_info_table(const AppIdConfig& config,
                 USR_CONFIG_FILE);
         load_odp_config(odp_ctxt, filepath);
     }
+}
+
+uint32_t AppInfoManager::getAttributeBits(AppId id) 
+{  
+    AppInfoTableEntry* entry = get_app_info_entry(id); 
+    if (! entry) { 
+        return 0;    
+    } 
+    return entry->attributes;  
 }
 

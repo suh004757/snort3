@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,8 +27,13 @@
 // state.  Inspector state is stored in FlowData, and Flow manages a list
 // of FlowData items.
 
+#include <atomic>
+#include <bitset>
+#include <list>
+#include <memory>
 #include <string>
 #include <sys/time.h>
+#include <unordered_map>
 
 #include <daq_common.h>
 
@@ -39,10 +44,10 @@
 #include "framework/data_bus.h"
 #include "framework/decode_data.h"
 #include "framework/inspector.h"
-#include "network_inspectors/appid/application_ids.h"
 #include "protocols/layer.h"
 #include "sfip/sf_ip.h"
 #include "target_based/snort_protocols.h"
+#include "time/clock_defs.h"
 
 #define SSNFLAG_SEEN_CLIENT         0x00000001
 #define SSNFLAG_SEEN_SENDER         0x00000001
@@ -109,7 +114,6 @@ namespace snort
 {
 class FlowHAState;
 struct FlowKey;
-class IpsContext;
 struct Packet;
 
 typedef void (* StreamAppDataFree)(void*);
@@ -145,6 +149,7 @@ struct FlowStats
     uint64_t server_bytes;
     struct timeval start_time;
     uint64_t total_flow_latency;
+    uint64_t total_rule_latency;
 };
 
 struct LwState
@@ -156,18 +161,6 @@ struct LwState
 
     char direction;
     char ignore_direction;
-};
-
-class SO_PUBLIC StreamFlowIntf
-{
-public:
-    virtual FlowData* get_stream_flow_data(const Flow* flow) = 0;
-    virtual void set_stream_flow_data(Flow* flow, FlowData* flow_data) = 0;
-    virtual void get_stream_id(const Flow* flow, int64_t& stream_id) = 0;
-    virtual AppId get_appid_from_stream(const Flow*) { return APP_ID_NONE; }
-    // Stream based flows should override this interface to return parent flow
-    // when child flow is passed as input
-    virtual Flow* get_stream_parent_flow(Flow* cflow) { return cflow; }
 };
 
 // this struct is organized by member size for compactness
@@ -182,62 +175,65 @@ public:
         RESET,
         ALLOW
     };
-    Flow();
-    ~Flow();
+    Flow() = default;
+    virtual ~Flow();
 
     Flow(const Flow&) = delete;
     Flow& operator=(const Flow&) = delete;
 
     void init(PktType);
-    void term();
 
     void flush(bool do_cleanup = true);
     void reset(bool do_cleanup = true);
     void restart(bool dump_flow_data = true);
     void clear(bool dump_flow_data = true);
 
-    int set_flow_data(FlowData*);
-    FlowData* get_flow_data(uint32_t proto) const;
-    void free_flow_data(uint32_t proto);
-    void free_flow_data(FlowData*);
+    void set_flow_data(FlowData* fd)
+    {
+        assert(fd);
+        flow_data.set(fd);
+    }
+    FlowData* get_flow_data(unsigned id) const
+    { return flow_data.get(id); }
+    void free_flow_data(unsigned id)
+    { flow_data.erase(id); }
+    void free_flow_data(FlowData* fd)
+    {
+        if ( fd )
+            flow_data.erase(fd->get_id());
+    }
     void free_flow_data();
+    void call_handlers(Packet* p,
+        FlowDataStore::FlowDataHandlerType handler_type = FlowDataStore::HANDLER_RETRANSMIT) const
+    {
+        flow_data.call_handlers(p, handler_type);
+    }
 
-    void call_handlers(Packet* p, bool eof = false);
     void markup_packet_flags(Packet*);
     void set_client_initiate(Packet*);
     void set_direction(Packet*);
-    void set_expire(const Packet*, uint32_t timeout);
-    bool expired(const Packet*);
+    void set_expire(const Packet*, uint64_t timeout);
+    bool expired(const Packet*) const;
     void set_ttl(Packet*, bool client);
     void set_mpls_layer_per_dir(Packet*);
-    Layer get_mpls_layer_per_dir(bool);
+    Layer* get_mpls_layer_per_dir(bool);
     void swap_roles();
     void set_service(Packet*, const char* new_service);
-    bool get_attr(const std::string& key, int32_t& val);
-    bool get_attr(const std::string& key, std::string& val);
-    void set_attr(const std::string& key, const int32_t& val);
-    void set_attr(const std::string& key, const std::string& val);
-    // Use this API when the publisher of the attribute allocated memory for it and can give up its
-    // ownership after the call.
-    void set_attr(const std::string& key, std::string* val)
-    {
-        assert(stash);
-        stash->store(key, val);
-    }
 
     template<typename T>
-    bool get_attr(const std::string& key, T& val)
-    {
-        assert(stash);
-        return stash->get(key, val);
-    }
-
+    bool get_attr(const std::string& key, T& val) const
+    { return stash.get(key, val); }
     template<typename T>
-    void set_attr(const std::string& key, const T& val)
-    {
-        assert(stash);
-        stash->store(key, val);
-    }
+    void set_attr(const std::string& key, T& val)
+    { stash.store(key, val); }
+    void set_attr(const std::string& key, const std::string& val)
+    { stash.store(key, val); }
+    void set_attr(const std::string& key, StashGenericObject* val)
+    { stash.store(key, val); }
+    bool set_attr(const snort::SfIp& ip, const SnortConfig* sc = nullptr)
+    { return stash.store(ip, sc); }
+    const std::list<SfIp>* get_aux_ip_list() const
+    { return stash.get_aux_ip_list(); }
 
     uint32_t update_session_flags(uint32_t ssn_flags)
     { return ssn_state.session_flags = ssn_flags; }
@@ -257,7 +253,7 @@ public:
     void set_to_client_detection(bool enable);
     void set_to_server_detection(bool enable);
 
-    int get_ignore_direction()
+    int get_ignore_direction() const
     { return ssn_state.ignore_direction; }
 
     int set_ignore_direction(char ignore_direction)
@@ -266,20 +262,20 @@ public:
         return ssn_state.ignore_direction;
     }
 
-    bool two_way_traffic()
+    bool two_way_traffic() const
     { return (ssn_state.session_flags & SSNFLAG_SEEN_BOTH) == SSNFLAG_SEEN_BOTH; }
 
-    bool is_pdu_inorder(uint8_t dir);
+    bool is_pdu_inorder(uint8_t dir) const;
 
     bool is_direction_aborted(bool from_client) const;
 
     void set_proxied()
     { ssn_state.session_flags |= SSNFLAG_PROXIED; }
 
-    bool is_proxied()
+    bool is_proxied() const
     { return (ssn_state.session_flags & SSNFLAG_PROXIED) != 0; }
 
-    bool is_stream()
+    bool is_stream() const
     { return pkt_type == PktType::TCP or pkt_type == PktType::USER; }
 
     void block()
@@ -292,7 +288,13 @@ public:
     { return (flow_state <= FlowState::INSPECT) and !is_inspection_disabled(); }
 
     void set_state(FlowState fs)
-    { flow_state = fs; }
+    {
+        flow_state = fs;
+        if (fs > FlowState::INSPECT)
+        {
+            inspected_packet_count = flowstats.client_pkts + flowstats.server_pkts;
+        }
+    }
 
     void set_client(Inspector* ins)
     {
@@ -314,6 +316,8 @@ public:
 
     void set_clouseau(Inspector* ins)
     {
+        if (clouseau)
+            clouseau->rem_ref();
         clouseau = ins;
         clouseau->add_ref();
     }
@@ -331,6 +335,8 @@ public:
 
     void set_gadget(Inspector* ins)
     {
+        if (gadget)
+            gadget->rem_ref();
         gadget = ins;
         gadget->add_ref();
     }
@@ -345,6 +351,8 @@ public:
 
     void set_assistant_gadget(Inspector* ins)
     {
+        if (assistant_gadget)
+            assistant_gadget->rem_ref();
         assistant_gadget = ins;
         assistant_gadget->add_ref();
     }
@@ -357,6 +365,8 @@ public:
 
     void set_data(Inspector* pd)
     {
+        if (data)
+            data->rem_ref();
         data = pd;
         data->add_ref();
     }
@@ -367,7 +377,7 @@ public:
         data = nullptr;
     }
 
-    void disable_inspection()
+    virtual void disable_inspection()
     { flags.disable_inspect = true; }
 
     bool is_inspection_disabled() const
@@ -385,13 +395,13 @@ public:
     void set_hard_expiration()
     { ssn_state.session_flags |= SSNFLAG_HARD_EXPIRATION; }
 
-    bool is_hard_expiration()
+    bool is_hard_expiration() const
     { return (ssn_state.session_flags & SSNFLAG_HARD_EXPIRATION) != 0; }
 
     void set_deferred_trust(unsigned module_id, bool on)
     { deferred_trust.set_deferred_trust(module_id, on); }
 
-    bool cannot_trust()
+    bool cannot_trust() const
     { return deferred_trust.is_active(); }
 
     bool try_trust()
@@ -407,86 +417,108 @@ public:
 
     void trust();
 
-    bool trust_is_deferred()
+    bool trust_is_deferred() const
     { return deferred_trust.is_deferred(); }
+
+    void set_idle_timeout(unsigned timeout)
+    { idle_timeout = timeout; }
+
+    uint16_t get_inspected_packet_count() const
+    { return inspected_packet_count ? inspected_packet_count : (flowstats.client_pkts + flowstats.server_pkts); }
+
+    void add_inspection_duration(const uint64_t& duration)
+    {
+        if (inspected_packet_count != 0)
+            return;
+
+        inspection_duration += duration;
+    }
+
+    uint64_t get_inspection_duration() const
+    {
+#ifdef USE_TSC_CLOCK
+        return clock_usecs(inspection_duration.load());
+#else
+        return inspection_duration.load();
+#endif
+    }
+
+    uint64_t fetch_add_inspection_duration();
+
+    bool handle_allowlist();
+
+protected:
+    static void delete_mpls_layer(Layer* mpls_layer)
+    {
+        if ( mpls_layer )
+        {
+            if ( mpls_layer->length )
+                delete[] mpls_layer->start;
+            delete mpls_layer;
+        }
+    }
+    DeferredTrust deferred_trust;
+    FlowStash stash;
+    FlowDataStore flow_data;
 
 public:  // FIXIT-M privatize if possible
     // fields are organized by initialization and size to minimize
-    // void space and allow for memset of tail end of struct
+    // void space
 
-    DeferredTrust deferred_trust;
-
-    // Anything before this comment is not zeroed during construction
-    const FlowKey* key;
-    BitOp* bitop;
-    FlowHAState* ha_state;
-    FlowStash* stash;
-
-    uint8_t ip_proto;
-    PktType pkt_type; // ^^
+    const FlowKey* key = nullptr;
+    BitOp* bitop = nullptr;
+    FlowHAState* ha_state = nullptr;
 
     // these fields are always set; not zeroed
-    Flow* prev, * next;
-    Session* session;
-    Inspector* ssn_client;
-    Inspector* ssn_server;
-    Continuation* ips_cont;
+    Flow* prev = nullptr;
+    Flow* next = nullptr;
+    Session* session = nullptr;
+    Inspector* ssn_client = nullptr;
+    Inspector* ssn_server = nullptr;
+    Continuation* ips_cont = nullptr;
 
-    long last_data_seen;
-    Layer mpls_client, mpls_server;
+    long last_data_seen = 0;
+    Layer* mpls_client = nullptr;
+    Layer* mpls_server = nullptr;
 
-    // everything from here down is zeroed
     IpsContextChain context_chain;
-    FlowData* flow_data;
-    FlowStats flowstats;
-    StreamFlowIntf* stream_intf;
+    FlowStats flowstats = {};
+    class StreamFlowIntf* stream_intf = nullptr;
 
-    SfIp client_ip;
-    SfIp server_ip;
+    SfIp client_ip = {};
+    SfIp server_ip = {};
 
-    LwState ssn_state;
-    LwState previous_ssn_state;
+    LwState ssn_state = {};
+    LwState previous_ssn_state = {};
 
-    Inspector* clouseau;  // service identifier
-    Inspector* gadget;    // service handler
-    Inspector* assistant_gadget;
-    Inspector* data;
-    const char* service;
+    Inspector* clouseau = nullptr;  // service identifier
+    Inspector* gadget = nullptr;    // service handler
+    Inspector* assistant_gadget = nullptr;
+    Inspector* data = nullptr;
+    const char* service = nullptr;
 
-    uint64_t expire_time;
+    uint64_t expire_time = 0;
 
-    unsigned network_policy_id;
-    unsigned inspection_policy_id;
-    unsigned ips_policy_id;
-    unsigned reload_id;
+    std::bitset<64> data_log_filtering_state;
 
-    uint32_t tenant;
+    FilteringState filtering_state;
 
-    uint32_t default_session_timeout;
+    DAQ_Verdict last_verdict = MAX_DAQ_VERDICT;
 
-    int32_t client_intf;
-    int32_t server_intf;
-
-    int16_t client_group;
-    int16_t server_group;
-
-    uint16_t client_port;
-    uint16_t server_port;
-
-    uint16_t ssn_policy;
-    uint16_t session_state;
-
-    uint8_t inner_client_ttl;
-    uint8_t inner_server_ttl;
-    uint8_t outer_client_ttl;
-    uint8_t outer_server_ttl;
-
-    uint8_t response_count;
+    unsigned network_policy_id = 0;
+    struct timeval prev_packet_time = {0, 0};
+    
+    unsigned inspection_policy_id = 0;
+    unsigned ips_policy_id = 0;
+    unsigned reload_id = 0;
+    uint32_t default_session_timeout = 0;
+    uint32_t idle_timeout = 0;
 
     struct
     {
         bool client_initiated : 1;  // Set if the first packet on the flow was from the side that is
                                     // currently considered to be the client
+        bool key_is_reversed : 1; // The _l members are the destinations
         bool app_direction_swapped : 1; // Packet direction swapped from application perspective
         bool disable_inspect : 1;
         bool trigger_detained_packet_event : 1;
@@ -497,16 +529,47 @@ public:  // FIXIT-M privatize if possible
         bool efd_flow : 1;  // Indicate that current flow is an elephant flow
         bool svc_event_generated : 1; // Set if FLOW_NO_SERVICE_EVENT was generated for this flow
         bool retry_queued : 1; // Set if a packet was queued for retry for this flow
-    } flags;
+        bool ha_flow : 1; // Set if this flow was created by an HA message
+        bool disable_reassembly_by_ips : 1; // Set if IPS has disabled reassembly for this flow
+        bool ips_block_event_suppressed : 1; // Set if event filters have suppressed a block ips event
+        bool ips_wblock_event_suppressed : 1; // set if event filters have suppressed a would block/drop ips event
+        bool ips_pblock_event_suppressed : 1; // set if event filters have suppressed a partial block ips event
+        bool binder_action_allow : 1;
+        bool binder_action_block : 1;
+        bool in_allowlist : 1; // Set if the flow is in the allowlist
+        bool allowed_on_excess : 1; // Set if the flow is allowed on excess
+        bool do_not_decrypt :1; //set when decided to not to decrypt 
+    } flags = {};
 
-    FlowState flow_state;
+    int32_t client_intf = 0;
+    int32_t server_intf = 0;
 
-    FilteringState filtering_state;
+    int16_t client_group = 0;
+    int16_t server_group = 0;
 
-    DAQ_Verdict last_verdict = MAX_DAQ_VERDICT;
+    uint16_t client_port = 0;
+    uint16_t server_port = 0;
+
+    uint16_t ssn_policy = 0;
+    uint16_t session_state = 0;
+
+    uint8_t ip_proto = 0;
+    PktType pkt_type = PktType::NONE; // ^^
+
+    uint8_t inner_client_ttl = 0;
+    uint8_t inner_server_ttl = 0;
+    uint8_t outer_client_ttl = 0;
+    uint8_t outer_server_ttl = 0;
+
+    uint8_t response_count = 0;
+    uint8_t dump_code = 0;
+
+    FlowState flow_state = FlowState::SETUP;
 
 private:
     void clean();
+    std::atomic_ullong inspection_duration{0};
+    uint16_t inspected_packet_count{0};
 };
 
 inline void Flow::set_to_client_detection(bool enable)

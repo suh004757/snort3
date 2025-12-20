@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -64,6 +64,13 @@ void Periodic::check()
         else
             --it.time_left;
     }
+}
+
+void Periodic::unregister_handler(PeriodicHook hook)
+{
+    s_periodic_handlers.remove_if([hook](const PeriodicHookNode& node) {
+        return node.hook == hook;
+    });
 }
 
 void Periodic::unregister_all()

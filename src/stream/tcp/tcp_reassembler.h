@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -16,16 +16,33 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 //--------------------------------------------------------------------------
 
-// tcp_reassembly.h author davis mcpherson <davmcphe@cisco.com>
+// tcp_reassembler.h author davis mcpherson <davmcphe@cisco.com>
 // Created on: Jul 31, 2015
 
 #ifndef TCP_REASSEMBLER_H
 #define TCP_REASSEMBLER_H
 
-#include "stream/stream.h"
-#include "stream/tcp/segment_overlap_editor.h"
 
-class TcpReassembler : public SegmentOverlapEditor
+#include <cstdint>
+
+#include "flow/flow.h"
+#include "protocols/packet.h"
+#include "stream/pafng.h"
+#include "stream/stream.h"
+
+#include "tcp_reassembly_segments.h"
+
+namespace snort
+{
+    class StreamSplitter;
+}
+
+class TcpSegmentDescriptor;
+class TcpSegmentNode;
+class TcpStreamTracker;
+enum FinSeqNumStatus : uint8_t;
+
+class TcpReassembler
 {
 public:
 
@@ -35,75 +52,175 @@ public:
         FINAL_FLUSH_OK = -1
     };
 
-    virtual void queue_packet_for_reassembly(TcpReassemblerState&, TcpSegmentDescriptor&);
-    virtual void purge_segment_list(TcpReassemblerState&);
-    virtual void purge_flushed_ackd(TcpReassemblerState&);
-    virtual int flush_stream(
-        TcpReassemblerState&, snort::Packet* p, uint32_t dir, bool final_flush = false);
-    virtual void flush_queued_segments(
-        TcpReassemblerState&, snort::Flow* flow, bool clear, const snort::Packet* = nullptr);
-    void finish_and_final_flush(
-        TcpReassemblerState&, snort::Flow* flow, bool clear, snort::Packet*);
-    virtual bool is_segment_pending_flush(TcpReassemblerState&);
-    virtual int flush_on_data_policy(TcpReassemblerState&, snort::Packet*);
-    virtual int flush_on_ack_policy(TcpReassemblerState&, snort::Packet*);
-    virtual bool add_alert(TcpReassemblerState&, uint32_t gid, uint32_t sid);
-    virtual bool check_alerted(TcpReassemblerState&, uint32_t gid, uint32_t sid);
-    virtual int update_alert(TcpReassemblerState&, uint32_t gid, uint32_t sid,
-        uint32_t event_id, uint32_t event_second);
-    virtual void purge_alerts(TcpReassemblerState&);
+    TcpReassembler()
+    { }
 
-    uint32_t perform_partial_flush(TcpReassemblerState&, snort::Flow*, snort::Packet*&);
+    virtual ~TcpReassembler()
+    { }
+
+    virtual void init(bool server, snort::StreamSplitter* ss) = 0;
+    virtual int eval_flush_policy_on_ack(snort::Packet*) = 0;
+    virtual int eval_flush_policy_on_data(snort::Packet*) = 0;
+    virtual int eval_asymmetric_flush(snort::Packet*) = 0;
+    virtual int flush_stream(snort::Packet*, uint32_t dir, bool final_flush = false) = 0;
+    virtual void flush_queued_segments(snort::Flow* flow, bool clear, snort::Packet* = nullptr) = 0;
+    virtual void finish_and_final_flush(snort::Flow* flow, bool clear, snort::Packet*) = 0;
+    virtual uint32_t perform_partial_flush(snort::Flow*, snort::Packet*&) = 0;
+    virtual void purge_flushed_ackd() = 0;
+    virtual FlushPolicy get_flush_policy() const = 0;
+    virtual void release_splitter() = 0;
+    virtual bool is_splitter_paf() const = 0;
+    virtual bool segment_already_scanned(uint32_t seq) = 0;
+    virtual void initialize_paf() = 0;
+    virtual void reset_paf() = 0;
+    virtual void clear_paf() = 0;
+
+    // static methods for TcpReassembler per thread initialization and termination
+    static void tinit();
+    static void tterm();
 
 protected:
-    TcpReassembler() = default;
+    uint8_t packet_dir = 0;
+    bool server_side = true;
+};
 
-    void add_reassembly_segment(
-        TcpReassemblerState&, TcpSegmentDescriptor&, uint16_t len, uint32_t slide,
-        uint32_t trunc, uint32_t seq, TcpSegmentNode* left) override;
+class TcpReassemblerIgnore : public TcpReassembler
+{
+public:
+    TcpReassemblerIgnore(bool server);
 
-    void dup_reassembly_segment(
-        TcpReassemblerState&, TcpSegmentNode* left, TcpSegmentNode** retSeg) override;
-    int delete_reassembly_segment(TcpReassemblerState&, TcpSegmentNode*) override;
-    virtual void insert_segment_in_empty_seglist(TcpReassemblerState&, TcpSegmentDescriptor&);
-    virtual void insert_segment_in_seglist(TcpReassemblerState&, TcpSegmentDescriptor&);
-    virtual uint32_t get_pending_segment_count(TcpReassemblerState&, unsigned max);
-    int trim_delete_reassembly_segment(TcpReassemblerState&, TcpSegmentNode*, uint32_t flush_seq);
-    void queue_reassembly_segment(TcpReassemblerState&, TcpSegmentNode* prev, TcpSegmentNode*);
-    void init_overlap_editor(TcpReassemblerState&, TcpSegmentDescriptor&);
-    bool is_segment_fasttrack
-        (TcpReassemblerState&, TcpSegmentNode* tail, const TcpSegmentDescriptor&);
-    void show_rebuilt_packet(const TcpReassemblerState&, snort::Packet*);
-    int flush_data_segments(TcpReassemblerState&, uint32_t flush_len, snort::Packet* pdu);
-    void prep_pdu(
-        TcpReassemblerState&, snort::Flow*, snort::Packet*, uint32_t pkt_flags, snort::Packet*);
-    snort::Packet* initialize_pdu(
-        TcpReassemblerState&, snort::Packet*, uint32_t pkt_flags, struct timeval);
-    int flush_to_seq(TcpReassemblerState&, uint32_t bytes, snort::Packet*, uint32_t pkt_flags);
-    int do_zero_byte_flush(TcpReassemblerState&, snort::Packet*, uint32_t pkt_flags);
-    uint32_t get_q_footprint(TcpReassemblerState&);
-    uint32_t get_q_sequenced(TcpReassemblerState&);
-    bool is_q_sequenced(TcpReassemblerState&);
-    void final_flush(TcpReassemblerState&, snort::Packet*, uint32_t dir);
-    uint32_t get_reverse_packet_dir(TcpReassemblerState&, const snort::Packet*);
-    uint32_t get_forward_packet_dir(TcpReassemblerState&, const snort::Packet*);
-    int32_t scan_data_pre_ack(TcpReassemblerState&, uint32_t*, snort::Packet*);
-    void fallback(TcpStreamTracker&, bool server_side);
-    int32_t scan_data_post_ack(TcpReassemblerState&, uint32_t* flags, snort::Packet*);
-    void purge_to_seq(TcpReassemblerState&, uint32_t flush_seq);
+    void init(bool, snort::StreamSplitter*) override
+    { }
 
-    bool next_no_gap(const TcpSegmentNode&);
-    bool next_no_gap_c(const TcpSegmentNode&);
-    bool next_acked_no_gap_c(const TcpSegmentNode&, const TcpReassemblerState&);
-    bool fin_no_gap(const TcpSegmentNode&, const TcpReassemblerState&);
-    bool fin_acked_no_gap(const TcpSegmentNode&, const TcpReassemblerState&);
-    void update_next(TcpReassemblerState&, const TcpSegmentNode&);
-    void update_skipped_bytes(uint32_t, TcpReassemblerState&);
-    bool has_seglist_hole(TcpReassemblerState&, TcpSegmentNode&, PAF_State&, uint32_t& total,
-        uint32_t& flags);
-    void skip_seglist_hole(TcpReassemblerState&, snort::Packet*, uint32_t flags,
-        int32_t flush_amt);
-    uint32_t perform_partial_flush(TcpReassemblerState&, snort::Packet*, uint32_t flushed = 0);
+    int eval_flush_policy_on_ack(snort::Packet*) override
+    { return 0; }
+
+    int eval_flush_policy_on_data(snort::Packet*) override
+    { return 0; }
+
+    int eval_asymmetric_flush(snort::Packet*) override
+    { return 0; }
+
+    int flush_stream(snort::Packet*, uint32_t, bool) override
+    { return 0; }
+
+    void flush_queued_segments(snort::Flow*, bool, snort::Packet*) override
+    { }
+
+    void finish_and_final_flush(snort::Flow*, bool, snort::Packet*) override
+    { }
+
+    uint32_t perform_partial_flush(snort::Flow*, snort::Packet*&) override;
+
+    void purge_flushed_ackd() override
+    { }
+
+    void release_splitter() override
+    { }
+
+    bool is_splitter_paf() const override
+    { return false; }
+
+    bool segment_already_scanned(uint32_t) override
+    { return false; }
+
+    void reset_paf() override
+    { }
+
+    void clear_paf() override
+    { }
+
+    void initialize_paf() override
+    { }
+
+    FlushPolicy get_flush_policy() const override
+    { return STREAM_FLPOLICY_IGNORE; }
+
+    static TcpReassemblerIgnore* get_instance(bool server_side);
+};
+
+class  TcpReassemblerBase : public TcpReassembler
+{
+public:
+
+    // OK means FIN seen, data scanned, flush point not found, no gaps
+    enum ScanStatus {
+        FINAL_FLUSH_HOLD = -2,
+        FINAL_FLUSH_OK = -1
+    };
+
+    TcpReassemblerBase(TcpStreamTracker& trk, TcpReassemblySegments& seglist)
+        : tracker(trk), seglist(seglist)
+    { }
+
+    virtual ~TcpReassemblerBase() override
+    { }
+
+    virtual void init(bool server, snort::StreamSplitter* ss) override;
+    virtual void flush_queued_segments(snort::Flow* flow, bool clear, snort::Packet* = nullptr) override;
+    virtual void finish_and_final_flush(snort::Flow* flow, bool clear, snort::Packet*) override;
+    virtual uint32_t perform_partial_flush(snort::Flow*, snort::Packet*&) override;
+    virtual void purge_flushed_ackd() override;
+
+    void release_splitter() override
+    { splitter = nullptr; }
+
+    bool is_splitter_paf() const override
+    { return splitter && splitter->is_paf(); }
+
+    bool segment_already_scanned(uint32_t seq) override
+    {
+        if ( paf.paf_initialized() and SEQ_GT(paf.pos, seq) )
+            return true;
+        else
+            return false;
+    }
+
+    virtual void initialize_paf() override
+    {
+        // only initialize if we have a data segment queued
+        if ( !seglist.head )
+            return;
+
+       if ( !paf.paf_initialized() or !SEQ_EQ(paf.seq_num, seglist.head->start_seq()) )
+            paf.paf_initialize(seglist.head->start_seq());
+    }
+
+    void reset_paf() override
+    { paf.paf_reset(); }
+
+    void clear_paf() override
+    { paf.paf_clear(); }
+
+protected:
+    void show_rebuilt_packet(snort::Packet*);
+    int flush_data_segments(uint32_t flush_len, snort::Packet* pdu);
+    void prep_pdu(snort::Flow*, snort::Packet*, uint32_t pkt_flags, snort::Packet*);
+    snort::Packet* initialize_pdu(snort::Packet*, uint32_t pkt_flags, struct timeval);
+    int flush_to_seq(uint32_t bytes, snort::Packet*, uint32_t pkt_flags);
+    int do_zero_byte_flush(snort::Packet*, uint32_t pkt_flags);
+    uint32_t get_q_footprint();
+    uint32_t get_q_sequenced();
+    bool is_q_sequenced();
+    void final_flush(snort::Packet*, uint32_t dir);
+    bool splitter_finish(snort::Flow* flow);
+    void purge_to_seq(uint32_t flush_seq);
+
+    bool fin_no_gap(const TcpSegmentNode&);
+    bool fin_acked_no_gap(const TcpSegmentNode&);
+    uint32_t perform_partial_flush(snort::Packet*);
+    bool final_flush_on_fin(int32_t flush_amt, snort::Packet*, FinSeqNumStatus);
+    bool asymmetric_flow_flushed(uint32_t flushed, snort::Packet *p);
+
+    ProtocolAwareFlusher paf;
+    TcpStreamTracker& tracker;
+    TcpReassemblySegments& seglist;
+    snort::StreamSplitter* splitter = nullptr;
+
+    snort::Packet* last_pdu = nullptr;
+    uint8_t ignore_dir = 0;
+    bool splitter_finish_flag = false;
 };
 
 #endif
+

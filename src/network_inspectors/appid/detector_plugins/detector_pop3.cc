@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -40,7 +40,6 @@ enum POP3ClientState
 
 struct ClientPOP3Data
 {
-    int auth;
     char* username;
     POP3ClientState state;
     int detected;
@@ -122,15 +121,20 @@ struct ServicePOP3Data
     int error;
 };
 
-struct POP3DetectorData
+class POP3DetectorData : public AppIdFlowData
 {
-    ClientPOP3Data client;
-    ServicePOP3Data server;
-    int need_continue;
-};
+public:
+    POP3DetectorData()
+    {
+        server.state = POP3_STATE_CONNECT;
+        client.state = POP3_CLIENT_STATE_AUTH;
+    }
+    ~POP3DetectorData() override;
 
-static Pop3ClientDetector* pop3_client_detector;
-static Pop3ServiceDetector* pop3_service_detector;
+    ClientPOP3Data client = {};
+    ServicePOP3Data server = {};
+    int need_continue = 1;
+};
 
 static AppIdFlowContentPattern pop3_client_patterns[] =
 {
@@ -205,7 +209,6 @@ Pop3ClientDetector::Pop3ClientDetector(ClientDiscovery* cdm)
         { APP_ID_POP3S, APPINFO_FLAG_SERVICE_ADDITIONAL | APPINFO_FLAG_CLIENT_USER }
     };
 
-    pop3_client_detector = this;
     handler->register_detector(name, this, proto);
 }
 
@@ -225,7 +228,7 @@ void Pop3ClientDetector::do_custom_init()
     {
         unsigned index = 0;
 
-        for (auto& pat : tcp_patterns)
+        for (const auto& pat : tcp_patterns)
         {
             cmd_matcher->add(pat.pattern, pat.length, index++);
             if (pat.length > longest_pattern)
@@ -252,23 +255,16 @@ static int pop3_pattern_match(void* id, void*, int match_end_pos, void* data, vo
     return 1;
 }
 
-static void pop3_free_state(void* data)
+POP3DetectorData::~POP3DetectorData()
 {
-    POP3DetectorData* dd = (POP3DetectorData*)data;
-    if (dd)
+    while (server.subtype)
     {
-        ServicePOP3Data* sd = &dd->server;
-        while (sd->subtype)
-        {
-            AppIdServiceSubtype* sub = sd->subtype;
-            sd->subtype = sub->next;
-            delete sub;
-        }
-        ClientPOP3Data* cd = &dd->client;
-        if (cd->username)
-            snort_free(cd->username);
-        snort_free(dd);
+        AppIdServiceSubtype* sub = server.subtype;
+        server.subtype = sub->next;
+        delete sub;
     }
+    if (client.username)
+        snort_free(client.username);
 }
 
 static int pop3_check_line(const uint8_t** data, const uint8_t* end)
@@ -292,9 +288,9 @@ static int pop3_check_line(const uint8_t** data, const uint8_t* end)
     return 1;
 }
 
-static int pop3_server_validate(POP3DetectorData* dd, const uint8_t* data, uint16_t size,
+int Pop3ServiceDetector::pop3_server_validate(POP3DetectorData* dd, const uint8_t* data, uint16_t size,
     AppIdSession& asd, int server, AppidChangeBits& change_bits)
-{
+{    
     ServicePOP3Data* pd = &dd->server;
     const uint8_t* begin = nullptr;
 
@@ -309,7 +305,7 @@ static int pop3_server_validate(POP3DetectorData* dd, const uint8_t* data, uint1
         // fallthrough
 
     case POP3_STATE_RESPONSE:
-        if (!begin && data[0] == '+' && data[1] == ' ')
+        if (!begin && size >= 2 && data[0] == '+' && data[1] == ' ')
         {
             data += 2;
             if (pop3_check_line(&data, end))
@@ -355,7 +351,7 @@ static int pop3_server_validate(POP3DetectorData* dd, const uint8_t* data, uint1
         {
             if (pd->error)
             {
-                pop3_service_detector->add_user(asd, dd->client.username, APP_ID_POP3, false, change_bits);
+                this->add_user(asd, dd->client.username, APP_ID_POP3, false, change_bits);
                 snort_free(dd->client.username);
                 dd->client.username = nullptr;
             }
@@ -363,7 +359,7 @@ static int pop3_server_validate(POP3DetectorData* dd, const uint8_t* data, uint1
             {
                 if (dd->client.state == POP3_CLIENT_STATE_TRANS)
                 {
-                    pop3_service_detector->add_user(asd, dd->client.username, APP_ID_POP3, true, change_bits);
+                    this->add_user(asd, dd->client.username, APP_ID_POP3, true, change_bits);
                     snort_free(dd->client.username);
                     dd->client.username = nullptr;
                     dd->need_continue = 0;
@@ -554,11 +550,8 @@ POP3DetectorData* Pop3ClientDetector::get_common_data(AppIdSession& asd)
     POP3DetectorData* dd = (POP3DetectorData*)data_get(asd);
     if (!dd)
     {
-        dd = (POP3DetectorData*)snort_calloc(sizeof(POP3DetectorData));
-        data_add(asd, dd, &pop3_free_state);
-        dd->server.state = POP3_STATE_CONNECT;
-        dd->client.state = POP3_CLIENT_STATE_AUTH;
-        dd->need_continue = 1;
+        dd = new POP3DetectorData;
+        data_add(asd, dd);
         asd.set_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     }
 
@@ -567,6 +560,9 @@ POP3DetectorData* Pop3ClientDetector::get_common_data(AppIdSession& asd)
 
 int Pop3ClientDetector::validate(AppIdDiscoveryArgs& args)
 {
+    if (!pop3_service_detector)
+        return APPID_NOMATCH;
+
     const uint8_t* s = args.data;
     const uint8_t* end = (args.data + args.size);
     unsigned length;
@@ -583,7 +579,7 @@ int Pop3ClientDetector::validate(AppIdDiscoveryArgs& args)
 
     if (args.dir == APP_ID_FROM_RESPONDER)
     {
-        if (pop3_server_validate(dd, args.data, args.size, args.asd, 0, args.change_bits))
+        if (pop3_service_detector->pop3_server_validate(dd, args.data, args.size, args.asd, 0, args.change_bits))
             args.asd.clear_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
         return APPID_INPROCESS;
     }
@@ -765,13 +761,15 @@ Pop3ServiceDetector::Pop3ServiceDetector(ServiceDiscovery* sd)
         { POP3_PORT, IpProtocol::TCP, false }
     };
 
-    pop3_service_detector = this;
     handler->register_detector(name, this, proto);
 }
 
 
 int Pop3ServiceDetector::validate(AppIdDiscoveryArgs& args)
 {
+    if (!pop3_client_detector)
+        return APPID_NOMATCH;
+
     POP3DetectorData* dd;
     ServicePOP3Data* pd;
 

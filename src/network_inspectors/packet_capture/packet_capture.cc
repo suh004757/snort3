@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,7 +28,10 @@
 
 #include "framework/inspector.h"
 #include "log/messages.h"
+#include "main/thread_config.h"
+#include "packet_io/sfdaq.h"
 #include "protocols/packet.h"
+#include "utils/util.h"
 
 #ifdef UNIT_TEST
 #include "catch/snort_catch.h"
@@ -51,6 +54,7 @@ static CaptureConfig config;
 static THREAD_LOCAL pcap_t* pcap = nullptr;
 static THREAD_LOCAL pcap_dumper_t* dumper = nullptr;
 static THREAD_LOCAL struct bpf_program bpf;
+static THREAD_LOCAL unsigned packet_count = 0;
 
 // -----------------------------------------------------------------------------
 // static functions
@@ -74,11 +78,33 @@ static void _capture_term()
     pcap_freecode(&bpf);
 }
 
+static int get_dlt()
+{
+    int dlt = SFDAQ::get_base_protocol();
+    if (dlt == DLT_USER1)
+        return DLT_EN10MB;
+    return dlt;
+}
+
+static int _pcap_compile_nopcap(int snaplen_arg, int linktype_arg,
+		    struct bpf_program *program,
+		    const char *buf, int optimize, bpf_u_int32 mask)
+{
+	pcap_t *p;
+	int ret;
+
+	p = pcap_open_dead(linktype_arg, snaplen_arg);
+	if (p == NULL)
+		return (PCAP_ERROR);
+	ret = pcap_compile(p, program, buf, optimize, mask);
+	pcap_close(p);
+	return (ret);
+}
+
 static bool bpf_compile_and_validate()
 {
     // FIXIT-M This BPF compilation is not thread-safe and should be handled by the main thread
-    // and this call should use DLT from DAQ rather then hard coding DLT_EN10MB
-    if ( pcap_compile_nopcap(SNAP_LEN, DLT_EN10MB, &bpf,
+    if ( _pcap_compile_nopcap(SNAP_LEN, get_dlt(), &bpf,
         config.filter.c_str(), 1, 0) >= 0 )
     {
         if (bpf_validate(bpf.bf_insns, bpf.bf_len))
@@ -94,9 +120,18 @@ static bool bpf_compile_and_validate()
 static bool open_pcap_dumper()
 {
     string fname;
-    get_instance_file(fname, FILE_NAME);
+    if ( config.capture_path.empty() )
+        get_instance_file(fname, FILE_NAME);
+    else
+    {
+        auto file_name = std::string(FILE_NAME);
+        if ( ThreadConfig::get_instance_max() > 1 )
+            file_name.insert(file_name.find(".pcap"), 
+                            "_" + std::to_string(get_relative_instance_number()));
+        fname = config.capture_path + "/" + file_name;
+    }
 
-    pcap = pcap_open_dead(DLT_EN10MB, SNAP_LEN);
+    pcap = pcap_open_dead(get_dlt(), SNAP_LEN);
     dumper = pcap ? pcap_dump_open(pcap, fname.c_str()) : nullptr;
 
     if (dumper)
@@ -108,13 +143,18 @@ static bool open_pcap_dumper()
 }
 
 // for unit test
-static void _packet_capture_enable(const string& f, const int16_t g = -1)
+static void _packet_capture_enable(const string& f, const int16_t g = -1, const string& t = "",
+                                   const bool ci = true, const string& path = "", const unsigned max = 0)
 {
     if ( !config.enabled )
     {
         config.filter = f;
         config.enabled = true;
         config.group = g;
+        config.check_inner_pkt = ci;
+        str_to_int_vector(t, ',', config.tenants);
+        config.capture_path = path;
+        config.max_packet_count = max;
     }
 }
 
@@ -123,6 +163,10 @@ static void _packet_capture_disable()
 {
     config.enabled = false;
     config.group = -1;
+    config.tenants.clear();
+    config.check_inner_pkt = true;
+    config.capture_path.clear();
+    config.max_packet_count = 0;
     LogMessage("Packet capture disabled\n");
 }
 
@@ -130,10 +174,11 @@ static void _packet_capture_disable()
 // non-static functions
 // -----------------------------------------------------------------------------
 
-void packet_capture_enable(const string& f, const int16_t g)
+void packet_capture_enable(const string& f, const int16_t g, const string& t, const bool ci,
+                           const string& p, const unsigned max)
 {
 
-    _packet_capture_enable(f, g);
+    _packet_capture_enable(f, g, t, ci, p, max);
 
     if ( !capture_initialized() )
     {
@@ -202,8 +247,13 @@ bool PacketCapture::capture_init()
 void PacketCapture::show(const SnortConfig*) const
 {
     ConfigLogger::log_flag("enable", config.enabled);
-    if ( config.enabled )
+    if (config.enabled)
+    {
         ConfigLogger::log_value("filter", config.filter.c_str());
+        ConfigLogger::log_value("tenants", int_vector_to_str(config.tenants).c_str());
+        ConfigLogger::log_value("capture_path", config.capture_path.c_str());
+        ConfigLogger::log_value("max_packet_count", config.max_packet_count);
+    }
 }
 
 void PacketCapture::eval(Packet* p)
@@ -223,12 +273,45 @@ void PacketCapture::eval(Packet* p)
         if ( p->is_cooked() )
             return;
 
-        if ( !bpf.bf_insns || bpf_filter(bpf.bf_insns, p->pkt,
-                p->pktlen, p->pkth->pktlen) )
+        if (!config.tenants.empty())
         {
-            write_packet(p);
-            cap_count_stats.matched++;
+            uint32_t packet_tenant_id = p->pkth->tenant_id;
+            if (std::none_of(config.tenants.cbegin(), config.tenants.cend(),
+                [packet_tenant_id](uint32_t tenant_id)
+                {
+                    return packet_tenant_id == tenant_id;
+                }))
+            {
+                cap_count_stats.checked++;
+                return;
+            }
         }
+
+        bool matched_filter = false;
+        if (!bpf.bf_insns)
+        {
+            matched_filter = true;
+        }
+        else
+        {
+            const uint8_t* filter_pkt = p->pkt;
+            uint32_t filter_pkt_len = p->pktlen;
+            uint32_t filter_pkth_len = p->pkth->pktlen;
+            if (config.check_inner_pkt)
+            {
+                uint16_t inner_offset = p->get_inner_pkt_offset();
+                if (inner_offset > 0 && inner_offset < filter_pkt_len && inner_offset < filter_pkth_len)
+                {
+                    filter_pkt += inner_offset;
+                    filter_pkt_len -= inner_offset;
+                    filter_pkth_len -= inner_offset;
+                }
+            }
+            matched_filter = bpf_filter(bpf.bf_insns, filter_pkt, filter_pkt_len, filter_pkth_len);
+        }
+
+        if (matched_filter)
+            write_packet(p);
 
         cap_count_stats.checked++;
     }
@@ -238,6 +321,14 @@ void PacketCapture::eval(Packet* p)
 
 void PacketCapture::write_packet(Packet* p)
 {
+    if ( config.max_packet_count )
+    {
+        if ( packet_count >= config.max_packet_count )
+            return;
+
+        packet_count++;
+    }
+    cap_count_stats.matched++;
     struct pcap_pkthdr pcaphdr;
     pcaphdr.ts = p->pkth->ts;
     pcaphdr.caplen = p->pktlen;
@@ -276,7 +367,7 @@ static const InspectApi pc_api =
         mod_ctor,
         mod_dtor
     },
-    IT_PROBE,
+    IT_PROBE_FIRST,
     PROTO_BIT__ANY_IP | PROTO_BIT__ETH,
     nullptr, // buffers
     nullptr, // service
@@ -305,10 +396,41 @@ const BaseApi* nin_packet_capture[] =
 // --------------------------------------------------------------------------
 
 #ifdef UNIT_TEST
+
+static bool bpf_compile_and_validate_test()
+{
+    if (_pcap_compile_nopcap(SNAP_LEN, DLT_EN10MB, &bpf,
+        config.filter.c_str(), 1, 0) >= 0)
+    {
+        if (bpf_validate(bpf.bf_insns, bpf.bf_len))
+            return true;
+        else
+            WarningMessage("Unable to validate BPF filter\n");
+    }
+    else
+        WarningMessage("Unable to compile BPF filter\n");
+    return false;
+}
+
 static Packet* init_null_packet()
 {
     static Packet p(false);
     static DAQ_PktHdr_t h;
+
+    p.pkth = &h;
+    p.pkt = nullptr;
+    p.pktlen = 0;
+    h.pktlen = 0;
+
+    return &p;
+}
+
+static Packet* init_packet_with_tenant(uint32_t tenant_id)
+{
+    static Packet p(false);
+    static DAQ_PktHdr_t h;
+
+    h.tenant_id = tenant_id;
 
     p.pkth = &h;
     p.pkt = nullptr;
@@ -331,11 +453,12 @@ protected:
     {
         pcap.emplace_back(p);
         write_packet_called = true;
+        cap_count_stats.matched++;
     }
 
     bool capture_init() override
     {
-        if (bpf_compile_and_validate())
+        if (bpf_compile_and_validate_test())
         {
             dumper = (pcap_dumper_t*)1;
             return true;
@@ -402,6 +525,38 @@ TEST_CASE("lazy init", "[PacketCapture]")
     cap.eval(null_packet);
     CHECK ( (capture_initialized() == false) );
 
+    mod_dtor(mod);
+}
+
+TEST_CASE("filter tenants", "[PacketCapture]")
+{
+    auto mod = (CaptureModule*)mod_ctor();
+    auto real_cap = (PacketCapture*)pc_ctor(mod);
+
+    CHECK ( (capture_initialized() == false) );
+
+    pc_dtor(real_cap);
+    MockPacketCapture cap(mod);
+
+    _packet_capture_enable("",-1,"11,13");
+    CHECK ( (capture_initialized() == false) );
+
+    auto packet_tenants_11 = init_packet_with_tenant(11);
+    cap.write_packet_called = false;
+    cap.eval(packet_tenants_11);
+    CHECK ( cap.write_packet_called );
+
+    auto packet_tenants_13 = init_packet_with_tenant(13);
+    cap.write_packet_called = false;
+    cap.eval(packet_tenants_13);
+    CHECK ( cap.write_packet_called );
+
+    auto packet_tenants_22 = init_packet_with_tenant(22);
+    cap.write_packet_called = false;
+    cap.eval(packet_tenants_22);
+    CHECK ( !cap.write_packet_called );
+
+    _packet_capture_disable();
     mod_dtor(mod);
 }
 
@@ -490,7 +645,7 @@ TEST_CASE("bpf filter", "[PacketCapture]")
         "\x0a\x96";
 
     Packet p_match(false), p_non_match(false);
-    DAQ_PktHdr_t daq_hdr;
+    DAQ_PktHdr_t daq_hdr = {};
 
     p_match.pkth = &daq_hdr;
     p_non_match.pkth = &daq_hdr;

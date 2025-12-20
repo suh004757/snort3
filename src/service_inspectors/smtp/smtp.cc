@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -22,10 +22,10 @@
 
 #include "smtp.h"
 
+#include <random>
 #include <string>
 
 #include "detection/detection_engine.h"
-#include "detection/detection_util.h"
 #include "js_norm/js_pdf_norm.h"
 #include "log/messages.h"
 #include "log/unified2.h"
@@ -49,6 +49,13 @@
 #endif
 
 using namespace snort;
+
+// Indices in the buffer array exposed by InspectApi
+// Must remain synchronized with smtp_bufs
+enum SmtpBufId
+{
+    SMTP_FILE_DATA_ID = 1, SMTP_VBA_DATA_ID, SMTP_JS_DATA_ID
+};
 
 THREAD_LOCAL ProfileStats smtpPerfStats;
 THREAD_LOCAL SmtpStats smtpstats;
@@ -104,6 +111,7 @@ const SMTPToken smtp_known_cmds[] =
     { "XSTA",          4, CMD_XSTA, SMTP_CMD_TYPE_NORMAL },
     { "XTRN",          4, CMD_XTRN, SMTP_CMD_TYPE_NORMAL },
     { "XUSR",          4, CMD_XUSR, SMTP_CMD_TYPE_NORMAL },
+    { "X-ANONYMOUSTLS", 14, CMD_X_ANONYMOUSTLS, SMTP_CMD_TYPE_NORMAL },
     { "*",             1, CMD_ABORT, SMTP_CMD_TYPE_NORMAL },
     { nullptr,            0, 0, SMTP_CMD_TYPE_NORMAL }
 };
@@ -200,6 +208,7 @@ enum SMTPCmdGroup
 
 static void snort_smtp(SmtpProtoConf* GlobalConf, Packet* p);
 static void SMTP_ResetState(Flow*);
+static void update_eol_state(SMTPEol new_eol, SMTPEol& curr_eol_state);
 
 SmtpFlowData::SmtpFlowData() : FlowData(inspector_id)
 {
@@ -228,29 +237,44 @@ static SMTPData* get_session_data(Flow* flow)
 
 static inline PDFJSNorm* acquire_js_ctx(SMTPData& smtp_ssn, const void* data, size_t len)
 {
-    if (smtp_ssn.jsn)
+    auto reload_id = SnortConfig::get_conf()->get_reload_id();
+
+    if (smtp_ssn.jsn and smtp_ssn.jsn->get_generation_id() == reload_id)
         return smtp_ssn.jsn;
+
+    delete smtp_ssn.jsn;
+    smtp_ssn.jsn = nullptr;
 
     JSNormConfig* cfg = get_inspection_policy()->jsn_config;
     if (cfg and PDFJSNorm::is_pdf(data, len))
     {
-        smtp_ssn.jsn = new PDFJSNorm(cfg);
+        smtp_ssn.jsn = new PDFJSNorm(cfg, reload_id);
         ++smtpstats.js_pdf_scripts;
     }
 
     return smtp_ssn.jsn;
 }
 
+static uint64_t get_smtp_base_file_id()
+{
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<> distrib(SMTP_MIN_BASE_FILE_ID, SMTP_MAX_BASE_FILE_ID);
+    uint64_t randomId = distrib(gen);
+    return randomId;
+}
+
 static SMTPData* SetNewSMTPData(SmtpProtoConf* config, Packet* p)
 {
     SMTPData* smtp_ssn;
     SmtpFlowData* fd = new SmtpFlowData;
+    uint64_t base_file_id = get_smtp_base_file_id();
 
     p->flow->set_flow_data(fd);
     smtp_ssn = &fd->session;
 
     smtpstats.sessions++;
-    smtp_ssn->mime_ssn = new SmtpMime(p, &(config->decode_conf), &(config->log_config));
+    smtp_ssn->mime_ssn = new SmtpMime(p, &(config->decode_conf), &(config->log_config), base_file_id);
     smtp_ssn->mime_ssn->config = config;
     smtp_ssn->mime_ssn->set_mime_stats(&(smtpstats.mime_stats));
 
@@ -540,11 +564,14 @@ void SmtpProtoConf::show() const
 static void SMTP_ResetState(Flow* ssn)
 {
     SMTPData* smtp_ssn = get_session_data(ssn);
-    smtp_ssn->state = STATE_COMMAND;
-    smtp_ssn->state_flags = (smtp_ssn->state_flags & SMTP_FLAG_ABANDON_EVT) ? SMTP_FLAG_ABANDON_EVT : 0;
+    if( smtp_ssn )
+    {
+        smtp_ssn->state = STATE_COMMAND;
+        smtp_ssn->state_flags = (smtp_ssn->state_flags & SMTP_FLAG_ABANDON_EVT) ? SMTP_FLAG_ABANDON_EVT : 0;
 
-    delete smtp_ssn->jsn;
-    smtp_ssn->jsn = nullptr;
+        delete smtp_ssn->jsn;
+        smtp_ssn->jsn = nullptr;
+    }
 }
 
 static inline int InspectPacket(Packet* p)
@@ -696,7 +723,7 @@ static const uint8_t* SMTP_HandleCommand(SmtpProtoConf* config, Packet* p, SMTPD
     char alert_long_command_line = 0;
 
     /* get end of line and end of line marker */
-    SMTP_GetEOL(ptr, end, &eol, &eolm);
+    SMTPEol new_eol = SMTP_GetEOL(ptr, end, &eol, &eolm);
 
     /* calculate length of command line */
     cmd_line_len = eol - ptr;
@@ -867,10 +894,14 @@ static const uint8_t* SMTP_HandleCommand(SmtpProtoConf* config, Packet* p, SMTPD
          * last line in the packet as you can't pipeline the tls hello */
         if (eol == end)
         {
-            smtp_ssn->state = STATE_TLS_CLIENT_PEND;
             smtp_ssn->client_requested_starttls = true;
         }
 
+        break;
+
+    case CMD_X_ANONYMOUSTLS:
+        if (eol == end)
+            smtp_ssn->state = STATE_TLS_CLIENT_PEND;
         break;
 
     case CMD_X_LINK2STATE:
@@ -955,12 +986,14 @@ static const uint8_t* SMTP_HandleCommand(SmtpProtoConf* config, Packet* p, SMTPD
                     while ((last < eolm) && isspace((int)*last))
                         last++;
 
+                    // cppcheck-suppress knownConditionTrueFalse
                     if (((eolm - last) >= 4)
                         && (strncasecmp("LAST", (const char*)last, 4) == 0))
                     {
                         bdat_last = true;
                     }
 
+                    // cppcheck-suppress knownConditionTrueFalse
                     if (bdat_last || (dat_chunk == 0))
                         smtp_ssn->state_flags &= ~(SMTP_FLAG_BDAT);
                     else
@@ -1021,6 +1054,8 @@ static const uint8_t* SMTP_HandleCommand(SmtpProtoConf* config, Packet* p, SMTPD
        DetectionEngine::queue_event(GID_SMTP, SMTP_STARTTLS_INJECTION_ATTEMPT);
     }
 
+    update_eol_state(new_eol, smtp_ssn->client_eol);
+
     return eol;
 }
 
@@ -1064,7 +1099,7 @@ static void SMTP_ProcessClientPacket(SmtpProtoConf* config, Packet* p, SMTPData*
             break;
         case STATE_XEXCH50:
             if (smtp_normalizing)
-                SMTP_CopyToAltBuffer(p, ptr, end - ptr);
+                (void)SMTP_CopyToAltBuffer(p, ptr, end - ptr);
             if (smtp_is_data_end (p->flow))
                 smtp_ssn->state = STATE_COMMAND;
             return;
@@ -1104,6 +1139,7 @@ static void SMTP_ProcessServerPacket(
             smtp_ssn->state = STATE_TLS_DATA;
             //TLS server hello received, reset flag
             smtp_ssn->server_accepted_starttls = false;
+            smtp_ssn->client_requested_starttls = false;
         }
         else if ( !p->test_session_flags(SSNFLAG_MIDSTREAM)
             && !Stream::missed_packets(p->flow, SSN_DIR_BOTH))
@@ -1112,9 +1148,18 @@ static void SMTP_ProcessServerPacket(
         }
     }
 
-    if (smtp_ssn->state == STATE_TLS_DATA)
+    if (smtp_ssn->state == STATE_TLS_CLIENT_PEND)
     {
-        smtp_ssn->state = STATE_COMMAND;
+        if (p->flow->flags.data_decrypted)
+        {
+            smtp_ssn->state = STATE_COMMAND;
+            smtp_ssn->server_accepted_starttls = false;
+            smtp_ssn->client_requested_starttls = false;
+        }
+        else
+        {
+            smtp_ssn->state = STATE_TLS_DATA;
+        }
     }
 
     while (ptr < end)
@@ -1122,89 +1167,95 @@ static void SMTP_ProcessServerPacket(
         const uint8_t* eol;
         const uint8_t* eolm;
 
-        SMTP_GetEOL(ptr, end, &eol, &eolm);
+        SMTPEol new_eol = SMTP_GetEOL(ptr, end, &eol, &eolm);
 
         int resp_line_len = eol - ptr;
 
         /* Check for response code */
         smtp_current_search = &smtp_resp_search[0];
 
-        int resp_found = smtp_resp_search_mpse->find(
-            (const char*)ptr, resp_line_len, SMTP_SearchStrFound);
-
-        if (resp_found > 0)
+        if (smtp_ssn->state != STATE_TLS_DATA or p->flow->flags.data_decrypted)
         {
-            switch (smtp_search_info.id)
+            int resp_found = smtp_resp_search_mpse->find(
+                (const char*)ptr, resp_line_len, SMTP_SearchStrFound);
+
+            if (resp_found > 0)
             {
-            case RESP_220:
-                /* This is either an initial server response or a STARTTLS response */
-                if (smtp_ssn->state == STATE_CONNECT)
-                    smtp_ssn->state = STATE_COMMAND;
-                break;
-
-            case RESP_250:
-            case RESP_221:
-            case RESP_334:
-            case RESP_354:
-                if ((smtp_ssn->state == STATE_DATA or smtp_ssn->state == STATE_BDATA)
-                    and !p->flow->flags.data_decrypted
-                    and !(smtp_ssn->state_flags & SMTP_FLAG_ABANDON_EVT))
+                switch (smtp_search_info.id)
                 {
-                    smtp_ssn->state_flags |= SMTP_FLAG_ABANDON_EVT;
-                    DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::SSL_SEARCH_ABANDONED, p);
-                    ++smtpstats.ssl_search_abandoned;
-                }
-                break;
+                case RESP_220:
+                    /* This is either an initial server response or a STARTTLS response */
+                    if (smtp_ssn->state == STATE_CONNECT)
+                        smtp_ssn->state = STATE_COMMAND;
+                    break;
 
-            case RESP_235:
-                // Auth done
-                *next_state = STATE_COMMAND;
-                break;
+                case RESP_250:
+                case RESP_221:
+                case RESP_334:
+                case RESP_354:
+                    if ((smtp_ssn->state == STATE_DATA or smtp_ssn->state == STATE_BDATA)
+                        and !p->flow->flags.data_decrypted
+                        and !(smtp_ssn->state_flags & SMTP_FLAG_ABANDON_EVT))
+                    {
+                        smtp_ssn->state_flags |= SMTP_FLAG_ABANDON_EVT;
+                        DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::SSL_SEARCH_ABANDONED, p);
+                        ++smtpstats.ssl_search_abandoned;
+                    }
+                    break;
 
-            default:
-                if (smtp_ssn->state != STATE_COMMAND)
-                {
+                case RESP_235:
+                    // Auth done
                     *next_state = STATE_COMMAND;
-                }
-                break;
-            }
-            //Count responses of client commands, reset starttls waiting flag if response to STARTTLS is not 220
-            if (smtp_ssn->pipelined_command_counter > 0 and --smtp_ssn->pipelined_command_counter == 0 and smtp_ssn->client_requested_starttls)
-            {
-                if (smtp_search_info.id != RESP_220)
-                {
-                    smtp_ssn->client_requested_starttls = false;
-                    smtp_ssn->server_accepted_starttls = false;
-                }
-                else
-                {
-                    smtp_ssn->server_accepted_starttls = true;
+                    break;
 
-                    OpportunisticTlsEvent event(p, p->flow->service);
-                    DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::OPPORTUNISTIC_TLS, event, p->flow);
-                    ++smtpstats.starttls;
-                    if (smtp_ssn->state_flags & SMTP_FLAG_ABANDON_EVT)
-                        ++smtpstats.ssl_search_abandoned_too_soon;
+                default:
+                    if (smtp_ssn->state != STATE_COMMAND and smtp_ssn->state != STATE_TLS_DATA)
+                    {
+                        *next_state = STATE_COMMAND;
+                    }
+                    break;
+                }
+                //Count responses of client commands, reset starttls waiting flag if response to STARTTLS is not 220
+                if (smtp_ssn->pipelined_command_counter > 0 and --smtp_ssn->pipelined_command_counter == 0 and smtp_ssn->client_requested_starttls)
+                {
+                    if (smtp_search_info.id != RESP_220)
+                    {
+                        smtp_ssn->client_requested_starttls = false;
+                        smtp_ssn->server_accepted_starttls = false;
+                    }
+                    else
+                    {
+                        smtp_ssn->server_accepted_starttls = true;
+                        smtp_ssn->state = STATE_TLS_CLIENT_PEND;
+
+                        OpportunisticTlsEvent event(p, p->flow->service);
+                        DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::OPPORTUNISTIC_TLS, event, p->flow);
+                        ++smtpstats.starttls;
+                        if (smtp_ssn->state_flags & SMTP_FLAG_ABANDON_EVT)
+                            ++smtpstats.ssl_search_abandoned_too_soon;
+                    }
+                }
+            }
+            else
+            {
+                if ((smtp_ssn->session_flags & SMTP_FLAG_CHECK_SSL) &&
+                    (IsSSL(ptr, end - ptr, p->packet_flags)))
+                {
+                    smtp_ssn->state = STATE_TLS_DATA;
+                    return;
+                }
+                else if (smtp_ssn->session_flags & SMTP_FLAG_CHECK_SSL)
+                {
+                    smtp_ssn->session_flags &= ~SMTP_FLAG_CHECK_SSL;
                 }
             }
         }
-        else
-        {
-            if ((smtp_ssn->session_flags & SMTP_FLAG_CHECK_SSL) &&
-                (IsSSL(ptr, end - ptr, p->packet_flags)))
-            {
-                smtp_ssn->state = STATE_TLS_DATA;
-                return;
-            }
-            else if (smtp_ssn->session_flags & SMTP_FLAG_CHECK_SSL)
-            {
-                smtp_ssn->session_flags &= ~SMTP_FLAG_CHECK_SSL;
-            }
-        }
 
-        if ((config->max_response_line_len != 0) &&
-            (resp_line_len > config->max_response_line_len))
+        if (smtp_ssn->state != STATE_TLS_DATA)
         {
+            update_eol_state(new_eol, smtp_ssn->server_eol);
+            if ((config->max_response_line_len != 0) &&
+                (resp_line_len > config->max_response_line_len))
             DetectionEngine::queue_event(GID_SMTP, SMTP_RESPONSE_OVERFLOW);
         }
 
@@ -1372,6 +1423,25 @@ static void SMTP_RegXtraDataFuncs(SmtpProtoConf* config)
     config->xtra_ehdrs_id = Stream::reg_xtra_data_cb(SMTP_GetEmailHdrs);
 }
 
+static void update_eol_state(SMTPEol new_eol, SMTPEol& curr_eol_state)
+{
+    if (new_eol == EOL_NOT_SEEN or curr_eol_state == EOL_MIXED)
+        return;
+
+    if (curr_eol_state == EOL_NOT_SEEN)
+    {
+        curr_eol_state = new_eol;
+        return;
+    }
+
+    if ((new_eol == EOL_LF and curr_eol_state == EOL_CRLF) or
+        (new_eol == EOL_CRLF and curr_eol_state == EOL_LF))
+    {
+        curr_eol_state = EOL_MIXED;
+        DetectionEngine::queue_event(GID_SMTP, SMTP_LF_CRLF_MIX);
+    }
+}
+
 int SmtpMime::handle_header_line(
     const uint8_t* ptr, const uint8_t* eol, int max_header_len, Packet* p)
 {
@@ -1488,7 +1558,8 @@ public:
 
     void ProcessSmtpCmdsList(const SmtpCmd*);
 
-    bool get_fp_buf(snort::InspectionBuffer::Type, snort::Packet*, snort::InspectionBuffer&) override;
+    bool get_buf(snort::InspectionBuffer::Type, snort::Packet*, snort::InspectionBuffer&) override;
+    bool get_buf(unsigned id, snort::Packet* p, snort::InspectionBuffer& b) override;
 
 private:
     SmtpProtoConf* config;
@@ -1509,11 +1580,11 @@ Smtp::~Smtp()
     delete config;
 }
 
-bool Smtp::configure(SnortConfig*)
+bool Smtp::configure(SnortConfig* sc)
 {
     SMTP_RegXtraDataFuncs(config);
 
-    config->decode_conf.sync_all_depths();
+    config->decode_conf.sync_all_depths(sc);
 
     if (config->decode_conf.get_file_depth() > -1)
         config->log_config.log_filename = true;
@@ -1531,7 +1602,7 @@ void Smtp::show(const SnortConfig*) const
 
 void Smtp::eval(Packet* p)
 {
-    Profile profile(smtpPerfStats);
+    Profile profile(smtpPerfStats); // cppcheck-suppress unreadVariable
 
     // precondition - what we registered for
     assert(p->has_tcp_data());
@@ -1580,7 +1651,7 @@ void Smtp::ProcessSmtpCmdsList(const SmtpCmd* sc)
         config->cmd_config[id].max_line_len = sc->number;
 }
 
-bool Smtp::get_fp_buf(InspectionBuffer::Type ibt, Packet* p, InspectionBuffer& b)
+bool Smtp::get_buf(InspectionBuffer::Type ibt, Packet* p, InspectionBuffer& b)
 {
     SMTPData* smtp_ssn = get_session_data(p->flow);
 
@@ -1622,6 +1693,21 @@ bool Smtp::get_fp_buf(InspectionBuffer::Type ibt, Packet* p, InspectionBuffer& b
     b.len = dst_len;
 
     return dst && dst_len;
+}
+
+bool Smtp::get_buf(unsigned id, snort::Packet* p, snort::InspectionBuffer& b)
+{
+    switch (id)
+    {
+    case SMTP_FILE_DATA_ID:
+        return false;
+    case SMTP_VBA_DATA_ID:
+        return get_buf(InspectionBuffer::IBT_VBA, p, b);
+    case SMTP_JS_DATA_ID:
+        return get_buf(InspectionBuffer::IBT_JS_DATA, p, b);
+    default:
+        return false;
+    }
 }
 
 //-------------------------------------------------------------------------
@@ -1724,8 +1810,6 @@ TEST_CASE("handle_header_line", "[smtp]")
     Packet p;
     Flow flow;
     p.flow = &flow;
-    FlowStash stash;
-    p.flow->stash = &stash;
     p.context = new IpsContext(1);
     SmtpMime mime_ssn(&p, &decode_conf, &log_config);
     smtp_normalizing = true;
@@ -1755,8 +1839,6 @@ TEST_CASE("normalize_data", "[smtp]")
     Packet p;
     Flow flow;
     p.flow =& flow;
-    FlowStash stash;
-    p.flow->stash = &stash;
     p.context = new IpsContext(1);
     SmtpMime mime_ssn(&p, &decode_conf, &log_config);
     smtp_normalizing = true;

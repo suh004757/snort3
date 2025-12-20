@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -60,6 +60,7 @@ bool parse_enip_layer(const uint8_t* data,
     CipGlobalSessionData* global_data);
 
 void pack_cip_request_event(const CipRequest* request, CipEventData* cip_event_data);
+bool enip_command_valid(uint16_t command);
 
 #endif  // CIP_PARSING_H
 

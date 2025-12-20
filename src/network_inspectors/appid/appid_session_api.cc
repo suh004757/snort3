@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -26,25 +26,26 @@
 #include "appid_session_api.h"
 
 #include "flow/ha.h"
-#include "managers/inspector_manager.h"
+#include "flow/stream_flow.h"
+
 #include "appid_inspector.h"
 #include "appid_peg_counts.h"
 #include "appid_session.h"
 #include "appid_types.h"
 #include "service_plugins/service_bootp.h"
 #include "service_plugins/service_netbios.h"
+#include "network_inspectors/appid/service_plugins/service_ssl.h"
 
 #define SSL_ALLOWLIST_PKT_LIMIT 20
 
 using namespace snort;
 
-THREAD_LOCAL uint32_t AppIdSessionApi::appid_flow_data_id = 0;
+static THREAD_LOCAL uint32_t appid_flow_data_id = 0;
 
 AppIdSessionApi::AppIdSessionApi(const AppIdSession* asd, const SfIp& ip) :
-    StashGenericObject(STASH_GENERIC_OBJECT_APPID), asd(asd), initiator_ip(ip)
-{
-    session_id = std::to_string(get_instance_id()) + "." + std::to_string(++appid_flow_data_id);
-}
+    asd(asd), initiator_ip(ip),
+    session_id(std::to_string(get_instance_id()) + "." + std::to_string(++appid_flow_data_id))
+{ }
 
 AppId AppIdSessionApi::get_service_app_id() const
 {
@@ -83,12 +84,21 @@ AppId AppIdSessionApi::get_misc_app_id(uint32_t stream_index) const
     return APP_ID_NONE;
 }
 
+bool AppIdSessionApi::prefer_eve_client_over_appid_http_client() const
+{
+    return ((client.get_eve_client_app_id() > APP_ID_NONE) and pkt_thread_odp_ctxt
+        and pkt_thread_odp_ctxt->eve_http_client);
+}
+
 AppId AppIdSessionApi::get_client_app_id(uint32_t stream_index) const
 {
-    if (get_service_app_id() == APP_ID_HTTP2 or get_service_app_id() == APP_ID_HTTP3)
+    AppId service_id = get_service_app_id();
+    if (service_id == APP_ID_HTTP2 or service_id == APP_ID_HTTP3)
     {
         if ((stream_index != 0) and (stream_index >= get_hsessions_size()))
             return APP_ID_NONE;
+        else if (service_id == APP_ID_HTTP2 and prefer_eve_client_over_appid_http_client())
+            return application_ids[APP_PROTOID_CLIENT];
         else if (AppIdHttpSession* hsession = get_hsession(stream_index))
             return hsession->client.get_id();
         else if ((get_service_app_id() == APP_ID_HTTP3) and (stream_index == 0))
@@ -135,7 +145,8 @@ AppId AppIdSessionApi::get_referred_app_id(uint32_t stream_index) const
 void AppIdSessionApi::get_app_id(AppId& service, AppId& client,
     AppId& payload, AppId& misc, AppId& referred, uint32_t stream_index) const
 {
-    if (get_service_app_id() == APP_ID_HTTP2 or get_service_app_id() == APP_ID_HTTP3)
+    AppId service_id = get_service_app_id();
+    if (service_id == APP_ID_HTTP2 or service_id == APP_ID_HTTP3)
     {
         if ((stream_index != 0) and (stream_index >= get_hsessions_size()))
         {
@@ -144,8 +155,11 @@ void AppIdSessionApi::get_app_id(AppId& service, AppId& client,
         }
         else if (AppIdHttpSession* hsession = get_hsession(stream_index))
         {
-            service = get_service_app_id();
-            client = hsession->client.get_id();
+            service = service_id;
+            if (service_id == APP_ID_HTTP2 and prefer_eve_client_over_appid_http_client())
+                client = application_ids[APP_PROTOID_CLIENT];
+            else
+                client = hsession->client.get_id();
             payload = hsession->payload.get_id();
             misc = hsession->misc_app_id;
             referred = hsession->referred_payload_app_id;
@@ -160,7 +174,8 @@ void AppIdSessionApi::get_app_id(AppId& service, AppId& client,
 void AppIdSessionApi::get_app_id(AppId* service, AppId* client,
     AppId* payload, AppId* misc, AppId* referred, uint32_t stream_index) const
 {
-    if (get_service_app_id() == APP_ID_HTTP2 or get_service_app_id() == APP_ID_HTTP3)
+    AppId service_id = get_service_app_id();
+    if (service_id == APP_ID_HTTP2 or service_id == APP_ID_HTTP3)
     {
         if ((stream_index != 0) and (stream_index >= get_hsessions_size()))
         {
@@ -179,9 +194,14 @@ void AppIdSessionApi::get_app_id(AppId* service, AppId* client,
         else if (AppIdHttpSession* hsession = get_hsession(stream_index))
         {
             if (service)
-                *service = get_service_app_id();
+                *service = service_id;
             if (client)
-                *client = hsession->client.get_id();
+            {
+                if (service_id == APP_ID_HTTP2 and prefer_eve_client_over_appid_http_client())
+                    *client = application_ids[APP_PROTOID_CLIENT];
+                else
+                    *client = hsession->client.get_id();
+            }
             if (payload)
                 *payload = hsession->payload.get_id();
             if (misc)
@@ -192,15 +212,33 @@ void AppIdSessionApi::get_app_id(AppId* service, AppId* client,
         }
     }
     if (service)
-        *service = get_service_app_id();
+        *service = service_id;
     if (client)
-        *client = get_client_app_id();
+    {
+        if (service_id == APP_ID_HTTP2 and prefer_eve_client_over_appid_http_client())
+            *client = application_ids[APP_PROTOID_CLIENT];
+        else
+            *client = get_client_app_id();
+    }
     if (payload)
         *payload = get_payload_app_id();
     if (misc)
         *misc = get_misc_app_id();
     if (referred)
         *referred = get_referred_app_id();
+}
+
+bool AppIdSessionApi::is_service_over_quic() const
+{
+    switch (get_service_app_id())
+    {
+        case APP_ID_HTTP3:
+        case APP_ID_QUIC:
+        case APP_ID_SMB_OVER_QUIC:
+        case APP_ID_DNS_OVER_QUIC:
+            return true;
+    }
+    return false;
 }
 
 bool AppIdSessionApi::is_appid_inspecting_session() const
@@ -214,6 +252,19 @@ bool AppIdSessionApi::is_appid_inspecting_session() const
             (pkt_thread_odp_ctxt->get_version() != asd->get_odp_ctxt_version()))
             return false;
     }
+
+    // service is a TLS-wrapped service or SNI has been observed
+    if ( (is_service_over_ssl(get_service_app_id()) or (get_tls_host() != nullptr)) and
+         !asd->get_session_flags(APPID_SESSION_DECRYPTED) and
+         !asd->get_odp_ctxt().check_host_port_app_cache and
+         (asd->session_packet_count >= SSL_ALLOWLIST_PKT_LIMIT) )
+    {
+        return false;
+    }
+
+    if ( (get_service_app_id() == APP_ID_QUIC or  get_service_app_id() == APP_ID_HTTP3) and
+         !asd->get_session_flags(APPID_SESSION_DECRYPTED) )
+        return false;
 
     if ( asd->service_disco_state != APPID_DISCO_STATE_FINISHED or
         !asd->is_tp_appid_done() or
@@ -239,6 +290,11 @@ bool AppIdSessionApi::is_appid_inspecting_session() const
         return true;
     }
 
+    if ( get_service_app_id() == APP_ID_CIP)
+    {
+         return true;
+    }
+
     if (asd->get_odp_ctxt().check_host_port_app_cache)
         return true;
 
@@ -258,15 +314,22 @@ bool AppIdSessionApi::is_appid_available(uint32_t stream_index) const
 
 const char* AppIdSessionApi::get_client_info(uint32_t stream_index) const
 {
-    if (client.get_eve_client_app_id() > APP_ID_NONE and pkt_thread_odp_ctxt and
-        pkt_thread_odp_ctxt->eve_http_client)
-        return client.get_version();
     if (uint32_t num_hsessions = get_hsessions_size())
     {
         if (stream_index >= num_hsessions)
             return nullptr;
         else if (AppIdHttpSession* hsession = get_hsession(stream_index))
-            return hsession->client.get_version();
+        {
+            if (prefer_eve_client_over_appid_http_client())
+            {
+                if (hsession->client.get_id() == client.get_eve_client_app_id())
+                    return hsession->client.get_version();
+                else
+                    return nullptr;
+            }
+            else
+                return hsession->client.get_version();
+        }
     }
     else if (stream_index == 0)
         return client.get_version();
@@ -287,6 +350,15 @@ const char* AppIdSessionApi::get_tls_host() const
     return tls_host;
 }
 
+uint16_t AppIdSessionApi::get_tls_version() const
+{
+    if (asd and asd->tsession)
+    {
+        return asd->tsession->get_tls_version();
+    }
+    return 0;
+}
+
 const SfIp* AppIdSessionApi::get_initiator_ip() const
 {
     return &initiator_ip;
@@ -304,7 +376,28 @@ uint16_t AppIdSessionApi::get_service_port() const
 
 const AppIdDnsSession* AppIdSessionApi::get_dns_session() const
 {
-    return dsession;
+    if (asd && asd->flow->stream_intf)
+    {
+        int64_t stream_id;
+        asd->flow->stream_intf->get_stream_id(asd->flow, stream_id);
+        if (stream_id == 0xFFFFFFFF || stream_id == -1) // no stream id is processing now, pick the last processed
+        {
+            if (!dsessions.empty())
+                return std::prev(dsessions.end())->second;
+            else
+                return nullptr;
+        }
+        auto it = dsessions.find(stream_id);
+        if (it != dsessions.end())
+        {
+            return it->second;
+        }
+        return nullptr;
+    }
+    else if (!dsessions.empty()) // flow data of inspector who handles stream_intf got deleted, take the last one
+        return std::prev(dsessions.end())->second;
+    else
+        return dsession;
 }
 
 bool AppIdSessionApi::is_http_inspection_done() const
@@ -432,7 +525,10 @@ void AppIdSessionApi::get_first_stream_app_ids(AppId& service_id, AppId& client_
     }
     else if (AppIdHttpSession* hsession = get_hsession(0))
     {
-        client_id = hsession->client.get_id();
+        if (service_id == APP_ID_HTTP2 and prefer_eve_client_over_appid_http_client())
+            client_id = application_ids[APP_PROTOID_CLIENT];
+        else
+            client_id = hsession->client.get_id();
         payload_id = hsession->payload.get_id();
         misc_id = hsession->misc_app_id;
     }
@@ -461,7 +557,10 @@ void AppIdSessionApi::get_first_stream_app_ids(AppId& service_id, AppId& client_
     }
     else if (AppIdHttpSession* hsession = get_hsession(0))
     {
-        client_id = hsession->client.get_id();
+        if (service_id == APP_ID_HTTP2 and prefer_eve_client_over_appid_http_client())
+            client_id = application_ids[APP_PROTOID_CLIENT];
+        else
+            client_id = hsession->client.get_id();
         payload_id = hsession->payload.get_id();
     }
     else if (service_id == APP_ID_HTTP3)
@@ -481,10 +580,20 @@ const AppIdHttpSession* AppIdSessionApi::get_http_session(uint32_t stream_index)
     return get_hsession(stream_index);
 }
 
+const AppIdHttpSession* AppIdSessionApi::get_matching_http_session(int64_t stream_id) const
+{
+    for (uint32_t stream_index=0; stream_index < hsessions.size(); stream_index++)
+    {
+        if(stream_id == hsessions[stream_index]->get_httpx_stream_id())
+            return hsessions[stream_index].get();
+    }
+    return nullptr;
+}
+
 AppIdHttpSession* AppIdSessionApi::get_hsession(uint32_t stream_index) const
 {
     if (stream_index < hsessions.size())
-        return hsessions[stream_index];
+        return hsessions[stream_index].get();
     else
         return nullptr;
 }

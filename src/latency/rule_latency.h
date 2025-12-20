@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,10 +21,18 @@
 #ifndef RULE_LATENCY_H
 #define RULE_LATENCY_H
 
+#include "main/snort_types.h"
+
 struct detection_option_tree_root_t;
 namespace snort
 {
 struct Packet;
+}
+
+namespace rule_latency
+{
+    SO_PUBLIC bool force_enabled();
+    SO_PUBLIC void set_force_enable(bool force);
 }
 
 class RuleLatency

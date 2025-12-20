@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -31,6 +31,10 @@ struct CaptureConfig
     bool enabled;
     int16_t group;
     std::string filter;
+    std::vector<uint32_t> tenants;
+    bool check_inner_pkt;
+    std::string capture_path;
+    unsigned max_packet_count = 0;
 };
 
 struct CaptureStats

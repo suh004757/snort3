@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2022-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2022-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -22,6 +22,7 @@
 
 #include <cstring>
 #include <sstream>
+#include <stack>
 #include <unordered_set>
 
 #include "main/snort_types.h"
@@ -38,14 +39,16 @@ public:
     {
         EOS = 0,
         NOT_NAME_IN_DICTIONARY_KEY,
-        INCOMPLETE_ARRAY_IN_DICTIONARY,
+        INCORRECT_BRACKETS_NESTING,
         STREAM_NO_LENGTH,
         UNEXPECTED_SYMBOL,
+        TOKEN_TOO_LONG,
+        DICTIONARY_NESTING_OVERFLOW,
         MAX
     };
 
     PDFTokenizer() = delete;
-    explicit PDFTokenizer(std::istream& in, std::ostream& out);
+    explicit PDFTokenizer(std::istream& in, std::ostream& out, char*& state_buf, int& state_len, int dictionaries_max_size);
     ~PDFTokenizer() override;
 
     PDFRet process();
@@ -53,9 +56,15 @@ public:
 private:
     int yylex() override;
 
+    void state_add(int len);
+    void state_store();
+    void state_clear();
+    void state_act();
+
     PDFRet h_dict_open();
     PDFRet h_dict_close();
     PDFRet h_dict_name();
+    PDFRet h_dict_number();
     PDFRet h_dict_other();
     inline bool h_lit_str();
     inline bool h_hex_str();
@@ -67,8 +76,12 @@ private:
     PDFRet h_hex_hex2chr_u16();
     PDFRet h_lit_u16();
     PDFRet h_lit_u16_unescape();
+    PDFRet h_array_nesting();
     PDFRet h_stream_open();
-    PDFRet h_stream();
+    void h_stream();
+    void h_stream_part_close();
+    PDFRet h_stream_dump_remainder();
+    PDFRet h_stream_dump_remainder_u16();
     bool h_stream_close();
     void h_stream_length();
     void h_ref();
@@ -101,9 +114,10 @@ private:
     struct ObjectDictionary
     {
         void clear()
-        { key_value = true; array_level = 0; }
+        { key_value = true; consecutive_number = false; array_level = 0; }
 
         bool key_value = true;
+        bool consecutive_number = false;
         int array_level = 0;
     };
 
@@ -115,18 +129,34 @@ private:
         char key[PDFTOKENIZER_NAME_MAX_SIZE] = {0};
     };
 
+    struct IndirectObject
+    {
+        void clear()
+        { ref_met = false; }
+
+        bool ref_met = false;
+    };
+
     struct Stream
     {
         int rem_length = -1;
+        int endstream_part = 0;
         bool is_js = false;
+        bool is_ref_len = false;
     };
+
+    char*& state_buf;
+    int& state_len;
+    bool state_added = false;
 
     ObjectString obj_string;
     ObjectArray obj_array;
-    ObjectDictionary obj_dictionary;
+    std::stack<ObjectDictionary> dictionaries;
     DictionaryEntry obj_entry;
     Stream obj_stream;
+    IndirectObject indirect_obj;
     std::unordered_set<unsigned int> js_stream_refs;
+    unsigned dictionaries_max_size;
 
     // represents UTF-16BE code point
     struct
@@ -139,12 +169,12 @@ private:
 
 bool PDFTokenizer::h_lit_str()
 {
-    return obj_dictionary.array_level == obj_array.nesting_level and !strcmp(obj_entry.key, "/JS");
+    return dictionaries.top().array_level == obj_array.nesting_level and !strcmp(obj_entry.key, "/JS");
 }
 
 bool PDFTokenizer::h_hex_str()
 {
-    return obj_dictionary.array_level == obj_array.nesting_level and !strcmp(obj_entry.key, "/JS");
+    return dictionaries.top().array_level == obj_array.nesting_level and !strcmp(obj_entry.key, "/JS");
 }
 
 bool PDFTokenizer::h_lit_open()
@@ -159,7 +189,9 @@ bool PDFTokenizer::h_lit_close()
 
 void PDFTokenizer::h_ind_obj_close()
 {
+    indirect_obj.clear();
     obj_stream.is_js = false;
+    obj_stream.is_ref_len = false;
 }
 
 }

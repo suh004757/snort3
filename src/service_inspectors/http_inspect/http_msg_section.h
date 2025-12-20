@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -20,9 +20,8 @@
 #ifndef HTTP_MSG_SECTION_H
 #define HTTP_MSG_SECTION_H
 
-#include "detection/detection_util.h"
 #include "framework/cursor.h"
-#include "framework/pdu_section.h"	
+#include "framework/pdu_section.h"
 #include "protocols/packet.h"
 
 #include "http_buffer_info.h"
@@ -83,6 +82,7 @@ public:
 
     int32_t get_status_code_num() const { return status_code_num; }
 
+    static void clear_tmp_buffers();
     virtual void clear();
     bool is_clear() { return cleared; }
 
@@ -91,6 +91,11 @@ public:
     int32_t get_max_header_line(const HttpBufferInfo& buf) const;
     int32_t get_num_cookies(const HttpBufferInfo& buf) const;
     HttpEnums::VersionId get_version_id(const HttpBufferInfo& buf) const;
+
+    static uint32_t get_section_len(const HttpMsgSection* sec)
+    { return (sec != nullptr) ? sec->get_length() : 0; }
+    virtual uint32_t get_length() const
+    { return (msg_text.length() > 0) ? msg_text.length() : 0; }
 
     HttpMsgSection* next = nullptr;
 
@@ -120,10 +125,10 @@ protected:
     bool cleared = false;
 
     // Pointers to related message sections in the same transaction
-    HttpMsgRequest* request;
-    HttpMsgStatus* status;
-    HttpMsgHeader* header[2];
-    HttpMsgTrailer* trailer[2];
+    HttpMsgRequest* request = nullptr;
+    HttpMsgStatus* status = nullptr;
+    HttpMsgHeader* header[2] = {nullptr, nullptr};
+    HttpMsgTrailer* trailer[2] = {nullptr, nullptr};
 
 
     // Convenience methods shared by multiple subclasses
@@ -137,6 +142,17 @@ protected:
     void print_section_wrapup(FILE* output) const;
     void print_peg_counts(FILE* output) const;
 #endif
+
+private:
+    const Field& get_tmp_buffer(const HttpBufferInfo& buf);
+    Field* compute_http_method_str(const HttpBufferInfo& buf);
+    Field* compute_http_request_size(const HttpBufferInfo& buf);
+    Field* compute_http_response_size(const HttpBufferInfo& buf);
+    Field* compute_http_version_str(const HttpBufferInfo& buf);
+    Field* compute_http_user_agent_str(const HttpBufferInfo& buf);
+    Field* compute_http_referer_str(const HttpBufferInfo& buf);
+    Field* compute_detail_119_20(const HttpBufferInfo& buf);
+    Field* compute_detail_119_287(const HttpBufferInfo& buf);
 };
 
 #endif

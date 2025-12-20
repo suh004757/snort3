@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -26,11 +26,11 @@
 
 DirectoryList :: ~DirectoryList()
 {
-    std::unordered_map<char*, FileProperty*>::iterator it = oleentry.begin();
+    auto it = oleentry.begin();
 
     while (it != oleentry.end())
     {
-        FileProperty* node =  it->second;
+        FileProperty* node = *it;
         delete[] node->get_name();
         delete node;
         it = oleentry.erase(it);
@@ -68,12 +68,20 @@ void OleFile :: walk_directory_list()
 
     dir_list = new DirectoryList();
 
+    std::unordered_set<int32_t> visited_dir_sectors;
     while (current_sector > INVALID_SECTOR)
     {
+        if (visited_dir_sectors.count(current_sector)) {
+            VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+                "Potential loop in Directory FAT sector chain at sector %d. Aborting walk_directory_list.\n", current_sector);
+            return;
+        }
+        visited_dir_sectors.insert(current_sector);
         const uint8_t* buf = file_buf;
         uint32_t start_offset = get_fat_offset(current_sector);
 
-        if ((start_offset + sector_size) > buf_len)
+        // Integer overflow check
+        if (start_offset + sector_size < start_offset || (start_offset + sector_size) > buf_len)
             return;
 
         buf += start_offset;
@@ -86,12 +94,12 @@ void OleFile :: walk_directory_list()
             name_buf = new uint8_t[32];
 
             // The filename is UTF16 encoded and will be of the size 64 bytes.
-            dir_list->utf_state = new snort::UtfDecodeSession();
+            snort::UtfDecodeSession utf_state;
             if (!header->get_byte_order())
-                dir_list->utf_state->set_decode_utf_state_charset(CHARSET_UTF16LE);
+                utf_state.set_decode_utf_state_charset(CHARSET_UTF16LE);
             else
-                dir_list->utf_state->set_decode_utf_state_charset(CHARSET_UTF16BE);
-            dir_list->utf_state->decode_utf(buf, OLE_MAX_FILENAME_LEN_UTF16, name_buf,
+                utf_state.set_decode_utf_state_charset(CHARSET_UTF16BE);
+            utf_state.decode_utf(buf, OLE_MAX_FILENAME_LEN_UTF16, name_buf,
                 OLE_MAX_FILENAME_ASCII, &bytes_copied);
 
             node->set_name(name_buf);
@@ -119,6 +127,7 @@ void OleFile :: walk_directory_list()
 
             if (strcmp(file_name, ROOT_ENTRY) == 0)
                 dir_list->set_mini_stream_sector(node->get_starting_sector());
+
             object_type type = node->get_file_type();
             // check for all the empty/non valid entries in the directory list.
             if (!(type == ROOT_STORAGE or type == STORAGE or type == STREAM))
@@ -127,9 +136,8 @@ void OleFile :: walk_directory_list()
                 delete[] name_buf;
             }
             else
-                dir_list->oleentry.insert({ file_name, node });
+                dir_list->oleentry.emplace_back(node);
             count++;
-            delete dir_list->utf_state;
         }
         // Reading the next sector of current_sector by referring the FAT list array.
         // A negative number suggests the end of directory entry array and there are
@@ -146,13 +154,16 @@ void OleFile :: walk_directory_list()
 
 FileProperty* DirectoryList :: get_file_node(char* name)
 {
-    std::unordered_map<char*, FileProperty*>::iterator it;
+    auto it = std::find_if(oleentry.begin(), oleentry.end(),
+        [name](const auto& curr)
+        {
+            return !strcmp(curr->get_name(), name);
+        });
 
-    it = oleentry.find(name);
+    if (it == oleentry.end())
+        return nullptr;
 
-    if (it != oleentry.end())
-        return(it->second);
-    return nullptr;
+    return *it;
 }
 
 // Every index of fat_list array is the fat sector ID and the value present
@@ -220,10 +231,15 @@ int32_t OleFile :: get_mini_fat_offset(int32_t sec_id)
     int32_t sec_position, mini_sec_position, count, current_sector;
     int32_t byte_offset, mini_fat_persector;
 
+    if (header->get_mini_sector_size() == 0)
+        return -1;
+    
     mini_fat_persector = header->get_sector_size() / header->get_mini_sector_size();
 
     if (sec_id >=  mini_fat_persector)
     {
+        if (mini_fat_persector == 0)
+            return -1;
         sec_position = sec_id/mini_fat_persector;
         mini_sec_position = sec_id % mini_fat_persector;
     }
@@ -272,9 +288,8 @@ uint32_t OleFile :: find_bytes_to_copy(uint32_t byte_offset, uint32_t data_len,
     return bytes_to_copy;
 }
 
-void OleFile :: get_file_data(char* file, uint8_t*& file_data, uint32_t& data_len)
+void OleFile :: get_file_data(FileProperty* node, uint8_t*& file_data, uint32_t& data_len)
 {
-    FileProperty* node = dir_list->get_file_node(file);
     data_len = 0;
 
     if (node)
@@ -288,7 +303,19 @@ void OleFile :: get_file_data(char* file, uint8_t*& file_data, uint32_t& data_le
         starting_sector = node->get_starting_sector();
         stream_size = node->get_stream_size();
 
-        file_data = new uint8_t[stream_size];
+        if (stream_size == 0 || stream_size > MAX_STREAM_SIZE) {
+            VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+                "Requested stream_size %u is invalid or too large (max %u). Allocation aborted.\n", stream_size, MAX_STREAM_SIZE);
+            file_data = nullptr;
+            return;
+        }
+
+        file_data = new (std::nothrow) uint8_t[stream_size];
+        if (!file_data) {
+            VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+                "Memory allocation failed for stream_size %u.\n", stream_size);
+            return;
+        }
         temp_data = file_data;
         if (stream_size <= header->get_minifat_cutoff())
             is_fat = MINIFAT_SECTOR;
@@ -297,8 +324,15 @@ void OleFile :: get_file_data(char* file, uint8_t*& file_data, uint32_t& data_le
         {
             int32_t current_sector = starting_sector;
             uint16_t sector_size = header->get_sector_size();
+            std::unordered_set<int32_t> visited_sectors;
             while (current_sector > INVALID_SECTOR)
             {
+                if (visited_sectors.count(current_sector)) {
+                    VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+                        "Potential loop in FAT sector chain at sector %d. Aborting get_file_data.\n", current_sector);
+                    return;
+                }
+                visited_sectors.insert(current_sector);
                 byte_offset = get_fat_offset(current_sector);
                 if (byte_offset > buf_len)
                     return;
@@ -318,11 +352,21 @@ void OleFile :: get_file_data(char* file, uint8_t*& file_data, uint32_t& data_le
         {
             int32_t mini_sector = node->get_starting_sector();
             uint16_t mini_sector_size = header->get_mini_sector_size();
+            std::unordered_set<int32_t> visited_mini_sectors;
             while (mini_sector > INVALID_SECTOR)
             {
-                byte_offset = get_mini_fat_offset(mini_sector);
-                if (byte_offset > buf_len)
+                if (visited_mini_sectors.count(mini_sector)) {
+                    VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+                        "Potential loop in Mini-FAT sector chain at sector %d. Aborting get_file_data.\n", mini_sector);
                     return;
+                }
+                visited_mini_sectors.insert(mini_sector);
+                int32_t check_offset = get_mini_fat_offset(mini_sector);
+                if (check_offset < 0 || static_cast<uint32_t>(check_offset) > buf_len)
+                    return;
+
+                byte_offset = static_cast<uint32_t>(check_offset);
+
 
                 bytes_to_copy = find_bytes_to_copy(byte_offset, data_len,
                                     stream_size, mini_sector_size);
@@ -351,30 +395,41 @@ void OleFile :: populate_fat_list()
     VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL, CURRENT_PACKET,
         "Reading the FAT list array.\n");
     fat_list_len = ( header->get_fat_sector_count() * header->get_sector_size() ) / 4;
-    if (fat_list_len < 1)
+
+    if (fat_list_len < 1 || fat_list_len > MAX_STREAM_SIZE)
     {
-        VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL, CURRENT_PACKET,
-            "FAT list array is empty.\n");
+        VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+            "FAT list length %d is invalid or too large (max %d). Allocation aborted.\n", fat_list_len, MAX_STREAM_SIZE);
+        fat_list = nullptr;
         return;
     }
 
-    fat_list = new int32_t[fat_list_len];
+    fat_list = new (std::nothrow) int32_t[fat_list_len];
+    if (!fat_list) {
+        VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+            "Memory allocation failed for FAT list length %d.\n", fat_list_len);
+        return;
+    }
 
-    memset(fat_list, -1, fat_list_len);
+    memset(fat_list, -1, fat_list_len * sizeof(int32_t));
 
     current_sector = fat_sector;
     while (current_sector > INVALID_SECTOR)
     {
-        uint32_t byte_offset = OLE_HEADER_LEN + (current_sector * header->get_sector_size());
+        uint32_t sector_size = header->get_sector_size();
+        uint32_t byte_offset = OLE_HEADER_LEN + (current_sector * sector_size);
+
+        // Integer overflow check
+        if (byte_offset + sector_size < byte_offset || (byte_offset + sector_size) > buf_len)
+            return;
 
         const uint8_t* buf = file_buf;
-
         buf += byte_offset;
 
         if ((byte_offset + header->get_sector_size()) > buf_len)
             return;
 
-        while ((count - (fat_sector_curr_cnt * max_secchain_cnt)) < (max_secchain_cnt))
+        while ((count - (fat_sector_curr_cnt * max_secchain_cnt)) < (max_secchain_cnt) and count < fat_list_len)
         {
             if (!header->get_byte_order())
                 fat_list[count] = LETOHL_UNALIGNED(buf);
@@ -382,6 +437,9 @@ void OleFile :: populate_fat_list()
                 fat_list[count] = BETOHL_UNALIGNED(buf);
             count++;
             buf += 4;
+        }
+        if (count >= fat_list_len) {
+            break;
         }
         fat_sector_curr_cnt++;
         if (fat_sector_curr_cnt < MAX_DIFAT_SECTORS)
@@ -407,31 +465,46 @@ void OleFile :: populate_mini_fat_list()
     VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL, CURRENT_PACKET,
         "Reading the Mini-FAT list array.\n");
     mini_fat_list_len = ( header->get_minifat_count() * header->get_sector_size() )  / 4;
-    if (mini_fat_list_len < 1)
+
+    if (mini_fat_list_len < 1 || mini_fat_list_len > MAX_STREAM_SIZE)
     {
-        VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL, CURRENT_PACKET,
-            "Mini-FAT list array is empty.\n");
+        VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+            "Mini-FAT list length %d is invalid or too large (max %d). Allocation aborted.\n", mini_fat_list_len, MAX_STREAM_SIZE);
+        mini_fat_list = nullptr;
         return;
     }
 
-    mini_fat_list = new int32_t[mini_fat_list_len];
+    mini_fat_list = new (std::nothrow) int32_t[mini_fat_list_len];
+    if (!mini_fat_list) {
+        VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+            "Memory allocation failed for Mini-FAT list length %d.\n", mini_fat_list_len);
+        return;
+    }
 
-    memset(mini_fat_list, -1, mini_fat_list_len);
+    memset(mini_fat_list, -1, mini_fat_list_len * sizeof(int32_t));
 
     current_sector = minifat_sector;
     int32_t minfat_curr_cnt = 0;
+    std::unordered_set<int32_t> visited_mini_fat_sectors;
     while (current_sector > INVALID_SECTOR)
     {
-        uint32_t byte_offset = OLE_HEADER_LEN + (current_sector * header->get_sector_size());
+        uint32_t sector_size = header->get_sector_size();
+        if (visited_mini_fat_sectors.count(current_sector)) {
+            VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, CURRENT_PACKET,
+                "Potential loop in Mini-FAT FAT sector chain at sector %d. Aborting populate_mini_fat_list.\n", current_sector);
+            return;
+        }
+        visited_mini_fat_sectors.insert(current_sector);
+        uint32_t byte_offset = OLE_HEADER_LEN + (current_sector * sector_size);
 
-        if ((byte_offset + header->get_sector_size()) > buf_len)
+        // Integer overflow check
+        if (byte_offset + sector_size < byte_offset || (byte_offset + sector_size) > buf_len)
             return;
 
         const uint8_t* buf = file_buf;
-
         buf += byte_offset;
 
-        while ((count - (minfat_curr_cnt * max_secchain_cnt)) < max_secchain_cnt)
+        while ((count - (minfat_curr_cnt * max_secchain_cnt)) < max_secchain_cnt and count < mini_fat_list_len)
         {
             if (!header->get_byte_order())
                 mini_fat_list[count] = LETOHL_UNALIGNED(buf);
@@ -439,6 +512,9 @@ void OleFile :: populate_mini_fat_list()
                 mini_fat_list[count] = BETOHL_UNALIGNED(buf);
             count++;
             buf += 4;
+        }
+        if (count >= mini_fat_list_len) {
+            break;
         }
         minfat_curr_cnt++;
         int32_t next_sector = get_next_fat_sector(current_sector);
@@ -561,14 +637,6 @@ int32_t cli_readn(const uint8_t*& fd, uint32_t& data_len, void* buff, int32_t co
 void OleFile :: decompression(const uint8_t* data, uint32_t& data_len, uint8_t*& local_vba_buffer,
     uint32_t& vba_buffer_offset)
 {
-    int16_t header;
-    bool flagCompressed;
-    unsigned char buffer[VBA_COMPRESSION_WINDOW]={ };
-    uint16_t token;
-    unsigned int pos, shift, mask, distance;
-    uint8_t flag;
-    bool clean;
-
     if (!data)
         return;
 
@@ -579,11 +647,11 @@ void OleFile :: decompression(const uint8_t* data, uint32_t& data_len, uint8_t*&
         return;
     }
 
-    header = LETOHS_UNALIGNED(data + 1);
+    int16_t data_header = LETOHS_UNALIGNED(data + 1);
 
-    flagCompressed = header & 0x8000;
+    bool flagCompressed = 0 != (data_header & 0x8000);
 
-    if (((header >> 12) & 0x07) != 0b011)
+    if (((data_header >> 12) & 0x07) != 0b011)
     {
         VBA_DEBUG(vba_data_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL, CURRENT_PACKET,
             "Invalid Chunk signature.\n");
@@ -592,35 +660,35 @@ void OleFile :: decompression(const uint8_t* data, uint32_t& data_len, uint8_t*&
     data += 3;
     data_len -= 3;
 
+    unsigned char buffer[VBA_COMPRESSION_WINDOW]={ };
     if (flagCompressed == 0)
     {
         memcpy(&buffer, data, data_len);
         return;
     }
 
-    pos = 0;
-    clean = 1;
+    unsigned pos = 0;
+    bool clean = true;
     uint32_t size = data_len;
+    uint8_t flag;
     while (cli_readn(data, size, &flag, 1))
     {
-        for (mask = 1; mask < 0x100; mask <<= 1)
+        for (unsigned mask = 1; mask < 0x100; mask <<= 1)
         {
             unsigned int winpos = pos % VBA_COMPRESSION_WINDOW;
             if (flag & mask)
             {
-                uint16_t len;
-                uint32_t srcpos;
-
+                uint16_t token;
                 if (!cli_readn(data, size, &token, 2))
                     return;
 
-                shift    = 12 - (winpos > 0x10) - (winpos > 0x20) - (winpos > 0x40) - (winpos >
+                unsigned shift = 12 - (winpos > 0x10) - (winpos > 0x20) - (winpos > 0x40) - (winpos >
                     0x80) - (winpos > 0x100) - (winpos > 0x200) - (winpos > 0x400) - (winpos >
                     0x800);
-                len      = (uint16_t)((token & ((1 << shift) - 1)) + 3);
-                distance = token >> shift;
+                uint16_t len = (uint16_t)((token & ((1 << shift) - 1)) + 3);
+                unsigned distance = token >> shift;
 
-                srcpos = pos - distance - 1;
+                uint32_t srcpos = pos - distance - 1;
                 if ((((srcpos + len) % VBA_COMPRESSION_WINDOW) < winpos)and
                         ((winpos + len) < VBA_COMPRESSION_WINDOW) and
                         (((srcpos % VBA_COMPRESSION_WINDOW) + len) < VBA_COMPRESSION_WINDOW) and
@@ -642,17 +710,18 @@ void OleFile :: decompression(const uint8_t* data, uint32_t& data_len, uint8_t*&
             {
                 if ((pos != 0)and (winpos == 0) and clean)
                 {
+                    uint16_t token;
                     if (cli_readn(data, size, &token, 2) != 2)
                     {
                         return;
                     }
-                    clean = 0;
+                    clean = false;
                     break;
                 }
                 if (cli_readn(data, size,  &buffer[winpos], 1) == 1)
                     pos++;
             }
-            clean = 1;
+            clean = true;
         }
     }
 
@@ -669,19 +738,19 @@ void OleFile :: decompression(const uint8_t* data, uint32_t& data_len, uint8_t*&
 // Function to extract the VBA data and send it for RLE decompression.
 void OleFile :: find_and_extract_vba(uint8_t*& vba_buf, uint32_t& vba_buf_len)
 {
-    std::unordered_map<char*, FileProperty*>::iterator it = dir_list->oleentry.begin();
+    auto it = dir_list->oleentry.begin();
     uint32_t vba_buffer_offset = 0;
     vba_buf = new uint8_t[MAX_VBA_BUFFER_LEN + 1]();
 
     while (it != dir_list->oleentry.end())
     {
-        FileProperty* node = it->second;
+        FileProperty* node = *it;
         ++it;
         if (node->get_file_type() == STREAM)
         {
             uint8_t* data = nullptr;
             uint32_t data_len;
-            get_file_data(node->get_name(), data, data_len);
+            get_file_data(node, data, data_len);
             uint8_t* data1 = data;
             int32_t offset = get_file_offset(data, data_len);
             if (offset <= 0)

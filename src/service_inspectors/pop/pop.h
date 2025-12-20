@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -45,6 +45,9 @@
 #define POP_FLAG_GOT_NON_REBUILT            0x00000008
 #define POP_FLAG_CHECK_SSL                  0x00000010
 #define POP_FLAG_ABANDON_EVT               0x00000020
+
+#define POP_MIN_BASE_FILE_ID 1
+#define POP_MAX_BASE_FILE_ID 10000000
 
 typedef enum _POPCmdEnum
 {
@@ -137,7 +140,7 @@ public:
 
 public:
     static unsigned inspector_id;
-    POPData session;
+    POPData session = {};
 };
 
 #endif

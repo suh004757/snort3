@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -26,12 +26,16 @@
 
 #include <daq.h>
 
+#if 0 // defined (__SANITIZE_ADDRESS__) && defined (REG_TEST)
+    #include <sanitizer/asan_interface.h>
+#endif
 #include <thread>
 
 #include "detection/context_switcher.h"
 #include "detection/detect.h"
 #include "detection/detection_engine.h"
 #include "detection/ips_context.h"
+#include "detection/event_trace.h"
 #include "detection/tag.h"
 #include "file_api/file_service.h"
 #include "filters/detection_filter.h"
@@ -43,22 +47,25 @@
 #include "framework/data_bus.h"
 #include "latency/packet_latency.h"
 #include "latency/rule_latency.h"
+#include "latency/latency_config.h"
 #include "log/messages.h"
 #include "main/swapper.h"
 #include "main.h"
 #include "managers/action_manager.h"
+#include "managers/connector_manager.h"
+#include "managers/codec_manager.h"
 #include "managers/inspector_manager.h"
 #include "managers/ips_manager.h"
 #include "managers/event_manager.h"
 #include "managers/module_manager.h"
 #include "memory/memory_cap.h"
 #include "packet_io/active.h"
+#include "packet_io/packet_tracer.h"
 #include "packet_io/sfdaq.h"
 #include "packet_io/sfdaq_config.h"
 #include "packet_io/sfdaq_instance.h"
 #include "packet_io/sfdaq_module.h"
-#include "packet_tracer/packet_tracer.h"
-#include "profiler/profiler.h"
+#include "profiler/profiler_impl.h"
 #include "pub_sub/daq_message_event.h"
 #include "pub_sub/finalize_packet_event.h"
 #include "side_channel/side_channel.h"
@@ -97,6 +104,7 @@ class RetryQueue
 public:
     RetryQueue(unsigned interval_ms)
     {
+        LogMessage("Retry queue interval is: %u ms\n", interval_ms);
         assert(interval_ms > 0);
         interval = { static_cast<time_t>(interval_ms / 1000), static_cast<suseconds_t>((interval_ms % 1000) * 1000) };
     }
@@ -253,8 +261,11 @@ static DAQ_Verdict distill_verdict(Packet* p)
         // we never increase, only trim, but daq doesn't support resizing wire packet
         PacketManager::encode_update(p);
 
-        if ( p->daq_instance->inject(p->daq_msg, 0, p->pkt, p->pktlen) == DAQ_SUCCESS )
+        int ret = p->inject();
+        if ( ret == DAQ_SUCCESS )
             verdict = DAQ_VERDICT_BLOCK;
+        else
+            PacketTracer::log("Packet inject failed: %d\n", ret);
         // FIXIT-M X Should we be blocking the wire packet even if the injection fails?
     }
     else if ( p->packet_flags & PKT_MODIFIED )
@@ -290,6 +301,8 @@ static DAQ_Verdict distill_verdict(Packet* p)
             verdict = DAQ_VERDICT_PASS;
             daq_stats.internal_whitelist++;
         }
+        else if ( p->flow )
+            p->flow->handle_allowlist();
     }
 
     if ( p->flow )
@@ -300,7 +313,7 @@ static DAQ_Verdict distill_verdict(Packet* p)
 
 static void packet_trace_dump(Packet* p, DAQ_Verdict verdict, bool msg_was_held)
 {
-    PacketTracer::log("Policies: Network %u, Inspection %u, Detection %u\n",
+    PacketTracer::log("Policies: Network %" PRIu64 ", Inspection %" PRIu64 ", Detection %" PRIu64 "\n",
         get_network_policy()->user_policy_id, get_inspection_policy()->user_policy_id,
         get_ips_policy()->user_policy_id);
 
@@ -308,6 +321,8 @@ static void packet_trace_dump(Packet* p, DAQ_Verdict verdict, bool msg_was_held)
         PacketTracer::log("Verdict: Queuing for Retry\n");
     else if (msg_was_held)
         PacketTracer::log("Verdict: Holding for Detection\n");
+    else if (verdict == DAQ_VERDICT_BLOCK and p->is_pkt_injected())
+        PacketTracer::log("Verdict: Inject, original packet dropped\n");
     else
         PacketTracer::log("Verdict: %s\n", SFDAQ::verdict_to_string(verdict));
     PacketTracer::dump(p);
@@ -371,10 +386,11 @@ void Analyzer::post_process_daq_pkt_msg(Packet* p)
         if (verdict == DAQ_VERDICT_BLOCK or verdict == DAQ_VERDICT_BLACKLIST)
             p->active->send_reason_to_daq(*p);
 
-        oops_handler->set_current_message(nullptr);
+        oops_handler->set_current_message(nullptr, nullptr);
         p->pkth = nullptr;  // No longer avail after finalize_message.
 
         {
+            // cppcheck-suppress unreadVariable
             Profile profile(daqPerfStats);
             p->daq_instance->finalize_message(p->daq_msg, verdict);
         }
@@ -403,7 +419,7 @@ void Analyzer::process_daq_pkt_msg(DAQ_Msg_h msg, bool retry)
 
     Packet* p = switcher->get_context()->packet;
     p->context->wire_packet = p;
-    p->context->packet_number = get_packet_number();
+    p->context->packet_number = pc.analyzed_pkts;
     select_default_policy(*pkthdr, p->context->conf);
 
     DetectionEngine::reset();
@@ -413,7 +429,18 @@ void Analyzer::process_daq_pkt_msg(DAQ_Msg_h msg, bool retry)
     p->daq_msg = msg;
     p->daq_instance = daq_instance;
 
-    PacketManager::decode(p, pkthdr, daq_msg_get_data(msg), daq_msg_get_data_len(msg), false, retry);
+    const uint8_t* data = daq_msg_get_data(msg);
+    const uint32_t data_len = daq_msg_get_data_len(msg);
+
+#if 0 // defined (__SANITIZE_ADDRESS__) && defined (REG_TEST)
+    auto data_end = msg->data + msg->data_len;
+    unsigned long dist = static_cast<uint8_t*>(msg->hdr) - data_end;
+    auto size = std::min(16UL, dist);
+
+    ASAN_POISON_MEMORY_REGION(data_end, size);
+#endif
+
+    PacketManager::decode(p, pkthdr, data, data_len, false, retry);
 
     if (process_packet(p))
     {
@@ -421,6 +448,9 @@ void Analyzer::process_daq_pkt_msg(DAQ_Msg_h msg, bool retry)
         switcher->stop();
     }
 
+#if 0 // defined (__SANITIZE_ADDRESS__) && defined (REG_TEST)
+    ASAN_UNPOISON_MEMORY_REGION(data_end, size);
+#endif
     // Beyond this point, we don't have an active context, but e.g. calls to
     // get_current_packet() or get_current_wire_packet() require a context.
     // We must ensure that a context is available when one is needed.
@@ -430,7 +460,7 @@ void Analyzer::process_daq_pkt_msg(DAQ_Msg_h msg, bool retry)
 
 void Analyzer::process_daq_msg(DAQ_Msg_h msg, bool retry)
 {
-    oops_handler->set_current_message(msg);
+    oops_handler->set_current_message(msg, daq_instance);
     memory::MemoryCap::free_space();
 
     DAQ_Verdict verdict = DAQ_VERDICT_PASS;
@@ -452,8 +482,9 @@ void Analyzer::process_daq_msg(DAQ_Msg_h msg, bool retry)
             }
             break;
     }
-    oops_handler->set_current_message(nullptr);
+    oops_handler->set_current_message(nullptr, nullptr);
     {
+        // cppcheck-suppress unreadVariable
         Profile profile(daqPerfStats);
         daq_instance->finalize_message(msg, verdict);
     }
@@ -478,12 +509,6 @@ void Analyzer::process_retry_queue()
 /*
  * Public packet processing methods
  */
-bool Analyzer::inspect_rebuilt(Packet* p)
-{
-    DetectionEngine de;
-    return main_hook(p);
-}
-
 bool Analyzer::process_rebuilt_packet(Packet* p, const DAQ_PktHdr_t* pkthdr, const uint8_t* pkt,
     uint32_t pktlen)
 {
@@ -504,6 +529,7 @@ void Analyzer::post_process_packet(Packet* p)
 
 void Analyzer::finalize_daq_message(DAQ_Msg_h msg, DAQ_Verdict verdict)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(daqPerfStats);
     daq_instance->finalize_message(msg, verdict);
 }
@@ -530,6 +556,7 @@ void Analyzer::set_state(State s)
 {
     state = s;
     main_poke(id);
+    ThreadConfig::update_thread_status(s == State::RUNNING);
 }
 
 const char* Analyzer::get_state_string()
@@ -544,6 +571,7 @@ const char* Analyzer::get_state_string()
         case State::RUNNING:     return "RUNNING";
         case State::PAUSED:      return "PAUSED";
         case State::STOPPED:     return "STOPPED";
+        case State::FAILED:      return "FAILED";
         default: assert(false);
     }
 
@@ -570,7 +598,7 @@ void Analyzer::idle()
     timeradd(&now, &increment, &now);
     packet_time_update(&now);
 
-    DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::THREAD_IDLE, nullptr);
+    DataBus::publish_to_all_network_policies(intrinsic_pub_id, IntrinsicEventIds::THREAD_IDLE);
 
     // Service the retry queue with the new packet time.
     process_retry_queue();
@@ -582,6 +610,7 @@ void Analyzer::idle()
     handle_uncompleted_commands();
 
     idling = false;
+    ThreadConfig::kick_watchdog();
 }
 
 /*
@@ -610,7 +639,7 @@ void Analyzer::init_unprivileged()
     // to handle all trace log messages
     TraceApi::thread_init(sc->trace_config);
 
-    CodecManager::thread_init(sc);
+    CodecManager::thread_init();
 
     // this depends on instantiated daq capabilities
     // so it is done here instead of init()
@@ -619,16 +648,24 @@ void Analyzer::init_unprivileged()
     InitTag();
     EventTrace_Init();
 
+    populate_instance_maps();
+
     memory::MemoryCap::thread_init();
     EventManager::open_outputs();
     IpsManager::setup_options(sc);
     ActionManager::thread_init(sc);
     FileService::thread_init();
+    ConnectorManager::thread_init();
     SideChannelManager::thread_init();
     HighAvailabilityManager::thread_init(); // must be before InspectorManager::thread_init();
     InspectorManager::thread_init(sc);
     PacketTracer::thread_init();
     HostAttributesManager::initialize();
+    RuleContext::set_enabled(sc->profiler->rule.show);
+    TimeProfilerStats::set_enabled(sc->profiler->time.show);
+    packet_latency::set_force_enable(sc->latency->packet_latency.enabled() ||
+        sc->latency->packet_latency.plugin_forced);
+    rule_latency::set_force_enable(sc->latency->rule_latency.enabled());
 
     // in case there are HA messages waiting, process them first
     HighAvailabilityManager::process_receive();
@@ -636,7 +673,6 @@ void Analyzer::init_unprivileged()
 
     // init filters hash tables that depend on alerts
     sfthreshold_alloc(sc->threshold_config->memcap, sc->threshold_config->memcap);
-    SFRF_Alloc(sc->rate_filter_config->memcap);
 }
 
 void Analyzer::reinit(const SnortConfig* sc)
@@ -645,6 +681,7 @@ void Analyzer::reinit(const SnortConfig* sc)
     ActionManager::thread_reinit(sc);
     TraceApi::thread_reinit(sc->trace_config);
     EventManager::reload_outputs();
+    ConnectorManager::thread_reinit();
 }
 
 void Analyzer::stop_removed(const SnortConfig* sc)
@@ -665,9 +702,12 @@ void Analyzer::term()
     while ((msg = retry_queue->get()) != nullptr)
     {
         daq_stats.retries_discarded++;
+        // cppcheck-suppress unreadVariable
         Profile profile(daqPerfStats);
         daq_instance->finalize_message(msg, DAQ_VERDICT_BLOCK);
     }
+
+    invalidate_instance_maps();
 
     DetectionEngine::idle();
     InspectorManager::thread_stop(sc);
@@ -681,8 +721,9 @@ void Analyzer::term()
     CodecManager::thread_term();
     HighAvailabilityManager::thread_term();
     SideChannelManager::thread_term();
+    ConnectorManager::thread_term();
 
-    oops_handler->set_current_message(nullptr);
+    oops_handler->set_current_message(nullptr, nullptr);
 
     daq_instance->stop();
     SFDAQ::set_local_instance(nullptr);
@@ -703,19 +744,17 @@ void Analyzer::term()
     delete switcher;
 
     sfthreshold_free();
-    RateFilter_Cleanup();
-
     TraceApi::thread_term();
 }
 
-Analyzer::Analyzer(SFDAQInstance* instance, unsigned i, const char* s, uint64_t msg_cnt)
+Analyzer::Analyzer(SFDAQInstance* instance, unsigned i, const char* s, uint64_t msg_cnt, const uint32_t retry_timeout) :
+    id(i),
+    exit_after_cnt(msg_cnt),
+    source(s ? s : ""),
+    daq_instance(instance),
+    retry_queue(new RetryQueue(retry_timeout)),
+    oops_handler(new OopsHandler())
 {
-    id = i;
-    exit_after_cnt = msg_cnt;
-    source = s ? s : "";
-    daq_instance = instance;
-    oops_handler = new OopsHandler();
-    retry_queue = new RetryQueue(200);
     set_state(State::NEW);
 }
 
@@ -745,7 +784,7 @@ void Analyzer::operator()(Swapper* ps, uint16_t run_num)
     SnortConfig::get_conf()->thread_config->set_instance_tid(id);
     // Perform all packet thread initialization actions that need to be taken with escalated
     // privileges prior to starting the DAQ module.
-    SnortConfig::get_conf()->thread_config->implement_thread_affinity(
+    SnortConfig::get_conf()->thread_config->apply_thread_policy(
         STHREAD_TYPE_PACKET, get_instance_id());
 
     SFDAQ::set_local_instance(daq_instance);
@@ -759,7 +798,8 @@ void Analyzer::operator()(Swapper* ps, uint16_t run_num)
     Profiler::stop(pc.analyzed_pkts);
     term();
 
-    set_state(State::STOPPED);
+    if (state != State::FAILED)
+        set_state(State::STOPPED);
 
     oops_handler->tterm();
 }
@@ -840,6 +880,7 @@ void Analyzer::handle_uncompleted_commands()
         }
         else
             ++it;
+        ThreadConfig::kick_watchdog();
     }
 }
 
@@ -855,6 +896,7 @@ DAQ_RecvStatus Analyzer::process_messages()
 
     DAQ_RecvStatus rstat;
     {
+        // cppcheck-suppress unreadVariable
         Profile profile(daqPerfStats);
         rstat = daq_instance->receive_messages(max_recv);
     }
@@ -880,6 +922,7 @@ DAQ_RecvStatus Analyzer::process_messages()
         num_recv++;
         // IMPORTANT: process_daq_msg() is responsible for finalizing the messages.
         process_daq_msg(msg, false);
+        ThreadConfig::kick_watchdog();
         DetectionEngine::onload();
         process_retry_queue();
         handle_uncompleted_commands();
@@ -934,7 +977,8 @@ void Analyzer::analyze()
                 if (rstat == DAQ_RSTAT_NOBUF)
                     ErrorMessage("Exhausted the DAQ message pool!\n");
                 else if (rstat == DAQ_RSTAT_ERROR)
-                    ErrorMessage("Error receiving message from the DAQ instance: %s\n", daq_instance->get_error());
+                    ErrorMessage("Error receiving message from the DAQ instance (%s): %s\n",
+                        daq_instance->get_input_spec(), daq_instance->get_error());
                 // Implicitly handled:
                 // DAQ_RSTAT_EOF - File readback completed, job well done; let's get out of here.
                 // DAQ_RSTAT_INVALID - This really shouldn't happen.
@@ -952,6 +996,8 @@ void Analyzer::start()
     {
         ErrorMessage("Analyzer: Failed to start DAQ instance\n");
         exit_requested = true;
+        set_state(State::FAILED);
+        return;
     }
     set_state(State::STARTED);
 }
@@ -960,6 +1006,16 @@ void Analyzer::run(bool paused)
 {
     assert(state == State::STARTED);
     init_unprivileged();
+
+    uint8_t codec_dlt = CodecManager::get_grinder();
+    if (codec_dlt == 0)
+    {
+        ErrorMessage("No codec for DAQ base protocol, stopping packet processing\n");
+        exit_requested = true;
+        set_state(State::FAILED);
+        return;
+    }
+
     if ( paused )
         set_state(State::PAUSED);
     else

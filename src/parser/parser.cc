@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -34,6 +34,7 @@
 #include "detection/rules.h"
 #include "detection/sfrim.h"
 #include "dump_config/config_output.h"
+#include "events/event_queue.h"
 #include "filters/detection_filter.h"
 #include "filters/rate_filter.h"
 #include "filters/sfthreshold.h"
@@ -42,6 +43,7 @@
 #include "hash/xhash.h"
 #include "helpers/directory.h"
 #include "ips_options/ips_flowbits.h"
+#include "log/log_stats.h"
 #include "log/messages.h"
 #include "main/modules.h"
 #include "main/shell.h"
@@ -70,6 +72,8 @@ static struct rule_index_map_t* ruleIndexMap = nullptr;
 static std::string s_aux_rules;
 static std::string s_special_rules;
 static std::string s_special_includer;
+
+void show_pcre_counts();
 
 class RuleTreeHashKeyOps : public HashKeyOperations
 {
@@ -129,10 +133,10 @@ public:
 
 struct PolicyRuleStats
 {
-    const char* file;
-    int loaded;
-    int shared;
-    int enabled;
+    const char* file = nullptr;
+    int loaded = 0;
+    int shared = 0;
+    int enabled = 0;
 };
 
 //-------------------------------------------------------------------------
@@ -285,14 +289,14 @@ static RuleListNode* addNodeToOrderedList
     return ordered_list;
 }
 
-static bool parse_file(SnortConfig* sc, Shell* sh, bool is_root)
+static bool parse_file(SnortConfig* sc, Shell* sh, bool is_root, std::list<ConfigData*> *config_data_to_dump)
 {
     const char* fname = sh->get_file();
 
     if ( !fname || !*fname )
         return false;
 
-    bool success = sh->configure(sc, is_root);
+    bool success = sh->configure(sc, is_root, config_data_to_dump);
 
     return success;
 }
@@ -327,6 +331,10 @@ SnortConfig* ParseSnortConf(const SnortConfig* cmd_line_conf, const char* fname)
     sc->output_flags = cmd_line_conf->output_flags;
     sc->tweaks = cmd_line_conf->tweaks;
     sc->dump_config_type = cmd_line_conf->dump_config_type;
+    sc->retry_timeout = cmd_line_conf->retry_timeout;
+    sc->dump_config_file = cmd_line_conf->dump_config_file;
+    sc->pid_filename = cmd_line_conf->pid_filename;
+    sc->max_procs = cmd_line_conf->max_procs;
 
     if ( !fname )
         fname = get_snort_conf();
@@ -357,22 +365,37 @@ SnortConfig* ParseSnortConf(const SnortConfig* cmd_line_conf, const char* fname)
     bool parse_file_failed = false;
     auto output = current_conf->create_config_output();
     bool is_top = current_conf->dump_config_type == DUMP_CONFIG_JSON_TOP;
+    std::list<ConfigData*> *config_data_to_dump = new std::list<ConfigData*>;
+
     for ( unsigned i = 0; true; i++ )
     {
         sh = sc->policy_map->get_shell(i);
 
         if ( !sh )
+        {
+            if (!sc->gen_dump_config())
+                break;
+            sc->generate_dump(config_data_to_dump);
+            config_data_to_dump = nullptr;
             break;
+        }
 
         auto shell_output = ( i != 0 && is_top ) ? nullptr : output;
         Shell::set_config_output(shell_output);
         set_policies(sc, sh);
 
-        if (!parse_file(sc, sh, (i == 0)))
+        if (!parse_file(sc, sh, (i == 0), config_data_to_dump))
         {
             parse_file_failed = true;
             break;
         }
+    }
+
+    if (config_data_to_dump)
+    {
+        for (auto i : *config_data_to_dump)
+            delete i;
+        delete config_data_to_dump;
     }
 
     delete output;
@@ -604,6 +627,7 @@ static void ShowPolicyStats(const SnortConfig* sc)
 
 void ParseRulesFinish(SnortConfig* sc)
 {
+    show_pcre_counts();
     ShowPolicyStats(sc);
 
     if ( !sc->dump_rule_info() )
@@ -632,7 +656,7 @@ void ParseRulesFinish(SnortConfig* sc)
  * Returns: the ListHead for the rule type
  *
  ***************************************************************************/
-RuleListNode* CreateRuleType(SnortConfig* sc, const char* name, Actions::Type mode)
+RuleListNode* CreateRuleType(SnortConfig* sc, const char* name, IpsAction::Type mode)
 {
     RuleListNode* node;
 
@@ -710,7 +734,7 @@ void OrderRuleLists(SnortConfig* sc)
     const char* order = sc->rule_order.c_str();
     if ( !*order )
     {
-        default_priorities = Actions::get_default_priorities();
+        default_priorities = IpsAction::get_default_priorities();
         order = default_priorities.c_str();
     }
 

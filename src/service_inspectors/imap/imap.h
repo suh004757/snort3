@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -45,6 +45,9 @@
 #define IMAP_FLAG_GOT_NON_REBUILT            0x00000008
 #define IMAP_FLAG_CHECK_SSL                  0x00000010
 #define IMAP_FLAG_ABANDON_EVT                0x00000020
+
+#define IMAP_MIN_BASE_FILE_ID 1
+#define IMAP_MAX_BASE_FILE_ID 10000000
 
 typedef enum _IMAPCmdEnum
 {
@@ -108,12 +111,24 @@ typedef enum _IMAPRespEnum
     RESP_RECENT,
     RESP_EXPUNGE,
     RESP_FETCH,
+    RESP_LOGIN,        
+    RESP_LOGOUT,       
+    RESP_SELECT,      
+    RESP_EXAMINE,     
+    RESP_CREATE,  
+    RESP_DELETE,      
+    RESP_RENAME,       
+    RESP_SUBSCRIBE,    
+    RESP_UNSUBSCRIBE,  
+    RESP_APPEND,       
+    RESP_COPY,        
     RESP_BAD,
     RESP_BYE,
     RESP_NO,
     RESP_OK,
     RESP_PREAUTH,
     RESP_ENVELOPE,
+    RESP_NAMESPACE,
     RESP_UID,
     RESP_LAST
 } IMAPRespEnum;
@@ -183,7 +198,7 @@ public:
 
 public:
     static unsigned inspector_id;
-    IMAPData session;
+    IMAPData session = {};
 };
 
 #endif

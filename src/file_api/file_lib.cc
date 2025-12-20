@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2012-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -34,27 +34,31 @@
 #include <iostream>
 #include <iomanip>
 
-#include "hash/hashes.h"
+#include "detection/fp_detect.h"
 #include "framework/data_bus.h"
-#include "main/snort_config.h"
 #include "managers/inspector_manager.h"
-#include "packet_tracer/packet_tracer.h"
+#include "hash/hashes.h"
+#include "helpers/utf.h"
+#include "main/snort_config.h"
+#include "packet_io/packet_tracer.h"
 #include "profiler/profiler.h"
 #include "protocols/packet.h"
 #include "pub_sub/intrinsic_event_ids.h"
 #include "utils/util.h"
-#include "utils/util_utf.h"
+#ifdef UNIT_TEST
+#include "catch/snort_catch.h"
+#endif
 
 #include "file_api.h"
+#include "file_cache.h"
 #include "file_capture.h"
 #include "file_config.h"
-#include "file_cache.h"
 #include "file_flows.h"
-#include "file_service.h"
-#include "file_segment.h"
-#include "file_stats.h"
+#include "file_inspect.h"
 #include "file_module.h"
-#include "detection/fp_detect.h"
+#include "file_segment.h"
+#include "file_service.h"
+#include "file_stats.h"
 
 using namespace snort;
 
@@ -105,15 +109,21 @@ FileInfo::~FileInfo ()
         user_file_data_mutex.unlock();
     }
 
-    if (sha256)
+    if (sha256) {
         delete[] sha256;
+        sha256 = nullptr;
+    }
 }
 
-void FileInfo::copy(const FileInfo& other)
+void FileInfo::copy(const FileInfo& other, bool clear_data)
 {
+    if (&other == this)
+        return;
+
     if (other.sha256)
     {
-        sha256 = new uint8_t[SHA256_HASH_SIZE];
+        if (!sha256)
+            sha256 = new uint8_t[SHA256_HASH_SIZE];
         memcpy( (char*)sha256, (const char*)other.sha256, SHA256_HASH_SIZE);
     }
 
@@ -125,14 +135,134 @@ void FileInfo::copy(const FileInfo& other)
     file_name_set = other.file_name_set;
     url = other.url;
     url_set = other.url_set;
+    host_name = other.host_name;
+    host_set = other.host_set;
     verdict = other.verdict;
     file_type_enabled = other.file_type_enabled;
+    is_partial = other.is_partial;
     file_signature_enabled = other.file_signature_enabled;
     file_capture_enabled = other.file_capture_enabled;
     file_state = other.file_state;
     pending_expire_time = other.pending_expire_time;
-    // only one copy of file capture
-    file_capture = nullptr;
+    if (clear_data)
+    {
+        // only one copy of file capture
+        file_capture = nullptr;
+        policy_id = 0;
+        user_file_data = nullptr;
+    }
+}
+
+void FileInfo::serialize(char* buffer, uint16_t buffer_len)
+{
+    uint16_t offset = 0;
+    auto write_bool = [&](bool val) {
+        memcpy(buffer + offset, &val, sizeof(val));
+        offset += sizeof(val);
+    };
+
+    auto write_string = [&](const std::string& str, bool is_set) {
+        write_bool(is_set);
+        if (is_set && offset < buffer_len)
+        {
+            uint32_t len = static_cast<uint32_t>(str.length());
+            memcpy(buffer + offset, &len, sizeof(len));
+            offset += sizeof(len);
+            memcpy(buffer + offset, str.data(), len);
+            offset += len;
+        }
+    };
+    
+    if (sha256)
+        is_sha256_set = true;
+
+    memcpy(buffer, &is_sha256_set, sizeof(is_sha256_set));
+    offset += sizeof(is_sha256_set);
+
+    if (is_sha256_set && sha256 && offset < buffer_len)
+    {
+        memcpy(buffer + offset,(uint16_t *) sha256, SHA256_HASH_SIZE);
+        offset += SHA256_HASH_SIZE;
+    }
+
+    memcpy(buffer + offset, &verdict, sizeof(verdict));
+    offset += sizeof(verdict);
+    memcpy(buffer + offset, &file_size, sizeof(file_size)); 
+    offset += sizeof(file_size);
+    memcpy(buffer + offset, &direction, sizeof(direction)); 
+    offset += sizeof(direction);
+    memcpy(buffer + offset, &file_id, sizeof(file_id));
+    offset += sizeof(file_id);
+    memcpy(buffer + offset, &file_type_id, sizeof(file_type_id)); 
+    offset += sizeof(file_type_id);
+    memcpy(buffer + offset, &file_state.capture_state, sizeof(file_state.capture_state)); 
+    offset += sizeof(file_state.capture_state);
+    memcpy(buffer + offset, &file_state.sig_state, sizeof(file_state.sig_state)); 
+    offset += sizeof(file_state.sig_state);
+    memcpy(buffer + offset, &policy_id, sizeof(policy_id));
+    offset += sizeof(policy_id);
+    write_string(file_name, file_name_set);
+    write_string(url, url_set);
+    write_string(host_name, host_set);
+    write_bool(file_type_enabled);
+    write_bool(file_signature_enabled);
+    write_bool(file_capture_enabled);
+    write_bool(is_partial);
+}
+
+void FileInfo::deserialize(const char* buffer, uint16_t buffer_len)
+{
+    uint16_t offset = 0;
+    auto read_bool = [&](bool& val) {
+        memcpy(&val, buffer + offset, sizeof(val));
+        offset += sizeof(val);
+    };
+
+    auto read_string = [&](std::string& str, bool& is_set) {
+        read_bool(is_set);
+        if (is_set && offset < buffer_len)
+        {
+            uint32_t len = 0;
+            memcpy(&len, buffer + offset, sizeof(len));
+            offset += sizeof(len);
+            str.assign(buffer + offset, len);
+            offset += len;
+        }
+    };
+
+    memcpy(&is_sha256_set, buffer + offset, sizeof(is_sha256_set));
+    offset += sizeof(is_sha256_set);
+
+    if (is_sha256_set && offset < buffer_len)
+    {
+        if (!sha256)
+            sha256 = new uint8_t[SHA256_HASH_SIZE];  
+        memcpy(sha256, (const uint8_t *)(buffer + offset), SHA256_HASH_SIZE);
+        offset += SHA256_HASH_SIZE;
+    }
+    memcpy(&verdict, buffer + offset, sizeof(verdict)); 
+    offset += sizeof(verdict);
+    memcpy(&file_size, buffer + offset, sizeof(file_size)); 
+    offset += sizeof(file_size);
+    memcpy(&direction, buffer + offset, sizeof(direction)); 
+    offset += sizeof(direction);
+    memcpy(&file_id, buffer + offset, sizeof(file_id));
+    offset += sizeof(file_id);
+    memcpy(&file_type_id, buffer + offset, sizeof(file_type_id)); 
+    offset += sizeof(file_type_id);
+    memcpy(&file_state.capture_state, buffer + offset, sizeof(file_state.capture_state)); 
+    offset += sizeof(file_state.capture_state);
+    memcpy(&file_state.sig_state, buffer + offset, sizeof(file_state.sig_state)); 
+    offset += sizeof(file_state.sig_state);
+    memcpy(&policy_id, buffer + offset, sizeof(policy_id));
+    offset += sizeof(policy_id);
+    read_string(file_name, file_name_set);
+    read_string(url, url_set);
+    read_string(host_name, host_set);
+    read_bool(file_type_enabled);
+    read_bool(file_signature_enabled);
+    read_bool(file_capture_enabled);
+    read_bool(is_partial);
 }
 
 FileInfo::FileInfo(const FileInfo& other)
@@ -155,29 +285,70 @@ FileInfo& FileInfo::operator=(const FileInfo& other)
 void FileInfo::set_file_name(const char* name, uint32_t name_size)
 {
     if (name and name_size)
-    {
         file_name.assign(name, name_size);
-    }
 
     file_name_set = true;
+}
+
+void FileInfo::set_weak_file_name(const char* name, uint32_t name_size)
+{
+    if (name and name_size)
+        file_name.assign(name, name_size);
+}
+
+void FileInfo::unset_file_name()
+{
+    file_name_set = false;
+}
+
+// cppcheck-suppress unusedFunction
+void FileInfo::reset_sha()
+{
+    if (sha256)
+    {
+        delete [] sha256;
+        sha256 = nullptr;
+        file_state.sig_state = FILE_SIG_PROCESSING;
+    }
 }
 
 void FileInfo::set_url(const char* url_name, uint32_t url_size)
 {
     if (url_name and url_size)
-    {
         url.assign(url_name, url_size);
-    }
 
     url_set = true;
 }
 
-std::string& FileInfo::get_file_name()
+void FileInfo::set_weak_url(const char* url_name, uint32_t url_size)
+{
+    if (url_name and url_size)
+        url.assign(url_name, url_size);
+}
+
+void FileInfo::set_host(const char* host_name, uint32_t host_size)
+{
+    if (this->host_set)
+        return;
+
+    if (host_name and host_size)
+    {
+        this->host_name.assign(host_name, host_size);
+        this->host_set = true;
+    }
+}
+
+const std::string& FileInfo::get_host_name() const
+{
+    return host_name;
+}
+
+const std::string& FileInfo::get_file_name() const
 {
     return file_name;
 }
 
-std::string& FileInfo::get_url()
+const std::string& FileInfo::get_url() const
 {
     return url;
 }
@@ -309,7 +480,13 @@ void FileInfo::set_file_data(UserFileDataBase* fd)
     user_file_data = fd;
 }
 
-UserFileDataBase* FileInfo::get_file_data()
+void FileInfo::set_capture_file_data(const uint8_t* file_data, uint32_t size)
+{
+    if (file_capture)
+        file_capture->set_data(file_data, size);
+}
+
+UserFileDataBase* FileInfo::get_file_data() const
 {
     return user_file_data;
 }
@@ -320,19 +497,30 @@ FileContext::FileContext ()
     file_signature_context = nullptr;
     file_capture = nullptr;
     file_segments = nullptr;
-    inspector = (FileInspect*)InspectorManager::acquire_file_inspector();
-    config = inspector->config;
+    if (SnortConfig::get_conf())
+    {
+        inspector = (FileInspect*)InspectorManager::acquire_file_inspector();
+        config = inspector->config;
+    }
+    else
+    {
+        inspector = nullptr;
+        config = nullptr;
+    }
 }
 
 FileContext::~FileContext ()
 {
     if (file_signature_context)
         snort_free(file_signature_context);
+
     if (file_capture)
         stop_file_capture();
-    if (file_segments)
-        delete file_segments;
-    InspectorManager::release(inspector);
+
+    delete file_segments;
+
+    if (inspector)
+        InspectorManager::release(inspector);
 }
 
 /* stop file type identification */
@@ -345,8 +533,8 @@ inline void FileContext::finalize_file_type()
 
 void FileContext::log_file_event(Flow* flow, FilePolicyBase* policy)
 {
-    // wait for file name is set to log file event
-    if ( is_file_name_set() )
+    // log file event either when filename is set or if it is a asymmetric flow  
+    if ( is_file_name_set() or !flow->two_way_traffic() )
     {
         bool log_needed = true;
 
@@ -453,6 +641,62 @@ void FileContext::check_policy(Flow* flow, FileDirection dir, FilePolicyBase* po
     policy->policy_check(flow, this);
 }
 
+void FileInfo::set_partial_flag(bool partial)
+{
+    is_partial = partial;
+}
+
+bool FileInfo::is_partial_download() const
+{
+    return is_partial;
+}
+
+void FileInfo::reset()
+{
+    verdict = FILE_VERDICT_UNKNOWN;
+    processing_complete = false;
+    set_file_size(0);
+    reset_sha();
+    if (is_file_name_set())
+        unset_file_name();
+    pending_expire_time.tv_sec = 0;
+    pending_expire_time.tv_usec = 0;
+}
+
+void FileInfo::set_re_eval()
+{
+    re_eval = true;
+}
+
+bool FileInfo::has_to_re_eval()
+{
+    return re_eval;
+}
+
+void FileInfo::unset_re_eval()
+{
+    re_eval = false;
+}
+
+void FileContext::remove_segments()
+{
+    if (file_segments == nullptr)
+        return;
+    delete file_segments;
+    file_segments = nullptr;
+}
+
+void FileContext::reset()
+{
+    verdict = FILE_VERDICT_UNKNOWN;
+    processing_complete = false;
+    set_file_size(0);
+    reset_sha();
+    if (is_file_name_set())
+        unset_file_name();
+    remove_segments();
+}
+
 /*
  * Return:
  *    true: continue processing/log/block this file
@@ -461,6 +705,7 @@ void FileContext::check_policy(Flow* flow, FileDirection dir, FilePolicyBase* po
 bool FileContext::process(Packet* p, const uint8_t* file_data, int data_size,
     FilePosition position, FilePolicyBase* policy)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(file_perf_stats);
     Flow* flow = p->flow;
 
@@ -483,7 +728,7 @@ bool FileContext::process(Packet* p, const uint8_t* file_data, int data_size,
         return false;
     }
 
-    if (cacheable and (FileService::get_file_cache()->cached_verdict_lookup(p, this, policy) !=
+    if (cacheable and (FileService::get_file_cache()->cached_verdict_lookup(p, this, policy, file_data, data_size) !=
         FILE_VERDICT_UNKNOWN))
     {
         FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL,
@@ -572,7 +817,9 @@ bool FileContext::process(Packet* p, const uint8_t* file_data, int data_size,
         /*Fails to capture, when out of memory or size limit, need lookup*/
         if (is_file_capture_enabled())
         {
+            user_file_data_mutex.lock();
             process_file_capture(file_data, data_size, position);
+            user_file_data_mutex.unlock();
         }
 
         finish_signature_lookup(p, ( file_state.sig_state != FILE_SIG_FLUSH ), policy);
@@ -624,24 +871,22 @@ bool FileContext::process(Packet* p, const uint8_t* file_data, int data_size,
  * 3) file magics are exhausted in depth
  *
  */
-void FileContext::find_file_type_from_ips(Packet* pkt, const uint8_t* file_data, int
-    data_size,
+void FileContext::find_file_type_from_ips(Packet* pkt, const uint8_t* file_data, int data_size,
     FilePosition position)
 {
     bool depth_exhausted = false;
-    bool set_file_context = false;
 
     if ((int64_t)processed_bytes + data_size >= config->file_type_depth)
     {
         data_size = config->file_type_depth - processed_bytes;
-        assert(data_size > 0);
+        if (data_size < 0)
+	        return;
         depth_exhausted = true;
     }
     const FileConfig* const conf = get_file_config();
+    Packet *p = DetectionEngine::set_next_packet(pkt);
     DetectionEngine de;
-    Packet* p = DetectionEngine::get_current_packet();
     p->flow = pkt->flow;
-    p->pkth = pkt->pkth;
 
     p->context->file_data = { file_data, (unsigned int)data_size };
     p->context->file_pos = processed_bytes;
@@ -650,17 +895,20 @@ void FileContext::find_file_type_from_ips(Packet* pkt, const uint8_t* file_data,
     p->packet_flags |= PKT_ALLOW_MULTIPLE_DETECT;
     p->proto_bits |= PROTO_BIT__PDU;
 
+    bool set_file_context = false;
     FileFlows* files = FileFlows::get_file_flows(p->flow, false);
-    if (files and (!files->get_current_file_context() or files->get_current_file_context() != this))
+    if (files)
     {
-        files->set_current_file_context(this);
-        set_file_context =true;
+        FileContext* context = files->get_current_file_context();
+        if (!context or context != this)
+        {
+            files->set_current_file_context(this);
+            set_file_context = true;
+        }
     }
     fp_eval_service_group(p, conf->snort_protocol_id);
     if (set_file_context)
-    {
         files->set_current_file_context(nullptr);
-    }
     /* Check whether file transfer is done or type depth is reached */
     if ((position == SNORT_FILE_END) || (position == SNORT_FILE_FULL) || depth_exhausted)
         finalize_file_type();
@@ -670,7 +918,8 @@ void FileContext::process_file_type(Packet* pkt,const uint8_t* file_data, int da
     FilePosition position)
 {
     /* file type already found and no magics to continue */
-    find_file_type_from_ips(pkt, file_data, data_size, position);
+    if (SNORT_FILE_TYPE_CONTINUE == file_type_id)
+        find_file_type_from_ips(pkt, file_data, data_size, position);
 }
 
 void FileContext::process_file_signature_sha256(const uint8_t* file_data, int data_size,
@@ -796,6 +1045,10 @@ void FileContext::update_file_size(int data_size, FilePosition position)
         processed_bytes = 0;
         processing_complete = true;
     }
+    else if ((position == SNORT_FILE_MIDDLE) and sha256)
+    {
+        file_size = processed_bytes;
+    }
 }
 
 uint64_t FileContext::get_processed_bytes()
@@ -805,16 +1058,23 @@ uint64_t FileContext::get_processed_bytes()
 
 void FileContext::print_file_data(FILE* fp, const uint8_t* data, int len, int max_depth)
 {
-    char str[18];
-    int i, pos;
-
     if (max_depth < len)
         len = max_depth;
 
     fprintf(fp,"Show length: %d \n", len);
 
-    for (i=0, pos=0; i<len; i++, pos++)
+    int pos = 0;
+    char str[18];
+    for (int i=0; i<len; i++)
     {
+        char c = (char)data[i];
+        if (isprint(c) and (c == ' ' or !isspace(c)))
+            str[pos] = c; // cppcheck-suppress unreadVariable
+        else
+            str[pos] = '.'; // cppcheck-suppress unreadVariable
+        pos++;
+        fprintf(fp, "%02X ", data[i]);
+
         if (pos == 17)
         {
             str[pos] = 0;
@@ -823,17 +1083,10 @@ void FileContext::print_file_data(FILE* fp, const uint8_t* data, int len, int ma
         }
         else if (pos == 8)
         {
-            str[pos] = ' ';
+            str[pos] = ' '; // cppcheck-suppress unreadVariable
             pos++;
             fprintf(fp, "%s", " ");
         }
-        char c = (char)data[i];
-
-        if (isprint(c) and (c == ' ' or !isspace(c)))
-            str[pos] = c;
-        else
-            str[pos] = '.';
-        fprintf(fp, "%02X ", data[i]);
     }
     if (pos)
     {
@@ -880,10 +1133,10 @@ void FileContext::print_file_sha256(std::ostream& log)
 
 void FileContext::print_file_name(std::ostream& log)
 {
-    if (file_name.length() <= 0)
+    size_t fname_len = file_name.length();
+    if (!fname_len)
         return;
 
-    size_t fname_len = file_name.length();
     char* outbuf = get_UTF8_fname(&fname_len);
     const char* fname  = (outbuf != nullptr) ? outbuf : file_name.c_str();
 
@@ -928,8 +1181,73 @@ void FileContext::print(std::ostream& log)
     print_file_name(log);
     if (url.length() > 0)
         log << "File URI: "<< url << std::endl;
+    if (host_name.length() > 0)
+        log << "Host name: "<< host_name << std::endl;
     log << "File type: " << config->file_type_name(file_type_id)
         << '('<< file_type_id  << ')' << std::endl;
     log << "File size: " << file_size << std::endl;
     log << "Processed size: " << processed_bytes << std::endl;
 }
+
+//--------------------------------------------------------------------------
+// unit tests
+//--------------------------------------------------------------------------
+
+#ifdef UNIT_TEST
+
+class FI_TEST : public FileInfo
+{ };
+
+TEST_CASE ("unset_file_name", "[file_info]")
+{
+    FI_TEST info;
+    info.set_file_name("test", 4);
+
+    CHECK (true == info.is_file_name_set());
+
+    info.unset_file_name();
+    CHECK (false == info.is_file_name_set());
+}
+
+TEST_CASE ("get_url", "[file_info]")
+{
+    FI_TEST info;
+    info.set_url("/var/tmp/test.pdf", 17);
+    CHECK (info.get_url() == std::string("/var/tmp/test.pdf"));
+}
+
+TEST_CASE ("reset", "[file_info]")
+{
+    FI_TEST info;
+    info.verdict = FILE_VERDICT_BLOCK;
+    info.processing_complete = true;
+    info.set_file_name("test", 4);
+
+    info.reset();
+
+    CHECK (false == info.processing_complete);
+    CHECK (FILE_VERDICT_UNKNOWN == info.verdict);
+    CHECK (false == info.is_file_name_set());
+}
+
+TEST_CASE ("re_eval", "[file_info]")
+{
+    FI_TEST info;
+    CHECK (false == info.has_to_re_eval());
+    info.set_re_eval();
+    CHECK (true == info.has_to_re_eval());
+    info.unset_re_eval();
+    CHECK (false == info.has_to_re_eval());
+}
+
+TEST_CASE ("is_partial", "[file_info]")
+{
+    FI_TEST info;
+    CHECK (false == info.is_partial_download());
+    info.set_partial_flag(true);
+    CHECK (true == info.is_partial_download());
+    info.set_partial_flag(false);
+    CHECK (false == info.is_partial_download());
+}
+#endif
+

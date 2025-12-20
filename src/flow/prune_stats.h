@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,19 +23,59 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <array>
 
 #include "framework/counts.h"
 
 enum class PruneReason : uint8_t
 {
-    IDLE,
     EXCESS,
     UNI,
     MEMCAP,
     HA,
     STALE,
+    IDLE_MAX_FLOWS,
+    IDLE_PROTOCOL_TIMEOUT,
+    STREAM_CLOSED,
+    END_OF_FLOW,
     NONE,
     MAX
+};
+
+inline const char* prune_reason_to_string(PruneReason reason)
+{
+    static constexpr const char* names[] = {
+        "EXCESS", "UNI", "MEMCAP", "HA", "STALE",
+        "IDLE_MAX_FLOWS", "IDLE_PROTOCOL_TIMEOUT", 
+        "STREAM_CLOSED", "EOF", "NONE"
+    };
+    
+    auto idx = static_cast<uint8_t>(reason);
+    return (idx < static_cast<uint8_t>(PruneReason::MAX)) ? names[idx] : "UNKNOWN";
+}
+
+struct LRUPruneStats
+{
+    using lru_t = std::underlying_type_t<LRUType>;
+    PegCount lru_counts[static_cast<lru_t>(LRUType::MAX)] { };
+
+    PegCount get_total() const
+    {
+        PegCount total = 0;
+        for ( lru_t i = 0; i < static_cast<lru_t>(LRUType::MAX); ++i )
+            total += lru_counts[i];
+
+        return total;
+    }
+
+    PegCount& get(PktType type)
+    { return lru_counts[static_cast<lru_t>(type)]; }
+
+    const PegCount& get(PktType type) const
+    { return lru_counts[static_cast<lru_t>(type)]; }
+
+    void update(PktType type)
+    { ++get(type); }
 };
 
 struct PruneStats
@@ -43,6 +83,7 @@ struct PruneStats
     using reason_t = std::underlying_type<PruneReason>::type;
 
     PegCount prunes[static_cast<reason_t>(PruneReason::MAX)] { };
+    LRUPruneStats lruPruneStats[static_cast<reason_t>(PruneReason::MAX)] { };
 
     PegCount get_total() const
     {
@@ -59,8 +100,26 @@ struct PruneStats
     const PegCount& get(PruneReason reason) const
     { return prunes[static_cast<reason_t>(reason)]; }
 
-    void update(PruneReason reason)
-    { ++get(reason); }
+    void update(PruneReason reason, PktType type = PktType::NONE)
+    { 
+        ++get(reason); 
+        lruPruneStats[static_cast<reason_t>(reason)].update(type);
+    }
+
+    PegCount& get_proto_prune_count(PruneReason reason, PktType type)
+    { return lruPruneStats[static_cast<reason_t>(reason)].get(type); }
+
+    const PegCount& get_proto_prune_count(PruneReason reason, PktType type) const
+    { return lruPruneStats[static_cast<reason_t>(reason)].get(type); }
+
+    PegCount get_proto_prune_count(PktType type) const
+    {
+        PegCount total = 0;
+        for ( reason_t i = 0; i < static_cast<reason_t>(PruneReason::NONE); ++i )
+            total += lruPruneStats[i].get(type);
+
+        return total;
+    }
 };
 
 enum class FlowDeleteState : uint8_t

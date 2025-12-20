@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -24,20 +24,20 @@
 
 #include "stream/tcp/tcp_normalizer.h"
 
-class TcpStreamSession;
-class TcpStreamSession;
+class TcpSession;
+class TcpSession;
 
 class TcpNormalizerFactory
 {
 public:
     static void initialize();
     static void term();
-    static TcpNormalizer* get_instance(StreamPolicy);
+    static TcpNormalizer* get_instance(Normalizer::Policy);
 
 private:
     TcpNormalizerFactory() = delete;
 
-    static TcpNormalizer* normalizers[StreamPolicy::OS_END_OF_LIST];
+    static TcpNormalizer* normalizers[Normalizer::Policy::MAX_NORM_POLICY];
 };
 
 class TcpNormalizerPolicy
@@ -46,9 +46,13 @@ public:
     TcpNormalizerPolicy() = default;
     ~TcpNormalizerPolicy() = default;
 
-    void init(StreamPolicy os, TcpStreamSession* ssn, TcpStreamTracker* trk, TcpStreamTracker* peer);
-    void reset()
-    { init(StreamPolicy::OS_DEFAULT, nullptr, nullptr, nullptr); }
+    void init(Normalizer::Policy os, TcpSession* ssn, TcpStreamTracker* trk, TcpStreamTracker* peer);
+
+    TcpNormalizer::NormStatus apply_normalizations(TcpSegmentDescriptor& tsd, uint32_t seq, bool stream_is_inorder)
+    { return norm->apply_normalizations(tns, tsd, seq, stream_is_inorder); }
+
+    void session_blocker(TcpSegmentDescriptor& tsd)
+    { norm->session_blocker(tns, tsd); }
 
     bool packet_dropper(TcpSegmentDescriptor& tsd, NormFlags nflags)
     { return norm->packet_dropper(tns, tsd, nflags); }
@@ -65,14 +69,20 @@ public:
     void trim_mss_payload(TcpSegmentDescriptor& tsd, uint32_t max = 0)
     { norm->trim_mss_payload(tns, tsd, max); }
 
-    void ecn_tracker(const snort::tcp::TCPHdr* tcph, bool req3way)
-    { norm->ecn_tracker(tns, tcph, req3way); }
+    void ecn_tracker(const snort::tcp::TCPHdr* tcph)
+    { norm->ecn_tracker(tns, tcph); }
 
     void ecn_stripper(TcpSegmentDescriptor& tsd)
     { norm->ecn_stripper(tns, tsd); }
 
+    uint32_t get_zwp_seq()
+    { return norm->get_zwp_seq(tns); }
+
     uint32_t get_stream_window(TcpSegmentDescriptor& tsd)
     { return norm->get_stream_window(tns, tsd); }
+
+    uint32_t data_inside_window(TcpSegmentDescriptor& tsd)
+    { return norm->data_inside_window(tns, tsd);  }
 
     uint32_t get_tcp_timestamp(TcpSegmentDescriptor& tsd, bool strip)
     { return norm->get_tcp_timestamp(tns, tsd, strip); }
@@ -80,17 +90,27 @@ public:
     int handle_paws(TcpSegmentDescriptor& tsd)
     { return norm->handle_paws(tns, tsd); }
 
-    bool validate_rst(TcpSegmentDescriptor& tsd)
+    TcpNormalizer::RstStatus validate_rst(TcpSegmentDescriptor& tsd)
     { return norm->validate_rst(tns, tsd); }
 
     int handle_repeated_syn(TcpSegmentDescriptor& tsd)
     { return norm->handle_repeated_syn(tns, tsd); }
 
+    void set_zwp_seq(uint32_t seq)
+    { return norm->set_zwp_seq(tns, seq); }
+
+    void log_drop_reason(const TcpSegmentDescriptor& tsd, bool inline_mode,
+        const char *issuer, const std::string& log)
+    { return norm->log_drop_reason(tns, tsd, inline_mode, issuer, log); }
+
+    bool is_keep_alive_probe(const TcpSegmentDescriptor& tsd)
+    { return norm->is_keep_alive_probe(tns, tsd); }
+
     uint16_t set_urg_offset(const snort::tcp::TCPHdr* tcph, uint16_t dsize)
     { return norm->set_urg_offset(tns, tcph, dsize); }
 
-    StreamPolicy get_os_policy() const
-    { return tns.os_policy; }
+    Normalizer::Policy get_norm_policy() const
+    { return tns.norm_policy; }
 
     bool is_paws_drop_zero_ts() const
     { return tns.paws_drop_zero_ts; }

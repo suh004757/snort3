@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -54,7 +54,7 @@ public:
     void set_overrides(const char*);
     void set_overrides(Shell*);
 
-    bool configure(snort::SnortConfig*, bool is_root = false);
+    bool configure(snort::SnortConfig*, bool is_root = false, std::list<ConfigData*>* = nullptr);
     void install(const char*, const struct luaL_Reg*);
     void execute(const char*, std::string&);
 
@@ -89,7 +89,7 @@ public:
     static void set_lua_sandbox(const char* s)
     { lua_sandbox = s; }
 
-    static void set_network_policy_user_id(lua_State*, uint32_t user_id);
+    static void set_network_policy_user_id(lua_State*, uint64_t user_id);
 
 private:
     static void add_config_root_node(const std::string& root_name, snort::Parameter::Type type);
@@ -131,6 +131,7 @@ private:
     bool set_sandbox_env();
     bool load_string(const char* s, bool load_in_sandbox, const char* message);
     bool load_config(const char* file, bool load_in_sandbox);
+    static bool dump_enabled();
 
 private:
     bool loaded;
@@ -142,8 +143,8 @@ private:
     Allowlist allowlist;
     Allowlist internal_allowlist;
     Allowlist allowlist_prefixes;
-    ConfigData config_data;
-    uint32_t network_user_policy_id = UNDEFINED_USER_POLICY_ID;
+    ConfigData* config_data;
+    uint64_t network_user_policy_id = UNDEFINED_NETWORK_USER_POLICY_ID;
     bool load_defaults;
 };
 

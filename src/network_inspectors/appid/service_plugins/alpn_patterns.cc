@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2022-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2022-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -43,7 +43,7 @@ void AlpnPatternMatchers::add_alpn_pattern(AppId app_id, const string& pattern_s
     if (match != alpn_load_list.end())
     {
         if ((*match)->app_id != app_id)
-            WarningMessage("appid: detector %s - alpn '%s' for service app %d is already "
+            APPID_LOG(nullptr, TRACE_WARNING_LEVEL, "appid: detector %s - alpn '%s' for service app %d is already "
                 "mapped to service app %d\n", detector.c_str(), (*match)->pattern.c_str(), app_id,
                 (*match)->app_id);
     }
@@ -105,10 +105,10 @@ void AlpnPatternMatchers::finalize_patterns()
         alpn_pattern_matcher.add(p->pattern.data(), p->pattern.size(), p, true);
 
         #ifdef REG_TEST
-        AppIdInspector* inspector = 
-            (AppIdInspector*) InspectorManager::get_inspector(MOD_NAME, true);
+        AppIdInspector* inspector =
+            (AppIdInspector*)InspectorManager::get_inspector(MOD_NAME, true);
         if (inspector and inspector->get_ctxt().config.log_alpn_service_mappings)
-            LogMessage("Adding ALPN service App pattern %d %s\n",
+            APPID_LOG(nullptr, TRACE_INFO_LEVEL, "Adding ALPN service App pattern %d %s\n",
                 p->app_id, p->pattern.c_str());
         #endif
     }
@@ -120,3 +120,7 @@ void AlpnPatternMatchers::reload_patterns()
     alpn_pattern_matcher.reload();
 }
 
+unsigned AlpnPatternMatchers::get_pattern_count()
+{
+    return alpn_load_list.size();
+}

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -27,18 +27,19 @@
 
 #include <list>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
-#include "actions/actions.h"
-#include "events/event_queue.h"
-#include "framework/bits.h"
+#include "framework/inspector.h"
+#include "framework/ips_action.h"
 #include "helpers/scratch_allocator.h"
 #include "main/policy.h"
-#include "main/thread.h"
 #include "sfip/sf_cidr.h"
+#include "utils/bits.h"
 
 #define DEFAULT_LOG_DIR "."
+#define DEFAULT_PID_FILENAME "snort.pid"
 
 enum RunFlag
 {
@@ -70,10 +71,14 @@ enum RunFlag
     RUN_FLAG__TRACK_ON_SYN        = 0x00100000,
     RUN_FLAG__IP_FRAGS_ONLY       = 0x00200000,
     RUN_FLAG__TEST_FEATURES       = 0x00400000,
+    RUN_FLAG__GEN_DUMP_CONFIG     = 0x00800000,
+
+    RUN_FLAG__CREATE_INST_FILE    = 0x01000000,
 
 #ifdef SHELL
-    RUN_FLAG__SHELL               = 0x01000000,
+    RUN_FLAG__SHELL               = 0x02000000,
 #endif
+    RUN_FLAG__DROP_STALE_PACKETS  = 0x04000000,
 };
 
 enum OutputFlag
@@ -95,6 +100,7 @@ enum OutputFlag
     OUTPUT_FLAG__WIDE_HEX          = 0x00000800,
 
     OUTPUT_FLAG__ALERT_REFS        = 0x00001000,
+    OUTPUT_FLAG__LOG_BUFFERED      = 0x00002000,
 };
 
 enum LoggingFlag
@@ -132,6 +138,7 @@ class ControlConn;
 class FastPatternConfig;
 class RuleStateMap;
 class TraceConfig;
+class ConfigData;
 
 struct srmm_table_t;
 struct sopg_table_t;
@@ -222,7 +229,6 @@ public:
     int pcre_ovector_size = 0;
     bool pcre_override = true;
 
-    int asn1_mem = 0;
     uint32_t run_flags = 0;
 
     unsigned offload_limit = 99999;  // disabled
@@ -236,6 +242,12 @@ public:
     bool allow_missing_so_rules = false;
     bool enable_strict_reduction = false;
     uint16_t max_continuations = 1024;
+
+    std::unordered_map<std::string, std::vector<std::string>> service_extension =
+        {
+             { "http", {"http2", "http3"} },
+             { "netbios-ssn", {"dcerpc"} },
+        };
 
     //------------------------------------------------------
     // process stuff
@@ -251,7 +263,6 @@ public:
     std::string chroot_dir;        /* -t or config chroot */
     std::string include_path;
     std::string plugin_path;
-    std::string rule_db_dir;
     std::vector<std::string> script_paths;
 
     mode_t file_mask = 0;
@@ -281,6 +292,7 @@ public:
     uint32_t max_attribute_hosts = 0;
     uint32_t max_attribute_services_per_host = 0;
     uint32_t max_metadata_services = 0;
+    uint32_t segment_count_host = 4;
 
     //------------------------------------------------------
     // packet module stuff
@@ -323,6 +335,7 @@ public:
     bool stdin_rules = false;
 
     std::string pid_filename;
+    uint8_t max_procs = 1;
     std::string orig_log_dir;      /* set in case of chroot */
 
     int thiszone = 0;
@@ -370,6 +383,7 @@ public:
     std::string tweaks;
 
     DataBus* global_dbus = nullptr;
+    MPDataBus* mp_dbus = nullptr;
 
     uint16_t tunnel_mask = 0;
 
@@ -409,8 +423,12 @@ public:
     SoRules* so_rules = nullptr;
 
     DumpConfigType dump_config_type = DUMP_CONFIG_NONE;
+    uint32_t retry_timeout = 200;   // Milliseconds to hold packet on retry queue.
+    std::string dump_config_file;
+    std::thread* config_dumper = nullptr;
 private:
     std::list<ReloadResourceTuner*> reload_tuners;
+    static std::mutex reload_id_mutex;
     unsigned reload_id = 0;
     static std::mutex static_names_mutex;
     static std::unordered_map<std::string, std::string> static_names;
@@ -439,6 +457,9 @@ public:
     void set_alert_mode(const char*);
     void set_chroot_dir(const char*);
     void set_create_pid_file(bool);
+    void set_create_instance_file(bool);
+    void set_pid_filename(const char*);
+    void set_max_procs(uint8_t);
     void set_daemon(bool);
     void set_decode_data_link(bool);
     void set_dirty_pig(bool);
@@ -455,7 +476,6 @@ public:
     void set_overlay_trace_config(TraceConfig*);
     void set_include_path(const char*);
     void set_process_all_events(bool);
-    void set_rule_db_dir(const char*);
     void set_show_year(bool);
     void set_tunnel_verdicts(const char*);
     void set_tweaks(const char*);
@@ -464,7 +484,7 @@ public:
     void set_utc(bool);
     void set_watchdog(uint16_t);
     void set_watchdog_min_thread_count(uint16_t);
-    SO_PUBLIC bool set_latency_enable();
+    SO_PUBLIC bool set_packet_latency() const;
 
     //------------------------------------------------------
     // accessor methods
@@ -510,7 +530,10 @@ public:
     { return run_flags & RUN_FLAG__READ; }
 
     bool ips_inline_mode() const
-    { return get_ips_policy()->policy_mode == POLICY_MODE__INLINE; }
+    {   
+        // cppcheck-suppress nullPointer
+        return get_ips_policy()->policy_mode == POLICY_MODE__INLINE; 
+    }
 
     bool ips_inline_test_mode() const
     { return get_ips_policy()->policy_mode == POLICY_MODE__INLINE_TEST; }
@@ -534,10 +557,7 @@ public:
     uint16_t get_event_log_id() const
     { return event_log_id; }
 
-    bool process_all_events() const
-    { return event_queue_config->process_all_events; }
-
-    int get_eval_index(Actions::Type type) const
+    int get_eval_index(IpsAction::Type type) const
     { return evalOrder[type]; }
 
     // output stuff
@@ -555,6 +575,9 @@ public:
 
     bool obfuscate() const
     { return output_flags & OUTPUT_FLAG__OBFUSCATE; }
+
+    bool use_log_buffered() const
+    { return output_flags & OUTPUT_FLAG__LOG_BUFFERED; }
 
     bool output_app_data() const
     { return output_flags & OUTPUT_FLAG__APP_DATA; }
@@ -599,6 +622,12 @@ public:
     bool test_features() const
     { return run_flags & RUN_FLAG__TEST_FEATURES; }
 
+    bool gen_dump_config() const
+    { return run_flags & RUN_FLAG__GEN_DUMP_CONFIG; }
+
+    bool create_inst_file() const
+    { return run_flags & RUN_FLAG__CREATE_INST_FILE; }
+
     // other stuff
     uint8_t min_ttl() const
     { return get_network_policy()->min_ttl; }
@@ -620,6 +649,9 @@ public:
 
     uint32_t get_max_attribute_hosts() const
     { return max_attribute_hosts; }
+
+    uint32_t get_segment_count_host() const
+    { return segment_count_host; }
 
     uint32_t get_max_services_per_host() const
     { return max_attribute_services_per_host; }
@@ -648,6 +680,9 @@ public:
     bool ip_frags_only() const
     { return (run_flags & RUN_FLAG__IP_FRAGS_ONLY) != 0; }
 
+    bool drop_stale_packets() const
+    { return (run_flags & RUN_FLAG__DROP_STALE_PACKETS) != 0; }
+    
     void clear_run_flags(RunFlag flag)
     { run_flags &= ~flag; }
 
@@ -660,6 +695,11 @@ public:
     void clear_reload_resource_tuner_list();
 
     void update_reload_id();
+
+    unsigned get_reload_id() const
+    { return reload_id; }
+
+    void generate_dump(std::list<ConfigData*>*);
 
     bool get_default_rule_state() const;
 
@@ -723,6 +763,7 @@ public:
     { return logging_flags & LOGGING_FLAG__SHOW_PLUGINS; }
 
     SO_PUBLIC static const char* get_static_name(const char* name);
+    SO_PUBLIC static int get_classification_id(const char* name);
 };
 }
 

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2023-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2023-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -35,10 +35,17 @@ public:
     virtual void main_init() = 0;
     virtual void thread_init() = 0;
 
-    virtual void get_process_total(uint64_t& epoch, uint64_t& total) = 0;
+    virtual void get_process_total(uint64_t& epoch, uint64_t& total, bool bump_epoch = true) = 0;
     virtual void get_thread_allocs(uint64_t& alloc, uint64_t& dealloc) = 0;
 
     virtual void print_stats(ControlConn*) { }
+    virtual void get_aux_counts(uint64_t& app_all, uint64_t& active, uint64_t& resident, uint64_t& retained)
+    { app_all = active = resident = retained = 0; }
+
+    virtual void profile_config(bool, uint64_t) { }
+    virtual void dump_profile(ControlConn*) { }
+    virtual void show_profile_config(ControlConn*) { }
+
     static HeapInterface* get_instance();
 
 protected:

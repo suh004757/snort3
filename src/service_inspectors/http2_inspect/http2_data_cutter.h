@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -41,18 +41,18 @@ private:
     bool check_http_state(Http2Stream* const stream);
     snort::StreamSplitter::Status skip_over_frame(Http2Stream* const stream, uint32_t length,
         uint32_t* flush_offset, uint32_t data_offset, uint8_t frame_flags);
-    
+
     Http2FlowData* const session_data;
     const HttpCommon::SourceId source_id;
 
     // total per frame - scan
-    uint32_t data_len;
+    uint32_t data_len = 0;
     // accumulating - scan
     uint32_t frame_bytes_seen = 0;
     uint32_t bytes_sent_http = 0;
-    uint32_t data_bytes_read;
+    uint32_t data_bytes_read = 0;
     // total per frame - reassemble
-    uint32_t reassemble_data_len;
+    uint32_t reassemble_data_len = 0;
     // accumulating - reassemble
     uint32_t reassemble_bytes_sent = 0;
     uint32_t reassemble_hdr_bytes_read = 0;

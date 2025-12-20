@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2018-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2018-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,12 +21,13 @@
 #include "config.h"
 #endif
 
-#include "network_inspectors/appid/detector_plugins/http_url_patterns.cc"
+#define HTTP_PATTERNS_UNIT_TEST
 
-#include "protocols/protocol_ids.h"
-#include "framework/module.cc"
+#include "../http_url_patterns.h"
+#include "../http_url_patterns.cc"
+
 #include "network_inspectors/appid/appid_utils/sf_mlmp.cc"
-#include "utils/util_cstring.cc"
+
 #include "detector_plugins_mock.h"
 
 #include <CppUTest/CommandLineTestRunner.h>
@@ -42,7 +43,11 @@ static Packet pkt;
 static SfIp sfip;
 static AppIdModule appid_mod;
 static AppIdInspector appid_inspector(appid_mod);
-static AppIdSession session(IpProtocol::IP, &sfip, 0, appid_inspector, odpctxt);
+static AppIdSession session(IpProtocol::IP, &sfip, 0, appid_inspector, odpctxt, 0
+#ifndef DISABLE_TENANT_ID
+,0
+#endif
+);
 static AppIdHttpSession mock_hsession(session, 0);
 static ChpMatchDescriptor cmd_test;
 static MatchedCHPAction mchp;
@@ -56,16 +61,17 @@ static AppId service_id = APP_ID_NONE;
 static AppId client_id = APP_ID_NONE;
 static DetectorHTTPPattern mpattern;
 
+// Stubs for AppIdInspector
+AppIdConfig test_app_config;
+AppIdInspector::AppIdInspector(AppIdModule&) : config(&test_app_config), ctxt(test_app_config) { }
+
 namespace snort
 {
-AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&) :
-    StashGenericObject(STASH_GENERIC_OBJECT_APPID) {}
-SearchTool::SearchTool(bool) { }
-void SearchTool::reload() { }
 static bool test_find_all_done = false;
 static bool test_find_all_enabled = false;
 static MatchedPatterns* mock_mp = nullptr;
-int SearchTool::find_all(const char*, unsigned, MpseMatch, bool, void* mp_arg)
+void SearchTool::reload() { }
+int SearchTool::find_all(const char*, unsigned, MpseMatch, bool, void* mp_arg, const SnortConfig*)
 {
     test_find_all_done = true;
     if (test_find_all_enabled)
@@ -73,24 +79,6 @@ int SearchTool::find_all(const char*, unsigned, MpseMatch, bool, void* mp_arg)
     return 0;
 }
 }
-
-void ApplicationDescriptor::set_id(const Packet&, AppIdSession&, AppidSessionDirection, AppId, AppidChangeBits&) { }
-AppIdDiscovery::~AppIdDiscovery() = default;
-void ClientDiscovery::initialize(AppIdInspector&) { }
-void ClientDiscovery::reload() { }
-void AppIdDiscovery::register_detector(const string&, AppIdDetector*, IpProtocol) { }
-void AppIdDiscovery::add_pattern_data(AppIdDetector*, snort::SearchTool&, int, unsigned char const*, unsigned int, unsigned int) { }
-void AppIdDiscovery::register_tcp_pattern(AppIdDetector*, unsigned char const*, unsigned int, int, unsigned int) { }
-void AppIdDiscovery::register_udp_pattern(AppIdDetector*, unsigned char const*, unsigned int, int, unsigned int) { }
-int AppIdDiscovery::add_service_port(AppIdDetector*, ServiceDetectorPort const&) { return 0; }
-DnsPatternMatchers::~DnsPatternMatchers() = default;
-EveCaPatternMatchers::~EveCaPatternMatchers() = default;
-SipPatternMatchers::~SipPatternMatchers() = default;
-SslPatternMatchers::~SslPatternMatchers() = default;
-AlpnPatternMatchers::~AlpnPatternMatchers() = default;
-CipPatternMatchers::~CipPatternMatchers() = default;
-void AppIdModule::reset_stats() {}
-bool AppIdInspector::configure(snort::SnortConfig*) { return true; }
 
 TEST_GROUP(http_url_patterns_tests)
 {
@@ -544,6 +532,23 @@ TEST(http_url_patterns_tests, identify_user_agent_skypedirect)
     snort_free(version);
     version = nullptr;
     test_find_all_enabled = false;
+}
+
+TEST(http_url_patterns_tests, empty_server_vendor_version)
+{
+    char* version = nullptr;
+    char* vendor = nullptr;
+    AppIdServiceSubtype* subtype = nullptr;
+    hm->get_server_vendor_version("test/", 5, &version, &vendor, &subtype);
+
+    CHECK(version);
+    CHECK(version[0] == '\0');
+
+    CHECK(vendor);
+    CHECK_EQUAL(strcmp(vendor, "test"), 0);
+
+    snort_free(version);
+    snort_free(vendor);
 }
 
 int main(int argc, char** argv)

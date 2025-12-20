@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -22,9 +22,9 @@
 
 #include <string>
 
-#include "framework/bits.h"
 #include "main/policy.h"
 #include "sfip/sf_ipvar.h"
+#include "utils/bits.h"
 
 namespace snort
 {
@@ -148,6 +148,7 @@ struct Binding
     bool check_service(const snort::Flow&) const;
     bool check_service(const char* service) const;
     bool check_service() const;
+    bool check_inspector(const snort::Flow&) const;
 };
 
 #endif

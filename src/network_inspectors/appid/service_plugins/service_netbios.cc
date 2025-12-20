@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -230,6 +230,8 @@ static int netbios_validate_name_and_decode(const uint8_t** data,
         *data += sizeof(NBNSLabelData);
         break;
     case 0xC0:
+        if (end - *data < (int)sizeof(NBNSLabelPtr))
+            return -1;
         lbl_ptr = (const NBNSLabelPtr*)(*data);
         *data += sizeof(NBNSLabelPtr);
         if (begin + lbl_ptr->position + sizeof(NBNSLabelData) > end)
@@ -286,6 +288,8 @@ static int netbios_validate_name(const uint8_t** data,
         *data += sizeof(NBNSLabelData);
         break;
     case 0xC0:
+        if (end - *data < (int)sizeof(NBNSLabelPtr))
+            return -1;
         lbl_ptr = (const NBNSLabelPtr*)(*data);
         *data += sizeof(NBNSLabelPtr);
         if (begin + lbl_ptr->position + sizeof(NBNSLabelData) > end)
@@ -430,6 +434,9 @@ int NbnsServiceDetector::validate(AppIdDiscoveryArgs& args)
     if (hdr->QCount)
     {
         count = ntohs(hdr->QCount);
+        // Coverity doesn't realize that nbns_validate_query() checks the packet data for valid values
+        // which validates the count
+        // coverity[tainted_scalar]
         for (i=0; i<count; i++)
         {
             if (nbns_validate_query(&data, begin, end))
@@ -440,6 +447,9 @@ int NbnsServiceDetector::validate(AppIdDiscoveryArgs& args)
     if (hdr->ACount)
     {
         count = ntohs(hdr->ACount);
+        // Coverity doesn't realize that nbns_validate_answer() checks the packet data for valid values
+        // which validates the count
+        // coverity[tainted_scalar]
         for (i=0; i<count; i++)
         {
             if (nbns_validate_answer(&data, begin, end))
@@ -450,6 +460,9 @@ int NbnsServiceDetector::validate(AppIdDiscoveryArgs& args)
     if (hdr->NSCount)
     {
         count = ntohs(hdr->NSCount);
+        // Coverity doesn't realize that nbns_validate_answer() checks the packet data for valid values
+        // which validates the count
+        // coverity[tainted_scalar]
         for (i=0; i<count; i++)
         {
             if (nbns_validate_answer(&data, begin, end))
@@ -460,6 +473,9 @@ int NbnsServiceDetector::validate(AppIdDiscoveryArgs& args)
     if (hdr->ARCount)
     {
         count = ntohs(hdr->ARCount);
+        // Coverity doesn't realize that nbns_validate_answer() checks the packet data for valid values
+        // which validates the count
+        // coverity[tainted_scalar]
         for (i=0; i<count; i++)
         {
             if (nbns_validate_answer(&data, begin, end))
@@ -618,7 +634,7 @@ not_mailslot:
         data += sizeof(NBDgmError);
         if (end != data)
             goto fail;
-        if (err->code < NBDGM_ERROR_CODE_MIN and
+        if (err->code < NBDGM_ERROR_CODE_MIN or
             err->code > NBDGM_ERROR_CODE_MAX)
         {
             goto fail;

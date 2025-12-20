@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -51,7 +51,7 @@ struct DetectorPackageInfo
     std::string validateFunctionName;
     int minimum_matches = 0;
     std::string name = "NoName";
-    IpProtocol proto;
+    IpProtocol proto = IpProtocol::PROTO_NOT_SET;
 };
 
 struct LuaDetectorParameters
@@ -69,7 +69,7 @@ struct LuaDetectorParameters
     const uint8_t* data = nullptr;
     uint16_t size = 0;
     AppidSessionDirection dir = APP_ID_FROM_INITIATOR;
-    AppIdSession* asd;
+    AppIdSession* asd = nullptr;
     AppidChangeBits* change_bits = nullptr;
     const snort::Packet* pkt = nullptr;
 };
@@ -155,10 +155,13 @@ public:
     { return cd; }
 };
 
+typedef std::unordered_map<AppId, CHPApp*> CHPGlossary;
+
 int register_detector(lua_State*);
 void init_chp_glossary();
 int init(lua_State*, int result=0);
-void free_chp_glossary();
+void free_current_chp_glossary();
+void free_old_chp_glossary();
 
 void check_detector_callback(const snort::Packet& p, AppIdSession& asd, AppidSessionDirection dir,
     AppId app_id, AppidChangeBits& change_bits, AppInfoTableEntry* entry = nullptr);

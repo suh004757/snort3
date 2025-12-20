@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -39,8 +39,6 @@ bool norm_enabled = true;
 THREAD_LOCAL TcpStats tcpStats;
 THREAD_LOCAL SnortConfig* snort_conf = nullptr;
 
-Flow::Flow( void ) {}
-
 class FlowMock : public Flow
 {
 public:
@@ -50,10 +48,10 @@ public:
 TcpSession::TcpSession( Flow* ) : Session( flow ) { }
 TcpSession::~TcpSession() = default;
 bool TcpSession::setup(Packet*){ return true; }
-void TcpSession::update_direction(char, SfIp const*, unsigned short){ }
-int TcpSession::process(Packet*){ return 0; }
-void TcpSession::restart(Packet*){ }
-void TcpSession::precheck(Packet*){ }
+void TcpSession::update_direction(char, SfIp const*, unsigned short) { }
+int TcpSession::process(Packet*) { return 0; }
+void TcpSession::restart(Packet*) { }
+bool TcpSession::precheck(Packet*) { return false; }
 void TcpSession::clear(){ }
 void TcpSession::cleanup(Packet* = nullptr){ }
 bool TcpSession::add_alert(Packet*, unsigned int, unsigned int){ return true; }
@@ -66,10 +64,9 @@ void TcpSession::flush_listener(Packet*){ }
 void TcpSession::set_splitter(bool, StreamSplitter*){ }
 StreamSplitter* TcpSession::get_splitter(bool){ return nullptr; }
 void TcpSession::set_extra_data(Packet*, unsigned int){ }
-bool TcpSession::is_sequenced(unsigned char){ return true; }
-bool TcpSession::are_packets_missing(unsigned char){ return false; }
-uint8_t TcpSession::get_reassembly_direction(){ return 0; }
-uint8_t  TcpSession::missing_in_reassembled(unsigned char){ return 0; }
+bool TcpSession::is_sequenced(unsigned char) const { return true; }
+bool TcpSession::are_packets_missing(unsigned char) const { return false; }
+uint8_t  TcpSession::missing_in_reassembled(unsigned char) const { return 0; }
 
 class TcpSessionMock : public TcpSession
 {
@@ -104,19 +101,19 @@ TEST_GROUP(tcp_normalizers)
 {
 };
 
-TEST(tcp_normalizers, os_policy)
+TEST(tcp_normalizers, norm_policy)
 {
-    StreamPolicy os_policy;
+    Normalizer::Policy norm_policy;
     Flow* flow = new Flow;
     TcpSession* session = new TcpSessionMock( flow );
     TcpNormalizerState tns;
 
-    for( os_policy = StreamPolicy::OS_FIRST; os_policy <= StreamPolicy::OS_PROXY; ++os_policy )
+    for( norm_policy = Normalizer::Policy::FIRST; norm_policy < Normalizer::Policy::MAX_NORM_POLICY; ++norm_policy )
     {
         TcpNormalizer* normalizer = TcpNormalizerFactory::create(
-            tns, os_policy, session, session->client, session->server);
+            tns, norm_policy, session, session->client, session->server);
 
-        CHECK( normalizer.get_os_policy(tns) == os_policy );
+        CHECK( normalizer.get_norm_policy(tns) == norm_policy );
     }
 
     delete flow;
@@ -125,19 +122,19 @@ TEST(tcp_normalizers, os_policy)
 
 TEST(tcp_normalizers, paws_fudge_config)
 {
-    StreamPolicy os_policy;
+    Normalizer::Policy norm_policy;
     Flow* flow = new Flow;
     TcpSession* session = new TcpSessionMock( flow );
     TcpNormalizerState tns;
 
-    for( os_policy = StreamPolicy::OS_FIRST; os_policy <= StreamPolicy::OS_PROXY; ++os_policy )
+    for( norm_policy = Normalizer::Policy::FIRST; norm_policy < Normalizer::Policy::MAX_NORM_POLICY; ++norm_policy )
     {
         TcpNormalizer* normalizer = TcpNormalizerFactory::create(
-            tns, os_policy, session, session->client, session->server);
+            tns, norm_policy, session, session->client, session->server);
 
-        switch ( os_policy )
+        switch ( norm_policy )
         {
-        case StreamPolicy::OS_LINUX:
+        case Normalizer::Policy::OS_LINUX:
             CHECK( normalizer.get_paws_ts_fudge(tns) == 1 );
             break;
 
@@ -153,23 +150,23 @@ TEST(tcp_normalizers, paws_fudge_config)
 
 TEST(tcp_normalizers, paws_drop_zero_ts_config)
 {
-    StreamPolicy os_policy;
+    Normalizer::Policy norm_policy;
     Flow* flow = new Flow;
     TcpSession* session = new TcpSessionMock( flow );
     TcpNormalizerState tns;
 
-    for( os_policy = StreamPolicy::OS_FIRST; os_policy <= StreamPolicy::OS_PROXY; ++os_policy )
+    for( norm_policy = Normalizer::Policy::FIRST; norm_policy < Normalizer::Policy::MAX_NORM_POLICY; ++norm_policy )
     {
         TcpNormalizer* normalizer = TcpNormalizerFactory::create(
-            tns, os_policy, session, session->client, session->server );
+            tns, norm_policy, session, session->client, session->server );
 
-        switch ( os_policy )
+        switch ( norm_policy )
         {
-        case StreamPolicy::OS_OLD_LINUX:
-        case StreamPolicy::OS_SOLARIS:
-        case StreamPolicy::OS_WINDOWS:
-        case StreamPolicy::OS_WINDOWS2K3:
-        case StreamPolicy::OS_VISTA:
+        case Normalizer::Policy::OS_OLD_LINUX:
+        case Normalizer::Policy::OS_SOLARIS:
+        case Normalizer::Policy::OS_WINDOWS:
+        case Normalizer::Policy::OS_WINDOWS2K3:
+        case Normalizer::Policy::OS_VISTA:
             CHECK( !normalizer.is_paws_drop_zero_ts(tns) );
             break;
 
@@ -185,16 +182,16 @@ TEST(tcp_normalizers, paws_drop_zero_ts_config)
 
 TEST(tcp_normalizers, norm_options_enabled)
 {
-    StreamPolicy os_policy;
+    Normalizer::Policy norm_policy;
     Flow* flow = new Flow;
     TcpSession* session = new TcpSessionMock( flow );
 
     norm_enabled = true;
-    for( os_policy = StreamPolicy::OS_FIRST; os_policy <= StreamPolicy::OS_PROXY; ++os_policy )
+    for( norm_policy = Normalizer::Policy::FIRST; norm_policy < Normalizer::Policy::MAX_NORM_POLICY; ++norm_policy )
     {
         TcpNormalizerState tns;
         TcpNormalizer* normalizer = TcpNormalizerFactory::create(
-            tns, os_policy, session, session->client, session->server);
+            tns, norm_policy, session, session->client, session->server);
 
         CHECK( normalizer.get_opt_block(tns) == NORM_MODE_ON );
         CHECK( normalizer.get_strip_ecn(tns) == NORM_MODE_ON );
@@ -207,11 +204,11 @@ TEST(tcp_normalizers, norm_options_enabled)
     }
 
     norm_enabled = false;
-    for( os_policy = StreamPolicy::OS_FIRST; os_policy <= StreamPolicy::OS_PROXY; ++os_policy )
+    for( norm_policy = Normalizer::Policy::FIRST; norm_policy < Normalizer::Policy::MAX_NORM_POLICY; ++norm_policy )
     {
         TcpNormalizerState tns;
         TcpNormalizer* normalizer = TcpNormalizerFactory::create(
-            tns, os_policy, session, session->client, session->server);
+            tns, norm_policy, session, session->client, session->server);
 
         CHECK( normalizer.get_opt_block(tns) == NORM_MODE_TEST );
         CHECK( normalizer.get_strip_ecn(tns) == NORM_MODE_TEST );

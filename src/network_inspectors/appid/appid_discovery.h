@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -60,6 +60,9 @@ struct Packet;
 #define SCAN_HTTP_URI_FLAG          (1<<9)
 #define SCAN_CERTVIZ_ENABLED_FLAG   (1<<10)
 #define SCAN_SPOOFED_SNI_FLAG       (1<<11)
+#define SCAN_SSL_VERSION_FLAG       (1<<12)
+#define SCAN_SSL_ORG_UNIT_FLAG      (1<<13)
+#define SCAN_SSL_ALT_NAME           (1<<14)
 
 enum FirstPktAppIdDiscovered
 {
@@ -116,12 +119,12 @@ public:
 
     virtual void initialize(AppIdInspector&) = 0;
     virtual void reload() = 0;
-    virtual void register_detector(const std::string&, AppIdDetector*,  IpProtocol);
-    virtual void add_pattern_data(AppIdDetector*, snort::SearchTool&, int position,
+    void register_detector(const std::string&, AppIdDetector*,  IpProtocol);
+    void add_pattern_data(AppIdDetector*, snort::SearchTool&, int position,
         const uint8_t* const pattern, unsigned size, unsigned nocase);
-    virtual void register_tcp_pattern(AppIdDetector*, const uint8_t* const pattern, unsigned size,
+    void register_tcp_pattern(AppIdDetector*, const uint8_t* const pattern, unsigned size,
         int position, unsigned nocase);
-    virtual void register_udp_pattern(AppIdDetector*, const uint8_t* const pattern, unsigned size,
+    void register_udp_pattern(AppIdDetector*, const uint8_t* const pattern, unsigned size,
         int position, unsigned nocase);
     virtual int add_service_port(AppIdDetector*, const ServiceDetectorPort&);
 

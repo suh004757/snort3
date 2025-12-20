@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -19,10 +19,19 @@
 
 #ifndef SERVICE_PLUGIN_MOCK_H
 #define SERVICE_PLUGIN_MOCK_H
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include <framework/data_bus.h>
+#include <detection/detection_engine.h>
+#include <appid/appid_inspector.h>
+#include <appid/service_plugins/service_discovery.h>
+
 #include "appid_detector.h"
 #include "appid_module.h"
 #include "appid_peg_counts.h"
-#include "utils/stats.h"
 
 #define APPID_UT_ID 1492
 
@@ -32,7 +41,8 @@ namespace snort
 void ParseWarning(WarningGroup, const char*, ...) { }
 
 // Stubs for appid sessions
-FlowData::FlowData(unsigned, Inspector*) { }
+FlowData::FlowData(unsigned, Inspector*) : handler(nullptr), id(0)
+{ }
 FlowData::~FlowData() = default;
 
 // Stubs for packet
@@ -46,7 +56,7 @@ bool Inspector::get_buf(const char*, Packet*, InspectionBuffer&) { return true; 
 class StreamSplitter* Inspector::get_splitter(bool) { return nullptr; }
 
 // Stubs for search_tool.cc
-SearchTool::SearchTool(bool) { }
+SearchTool::SearchTool(bool, const char*) { }
 SearchTool::~SearchTool() = default;
 
 // Stubs for util.cc
@@ -64,39 +74,33 @@ char* snort_strdup(const char* str)
     memcpy(p, str, n);
     return p;
 }
-class InspectorManager
-{
-public:
-SO_PUBLIC static Inspector* get_inspector(const char*, bool, SnortConfig*) {return nullptr;}
-};
-Module::Module(const char*, const char*) {}
-Module::Module(const char*, const char*, const Parameter*, bool)
-{}
-PegCount Module::get_global_count(char const*) const { return 0; }
-void Module::show_interval_stats(std::vector<unsigned int, std::allocator<unsigned int> >&, FILE*) {}
-void Module::show_stats(){}
-void Module::sum_stats(bool ){}
-void Module::reset_stats() {}
+void snort::Module::sum_stats(bool) {}
+void snort::Module::show_interval_stats(std::vector<unsigned>&, FILE*) {}
+void snort::Module::show_stats() {}
+void snort::Module::init_stats(bool) {}
+void snort::Module::reset_stats() {}
+void snort::Module::main_accumulate_stats() {}
 
-AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&) :
-    StashGenericObject(STASH_GENERIC_OBJECT_APPID) {}
+AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&)
+{ }
 }
 
 AlpnPatternMatchers::~AlpnPatternMatchers() {}
 EveCaPatternMatchers::~EveCaPatternMatchers() { }
-SslPatternMatchers::~SslPatternMatchers() { }
+HostPatternMatchers::~HostPatternMatchers() { }
 SipPatternMatchers::~SipPatternMatchers() { }
 HttpPatternMatchers::~HttpPatternMatchers() { }
 DnsPatternMatchers::~DnsPatternMatchers() { }
+UserDataMap::~UserDataMap() { }
 CipPatternMatchers::~CipPatternMatchers() { }
 void ClientDiscovery::initialize(AppIdInspector&) {}
 void ClientDiscovery::reload() {}
-FpSMBData* smb_data = nullptr;
 
 int AppIdDetector::initialize(AppIdInspector&){return 0;}
-void AppIdDetector::reload() { }
-int AppIdDetector::data_add(AppIdSession&, void*, AppIdFreeFCN){return 0;}
-void* AppIdDetector::data_get(AppIdSession&) {return nullptr;}
+int AppIdDetector::data_add(AppIdSession&, AppIdFlowData*){return 0;}
+#ifndef FTP_UNIT_TEST
+AppIdFlowData* AppIdDetector::data_get(const AppIdSession&) {return nullptr;}
+#endif
 void AppIdDetector::add_user(AppIdSession&, const char*, AppId, bool, AppidChangeBits&){}
 void AppIdDetector::add_payload(AppIdSession&, AppId){}
 void AppIdDetector::add_app(const snort::Packet&, AppIdSession&, AppidSessionDirection, AppId, AppId, const char*, AppidChangeBits&){}
@@ -112,19 +116,32 @@ void AppIdDiscovery::register_udp_pattern(AppIdDetector*, const uint8_t* const, 
     int, unsigned){}
 int AppIdDiscovery::add_service_port(AppIdDetector*, const ServiceDetectorPort&){return 0;}
 void ApplicationDescriptor::set_id(const snort::Packet&, AppIdSession&, AppidSessionDirection, AppId, AppidChangeBits&){}
-int AppIdSession::add_flow_data(void*, unsigned, AppIdFreeFCN) { return 0; }
 int dcerpc_validate(const uint8_t*, int){return 0; }
 AppIdDiscovery::~AppIdDiscovery() { }
 void show_stats(PegCount*, const PegInfo*, unsigned, const char*) { }
-void show_stats(PegCount*, const PegInfo*, const IndexVec&, const char*, FILE*) { }
 AppIdConfig config;
 AppIdContext ctxt(config);
-class AppIdInspector : public snort::Inspector
-{
-public:
-    void eval(Packet*) override { }
-    bool configure(snort::SnortConfig*) override { return true; }
-};
+ServiceDetector::ServiceDetector() {}
+int ServiceDetector::incompatible_data(AppIdSession& asd, const snort::Packet* pkt, AppidSessionDirection dir) { return 0; }
+int ServiceDetector::fail_service(AppIdSession& asd, const snort::Packet* pkt, AppidSessionDirection dir) { return 0; }
+int ServiceDetector::service_inprocess(AppIdSession& asd, const snort::Packet* pkt, AppidSessionDirection dir) { return 0; }
+int ServiceDetector::add_service_consume_subtype(AppIdSession& asd, const snort::Packet* pkt,
+    AppidSessionDirection dir, AppId appId, const char* vendor, const char* version,
+    AppIdServiceSubtype* subtype, AppidChangeBits& change_bits)
+    { return 0; }
+int ServiceDetector::add_service(AppidChangeBits& change_bits, AppIdSession& asd,
+    const snort::Packet* pkt, AppidSessionDirection dir, AppId appId, const char* vendor,
+    const char* version, AppIdServiceSubtype* subtype)
+    { return 0; }
+void ServiceDetector::register_appid(AppId appId, unsigned extractsInfo, OdpContext& odp_ctxt) {}
+
+void AppIdDebug::activate(const snort::Flow*, const AppIdSession*, bool) { active = false; }
+
+AppIdSession* AppIdSession::create_future_session(const snort::Packet* ctrlPkt, const snort::SfIp* cliIp,
+    uint16_t cliPort, const snort::SfIp* srvIp, uint16_t srvPort, IpProtocol proto,
+    SnortProtocolId snort_protocol_id, OdpContext& odp_ctxt, bool swap_app_direction,
+    bool bidirectional, bool expect_persist) { return nullptr; }
+void AppIdSession::initialize_future_session(AppIdSession& expected, uint64_t flags) {}
 
 // Stubs for modules, config
 AppIdConfig::~AppIdConfig() = default;
@@ -143,7 +160,7 @@ bool AppIdModule::end(const char*, int, snort::SnortConfig*)
     return false;
 }
 
-const Command* AppIdModule::get_commands() const
+const snort::Command* AppIdModule::get_commands() const
 {
     return nullptr;
 }
@@ -158,8 +175,8 @@ PegCount* AppIdModule::get_counts() const
     return nullptr;
 }
 
-void AppIdModule::set_trace(const Trace*) const { }
-const TraceOption* AppIdModule::get_trace_options() const { return nullptr; }
+void AppIdModule::set_trace(const snort::Trace*) const { }
+const snort::TraceOption* AppIdModule::get_trace_options() const { return nullptr; }
 
 // Stubs for inspectors
 unsigned AppIdSession::inspector_id = 0;
@@ -167,21 +184,29 @@ AppIdConfig stub_config;
 AppIdContext stub_ctxt(stub_config);
 static OdpContext stub_odp_ctxt(stub_config, nullptr);
 OdpContext* AppIdContext::odp_ctxt = &stub_odp_ctxt;
-AppIdSession::AppIdSession(IpProtocol, const SfIp* ip, uint16_t, AppIdInspector& inspector,
-    OdpContext&, uint16_t) : snort::FlowData(inspector_id, (snort::Inspector*)&inspector),
-    config(stub_config), api(*(new AppIdSessionApi(this, *ip))), odp_ctxt(stub_odp_ctxt) { }
+AppIdSession::AppIdSession(IpProtocol, const snort::SfIp* ip, uint16_t, AppIdInspector& inspector,
+    OdpContext& odpctxt, uint32_t
+#ifndef DISABLE_TENANT_ID
+    ,uint32_t
+#endif
+    ) : snort::FlowData(inspector_id, (snort::Inspector*)&inspector),
+        config(stub_config), api(*(new snort::AppIdSessionApi(this, *ip))), odp_ctxt(odpctxt)
+{ }
 AppIdSession::~AppIdSession() = default;
 DiscoveryFilter::~DiscoveryFilter(){}
 void AppIdSession::free_flow_data()
 {
-    snort_free(smb_data);
+    
 }
-void* AppIdSession::get_flow_data(unsigned) const { return smb_data;}
+AppIdFlowData* AppIdSession::get_flow_data(unsigned) const
+{
+    return nullptr;
+}
 
 // Stubs for AppIdPegCounts
-void AppIdPegCounts::inc_service_count(AppId, bool) { }
-void AppIdPegCounts::inc_client_count(AppId, bool) { }
-void AppIdPegCounts::inc_payload_count(AppId, bool) { }
+//void AppIdPegCounts::inc_service_count(AppId, bool) { }
+//void AppIdPegCounts::inc_client_count(AppId, bool) { }
+//void AppIdPegCounts::inc_payload_count(AppId, bool) { }
 
 THREAD_LOCAL AppIdStats appid_stats;
 void AppIdModule::show_dynamic_stats() { }
@@ -196,14 +221,46 @@ bool AppInfoManager::configured()
 {
     return true;
 }
-ServiceDiscoveryState* AppIdServiceState::add(SfIp const*, IpProtocol,
-    unsigned short, int16_t, uint16_t, bool, bool)
-{
-  return nullptr;
-}
-void ServiceDiscoveryState::set_service_id_valid(ServiceDetector*) { }
+
+
+void ServiceDiscovery::initialize(AppIdInspector&) {}
+void ServiceDiscovery::reload() {}
+int ServiceDiscovery::add_service_port(AppIdDetector*, const ServiceDetectorPort&) { return 0; }
 
 OdpContext::OdpContext(const AppIdConfig&, snort::SnortConfig*)
 { }
 
+void appid_log(const snort::Packet*, unsigned char, char const*, ...) { }
+int AppIdSession::add_flow_data_id(uint16_t, ServiceDetector*) { return 0; }
+AppIdHttpSession* AppIdSession::get_http_session(uint32_t) const { return nullptr; }
+AppIdHttpSession* AppIdSession::create_http_session(int64_t stream_id) { return nullptr; }
+void AppIdHttpSession::set_field(HttpFieldIds id, const std::string* str, AppidChangeBits&) { }
+
+void AppIdModule::reset_stats() {}
+void AppIdModule::sum_stats(bool) { }
+AppIdInspector::~AppIdInspector() = default;
+SfIpRet snort::SfIp::set(void const*, int) { return SFIP_SUCCESS; }
+SfIpRet snort::SfIp::set(void const*) { return SFIP_SUCCESS; }
+SfIpRet snort::SfIp::pton(const int, const char* ) { return SFIP_SUCCESS; }
+void AppIdInspector::eval(snort::Packet*) { }
+void AppIdInspector::show(const snort::SnortConfig*) const { }
+void AppIdInspector::tinit() { }
+void AppIdInspector::tterm() { }
+void AppIdInspector::tear_down(snort::SnortConfig*) { }
+snort::ProfileStats* AppIdModule::get_profile(
+        unsigned, const char*&, const char*&) const
+{
+    return nullptr;
+}
+bool AppIdInspector::configure(snort::SnortConfig*) { return true; }
+PegCount snort::Module::get_global_count(char const*) const { return 0; }
+snort::Module::Module(char const*, char const*) {}
+
+void snort::DataBus::publish(unsigned, unsigned, snort::DataEvent&, snort::Flow*) { }
+void snort::DataBus::publish(unsigned, unsigned, const uint8_t*, unsigned, snort::Flow*) { }
+void snort::DataBus::publish(unsigned, unsigned, snort::Packet*, snort::Flow*) { }
+
+snort::Packet* snort::DetectionEngine::get_current_packet() { return nullptr; }
+
+unsigned AppIdInspector::get_pub_id() { return 0; }
 #endif

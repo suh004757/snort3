@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,6 +28,7 @@
 #include "framework/module.h"
 #include "hash/hash_key_operations.h"
 #include "profiler/profiler.h"
+#include "dce_co.h"
 
 #include "dce_common.h"
 
@@ -46,7 +47,7 @@ static THREAD_LOCAL ProfileStats dce2_stub_data_perf_stats;
 class Dce2StubDataOption : public IpsOption
 {
 public:
-    Dce2StubDataOption() : IpsOption(s_name) { }
+    Dce2StubDataOption() :   IpsOption(s_name) { }
 
     uint32_t hash() const override;
     bool operator==(const IpsOption&) const override;
@@ -75,6 +76,7 @@ bool Dce2StubDataOption::operator==(const IpsOption& ips) const
 
 IpsOption::EvalStatus Dce2StubDataOption::eval(Cursor& c, Packet* p)
 {
+    // cppcheck-suppress unreadVariable
     RuleProfile profile(dce2_stub_data_perf_stats);
 
     if (p->dsize == 0)
@@ -94,6 +96,45 @@ IpsOption::EvalStatus Dce2StubDataOption::eval(Cursor& c, Packet* p)
 
     if (ropts->stub_data != nullptr)
     {
+        if (p->is_udp() || p->pseudo_type == PSEUDO_PKT_DCE_FRAG)
+        {
+              c.set(s_name, ropts->stub_data, (uint16_t)(p->dsize - (ropts->stub_data -
+                p->data)));
+            return MATCH;
+        }
+        else if (ropts->stub_data < p->data || ropts->stub_data >= p->data + p->dsize)
+        {
+            // Out of bounds for regular packets - create a reassembly packet.
+            auto dce2_tcp_rbuf = std::make_unique<uint8_t[]>(IP_MAXPACKET);
+            DceEndianness* endianness = (DceEndianness*)p->endianness;
+            uint16_t stub_len = 0;
+
+            if (endianness && endianness->stub_data_offset != DCE2_SENTINEL) 
+            {
+                stub_len = endianness->stub_data_offset;
+            } 
+            else if(p->dsize>0)
+            {
+                stub_len = p->dsize;
+            }
+            else
+            {
+                stub_len = DCE2_GetRpktMaxData(DCE2_RPKT_TYPE__TCP_CO_FRAG);
+            }
+
+            Packet* rpkt = DCE2_GetRpkt(p, DCE2_RPKT_TYPE__TCP_CO_FRAG, dce2_tcp_rbuf.get(), stub_len);
+
+            if (rpkt) 
+            {
+                c.set(s_name, rpkt->data + DCE2_MOCK_HDR_LEN__CO_CLI, (uint16_t)(rpkt->dsize - DCE2_MOCK_HDR_LEN__CO_CLI));
+                return MATCH;
+            } 
+            else 
+            {
+                return NO_MATCH;
+            }
+        }
+        
         c.set(s_name, ropts->stub_data, (uint16_t)(p->dsize - (ropts->stub_data -
             p->data)));
         return MATCH;
@@ -109,7 +150,7 @@ IpsOption::EvalStatus Dce2StubDataOption::eval(Cursor& c, Packet* p)
 class Dce2StubDataModule : public Module
 {
 public:
-    Dce2StubDataModule() : Module(s_name, s_help) { }
+    Dce2StubDataModule() :   Module(s_name, s_help) { }
     ProfileStats* get_profile() const override;
 
     Usage get_usage() const override
@@ -135,7 +176,7 @@ static void dce2_stub_data_mod_dtor(Module* m)
     delete m;
 }
 
-static IpsOption* dce2_stub_data_ctor(Module*, OptTreeNode*)
+static IpsOption* dce2_stub_data_ctor(Module*, IpsInfo&)
 {
     return new Dce2StubDataOption;
 }

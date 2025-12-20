@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2012-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -32,8 +32,9 @@
 #include "detection/detection_engine.h"
 #include "log/messages.h"
 #include "main/snort_config.h"
+#include "main/thread.h"
 #include "managers/inspector_manager.h"
-#include "packet_tracer/packet_tracer.h"
+#include "packet_io/packet_tracer.h"
 #include "protocols/packet.h"
 #include "trace/trace_api.h"
 
@@ -78,7 +79,7 @@ static void populate_trace_data(FileContext* context)
 
     PacketTracer::daq_log("file+%" PRId64"+Matched policy id %u, identification %s, signature %s, capture %s+"
                 "File with ID %lu, name %s, type %s, size %lu, SHA %s detected. Verdict %s.$",
-                TO_NSECS(pt_timer->get()),
+                PacketTracer::get_time(),
                 context->get_policy_id(),
                 ((context->is_file_type_enabled() || context->get_file_type() || context->get_file_sig_sha256()) ? "<on>" : "<off>"),
                 ((context->is_file_signature_enabled() || context->get_file_sig_sha256()) ? "<on>" : "<off>"),
@@ -98,8 +99,10 @@ void FileFlows::handle_retransmit(Packet* p)
     if (file_policy == nullptr)
         return;
 
-    FileContext* file = get_file_context(pending_file_id, false);
-    if ((file == nullptr) or (file->verdict != FILE_VERDICT_PENDING))
+    bool is_new_context = false;
+    FileContext* file = get_file_context(pending_file_id, false, is_new_context);
+    if ((file == nullptr) or 
+        ((file->verdict != FILE_VERDICT_PENDING) and (file->is_cacheable())))
     {
         FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_ERROR_LEVEL, p,
             "handle_retransmit:context is null or verdict not pending, returning\n");
@@ -112,7 +115,7 @@ void FileFlows::handle_retransmit(Packet* p)
     if (!file->get_file_data())
     {
         if (file_cache)
-            file_got = file_cache->get_file(flow, pending_file_id, false);
+            file_got = file_cache->get_file(flow, pending_file_id, false, false);
         if (file_got and file_got->get_file_data() and file_got->verdict == FILE_VERDICT_PENDING)
         {
             file_got->user_file_data_mutex.lock();
@@ -170,11 +173,12 @@ void FileFlows::set_current_file_context(FileContext* ctx)
     {
         int64_t file_id  = current_context->get_file_id();
         delete current_context;
+        current_context = nullptr;
         current_context_delete_pending = false;
         FileCache* file_cache = FileService::get_file_cache();
         assert(file_cache);
-        FileContext* file_got = file_cache->get_file(flow, file_id, false);
-        if (file_got and file_got->verdict == FILE_VERDICT_PENDING and current_context != file_got)
+        FileContext* file_got = file_cache->get_file(flow, file_id, false, false);
+        if (file_got and file_got->verdict == FILE_VERDICT_PENDING)
         {
             file_got->user_file_data_mutex.lock();
             delete(file_got->get_file_data());
@@ -191,7 +195,8 @@ FileContext* FileFlows::get_current_file_context()
 {
     if (current_file_id)
     {
-        return get_file_context(current_file_id, false);
+        bool is_new_context = false;
+        return get_file_context(current_file_id, false, is_new_context);
     }
     return current_context;
 }
@@ -204,25 +209,6 @@ uint64_t FileFlows::get_new_file_instance()
 
 FileFlows::~FileFlows()
 {
-    std::lock_guard<std::mutex> guard(file_flow_context_mutex);
-    FileCache* file_cache = FileService::get_file_cache();
-    assert(file_cache);
-    uint64_t file_id = 0;
-    if (current_context)
-        file_id = current_context->get_file_id();
-    else if (main_context)
-        file_id = main_context->get_file_id();
-
-    FileContext* file_got = file_cache->get_file(flow, file_id, false);
-
-    if (file_got and (file_got->verdict == FILE_VERDICT_PENDING))
-    {
-        file_got->user_file_data_mutex.lock();
-        delete (file_got->get_file_data());
-        file_got->set_file_data(nullptr);
-        file_got->user_file_data_mutex.unlock();
-    }
-
     delete(main_context);
     if (current_context_delete_pending)
         delete(current_context);
@@ -273,8 +259,11 @@ FileContext* FileFlows::get_partially_processed_context(uint64_t file_id)
 }
 
 FileContext* FileFlows::get_file_context(
-    uint64_t file_id, bool to_create, uint64_t multi_file_processing_id)
+    uint64_t file_id, bool to_create, bool& is_new_context,
+    uint64_t multi_file_processing_id)
 {
+    is_new_context = false;
+
     // First check if this file is currently being processed
     if (!multi_file_processing_id)
         multi_file_processing_id = file_id;
@@ -286,7 +275,7 @@ FileContext* FileFlows::get_file_context(
     {
         FileCache* file_cache = FileService::get_file_cache();
         assert(file_cache);
-        context = file_cache->get_file(flow, file_id, false);
+        context = file_cache->get_file(flow, file_id, false, true);
         FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, GET_CURRENT_PACKET,
             "get_file_context:trying to get context from cache\n");
     }
@@ -306,6 +295,7 @@ FileContext* FileFlows::get_file_context(
         else
         {
             context = new FileContext;
+            is_new_context = true;
             partially_processed_contexts[multi_file_processing_id] = context;
             FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, GET_CURRENT_PACKET,
                 "get_file_context:creating new context\n");
@@ -328,21 +318,6 @@ void FileFlows::remove_processed_file_context(uint64_t file_id)
         current_context_delete_pending = true;
 }
 
-// Remove file context explicitly
-void FileFlows::remove_processed_file_context(uint64_t file_id, uint64_t multi_file_processing_id)
-{
-    if (!multi_file_processing_id)
-        multi_file_processing_id = file_id;
-
-    FileContext* context = get_file_context(file_id, false, multi_file_processing_id);
-    if (context)
-    {
-        set_current_file_context(context);
-        context->processing_complete = true;
-        remove_processed_file_context(multi_file_processing_id);
-    }
-}
-
 /* This function is used to process file that is sent in pieces
  *
  * Return:
@@ -351,11 +326,13 @@ void FileFlows::remove_processed_file_context(uint64_t file_id, uint64_t multi_f
  */
 bool FileFlows::file_process(Packet* p, uint64_t file_id, const uint8_t* file_data,
     int data_size, uint64_t offset, FileDirection dir, uint64_t multi_file_processing_id,
-    FilePosition position)
+    FilePosition position, const uint8_t* fname, uint32_t name_size,
+    const uint8_t* url, uint32_t url_size, const std::string& host_name, const bool is_partial)
 {
     int64_t file_depth = FileService::get_max_file_depth();
     bool continue_processing;
     bool cacheable = file_id or offset;
+    bool is_new_context = false;
 
     if (!multi_file_processing_id)
         multi_file_processing_id = file_id;
@@ -367,8 +344,7 @@ bool FileFlows::file_process(Packet* p, uint64_t file_id, const uint8_t* file_da
         return false;
     }
 
-    FileContext* context = get_file_context(file_id, true, multi_file_processing_id);
-
+    FileContext* context = get_file_context(file_id, true, is_new_context, multi_file_processing_id);
     if (!context)
     {
         FILE_DEBUG(file_trace , DEFAULT_TRACE_OPTION_ID, TRACE_CRITICAL_LEVEL, p,
@@ -376,13 +352,27 @@ bool FileFlows::file_process(Packet* p, uint64_t file_id, const uint8_t* file_da
         return false;
     }
 
+    if (context->has_to_re_eval() and context->processing_complete and not is_partial)
+    {
+        FILE_DEBUG(file_trace , DEFAULT_TRACE_OPTION_ID, TRACE_CRITICAL_LEVEL, p,
+            "file_process:reset context for re-evaluation \n");
+        context->reset();
+    }
+    context->set_partial_flag(is_partial);
+    context->set_weak_file_name((const char*)fname, name_size);
+    context->set_weak_url((const char*)url, url_size);
+    context->set_host(host_name.c_str(), host_name.size());
+
     if (PacketTracer::is_daq_activated())
-        PacketTracer::pt_timer_start();
+        PacketTracer::restart_timer();
 
     if (!cacheable)
         context->set_not_cacheable();
 
-    set_current_file_context(context);
+    if(!context->processing_complete)
+        set_current_file_context(context);
+    else
+        current_file_id = file_id;
 
     // Only increase file count when there are no queued segments
     // This will ensure we only count a file once in case it has
@@ -393,10 +383,10 @@ bool FileFlows::file_process(Packet* p, uint64_t file_id, const uint8_t* file_da
         context->set_file_id(file_id);
     }
 
-    if ( context->is_cacheable())
+    if ((context->is_cacheable() and not is_new_context) or context->is_partial_download()) // If partial header was seen - check file_cache
     {
         FileVerdict verdict = FileService::get_file_cache()->cached_verdict_lookup(p, context,
-            file_policy);
+            file_policy, file_data, data_size);
         if (verdict != FILE_VERDICT_UNKNOWN and verdict != FILE_VERDICT_PENDING)
         {
             context->processing_complete = true;
@@ -446,7 +436,7 @@ bool FileFlows::file_process(Packet* p, uint64_t file_id, const uint8_t* file_da
  *    false: ignore this file
  */
 bool FileFlows::file_process(Packet* p, const uint8_t* file_data, int data_size,
-    FilePosition position, bool upload, size_t file_index)
+    FilePosition position, bool upload, size_t file_index, const uint8_t* fname, uint32_t name_size)
 {
     FileContext* context;
     FileDirection direction = upload ? FILE_UPLOAD : FILE_DOWNLOAD;
@@ -466,11 +456,19 @@ bool FileFlows::file_process(Packet* p, const uint8_t* file_data, int data_size,
     }
 
     if (PacketTracer::is_daq_activated())
-        PacketTracer::pt_timer_start();
+        PacketTracer::restart_timer();
 
     context = find_main_file_context(position, direction, file_index);
+    FileCache* file_cache = FileService::get_file_cache();
+    if (file_cache)
+    {
+        FileContext *cached_context = file_cache->get_file(flow, file_index, false, false);
+        if (cached_context and not cached_context->is_cacheable())
+            context->set_not_cacheable();
+    }
 
     set_current_file_context(context);
+    context->set_weak_file_name((const char*)fname, name_size);
 
     context->set_signature_state(gen_signature);
     bool file_process_ret = context->process(p, file_data, data_size, position, file_policy);
@@ -489,7 +487,10 @@ bool FileFlows::set_file_name(const uint8_t* fname, uint32_t name_size, uint64_t
 {
     FileContext* context;
     if (file_id)
-        context = get_file_context(file_id, false, multi_file_processing_id);
+    {
+        bool is_new_context = false;
+        context = get_file_context(file_id, false, is_new_context, multi_file_processing_id);
+    }
     else
         context = get_current_file_context();
     if ( !context )
@@ -521,120 +522,3 @@ void FileFlows::add_pending_file(uint64_t file_id)
     current_file_id = pending_file_id = file_id;
 }
 
-FileInspect::FileInspect(FileIdModule* fm)
-{
-    fm->load_config(config);
-}
-
-FileInspect:: ~FileInspect()
-{
-    if (config)
-        delete config;
-}
-
-bool FileInspect::configure(SnortConfig*)
-{
-    if (!config)
-        return true;
-
-    FileCache* file_cache = FileService::get_file_cache();
-    if (file_cache)
-    {
-        file_cache->set_block_timeout(config->file_block_timeout);
-        file_cache->set_lookup_timeout(config->file_lookup_timeout);
-        file_cache->set_max_files(config->max_files_cached);
-    }
-
-    return true;
-}
-
-static void file_config_show(const FileConfig* fc)
-{
-    if ( ConfigLogger::log_flag("enable_type", FileService::is_file_type_id_enabled()) )
-        ConfigLogger::log_value("type_depth", fc->file_type_depth);
-
-    if ( ConfigLogger::log_flag("enable_signature", FileService::is_file_signature_enabled()) )
-        ConfigLogger::log_value("signature_depth", fc->file_signature_depth);
-
-    if ( ConfigLogger::log_flag("block_timeout_lookup", fc->block_timeout_lookup) )
-        ConfigLogger::log_value("block_timeout", fc->file_block_timeout);
-
-    if ( ConfigLogger::log_flag("enable_capture", FileService::is_file_capture_enabled()) )
-    {
-        ConfigLogger::log_value("capture_memcap", fc->capture_memcap);
-        ConfigLogger::log_value("capture_max_size", fc->capture_max_size);
-        ConfigLogger::log_value("capture_min_size", fc->capture_min_size);
-        ConfigLogger::log_value("capture_block_size", fc->capture_block_size);
-    }
-
-    ConfigLogger::log_value("lookup_timeout", fc->file_lookup_timeout);
-    ConfigLogger::log_value("max_files_cached", fc->max_files_cached);
-    ConfigLogger::log_value("max_files_per_flow", fc->max_files_per_flow);
-    ConfigLogger::log_value("show_data_depth", fc->show_data_depth);
-
-    ConfigLogger::log_flag("trace_type", fc->trace_type);
-    ConfigLogger::log_flag("trace_signature", fc->trace_signature);
-    ConfigLogger::log_flag("trace_stream", fc->trace_stream);
-}
-
-void FileInspect::show(const SnortConfig*) const
-{
-    if ( config )
-        file_config_show(config);
-}
-
-static Module* mod_ctor()
-{ return new FileIdModule; }
-
-static void mod_dtor(Module* m)
-{ delete m; }
-
-static void file_init()
-{
-    FileFlows::init();
-}
-
-static void file_term()
-{
-}
-
-static Inspector* file_ctor(Module* m)
-{
-    FileIdModule* mod = (FileIdModule*)m;
-    return new FileInspect(mod);
-}
-
-static void file_dtor(Inspector* p)
-{
-    delete p;
-}
-
-static const InspectApi file_inspect_api =
-{
-    {
-        PT_INSPECTOR,
-        sizeof(InspectApi),
-        INSAPI_VERSION,
-        0,
-        API_RESERVED,
-        API_OPTIONS,
-        FILE_ID_NAME,
-        FILE_ID_HELP,
-        mod_ctor,
-        mod_dtor
-    },
-    IT_FILE,
-    PROTO_BIT__NONE,
-    nullptr,
-    "file",
-    file_init,
-    file_term,
-    nullptr, // tinit
-    nullptr, // tterm
-    file_ctor,
-    file_dtor,
-    nullptr, // ssn
-    nullptr  // reset
-};
-
-const BaseApi* sin_file_flow = &file_inspect_api.base;

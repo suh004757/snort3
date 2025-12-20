@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,10 +23,18 @@
 
 #include "thread.h"
 
+#include <fstream>
+#include <iostream>
 #include <sys/stat.h>
 
+#include "log/messages.h"
+#include "utils/util.h"
+
+#include "snort.h"
 #include "snort_config.h"
 #include "thread_config.h"
+
+#define INST_MAP_NAME "instance_mappings.csv"
 
 //-------------------------------------------------------------------------
 // FIXIT-L instance_id zero indicates main thread during parse time and the
@@ -35,7 +43,7 @@
 //-------------------------------------------------------------------------
 
 static THREAD_LOCAL uint16_t run_num = 0;
-static THREAD_LOCAL unsigned instance_id = 0;
+THREAD_LOCAL unsigned instance_id = 0;
 static THREAD_LOCAL SThreadType thread_type = STHREAD_TYPE_OTHER;
 
 void set_run_num(uint16_t num)
@@ -52,8 +60,56 @@ void set_thread_type(SThreadType type)
 
 namespace snort
 {
+
+void populate_instance_maps()
+{
+    const SnortConfig* sc = SnortConfig::get_conf();
+    if (!sc->create_inst_file())
+        return;
+
+    std::string path;
+
+    get_instance_file(path, INST_MAP_NAME);
+
+    std::ofstream inst_file;
+    inst_file.open(path);
+
+    inst_file << "pid, snort process number, thread_id, instance_id, relative_instance_id, max_instances\n";
+    inst_file << getpid() << ", ";
+    inst_file << Snort::get_process_id() << ", ";
+    inst_file << ThreadConfig::get_instance_tid(instance_id) << ", ";
+    inst_file << instance_id << ", ";
+    inst_file << get_relative_instance_number() << ", ";
+    inst_file << ThreadConfig::get_instance_max();
+    inst_file << "\n";
+
+    inst_file.close();
+}
+
+void invalidate_instance_maps()
+{
+    const SnortConfig* sc = SnortConfig::get_conf();
+    if (!sc->create_inst_file())
+        return;
+
+    std::string path;
+
+    get_instance_file(path, INST_MAP_NAME);
+    std::ofstream inst_file;
+    inst_file.open(path);
+    inst_file << "(instance is inactive or has terminated)\n";
+    inst_file.close();
+}
+
 unsigned get_instance_id()
 { return instance_id; }
+
+unsigned get_relative_instance_number()
+{
+    // Maintain the zero-based counting that we previously used; first pkt thread = 0
+    const SnortConfig* sc = SnortConfig::get_conf();
+    return instance_id + sc->id_offset;
+}
 
 SThreadType get_thread_type()
 { return thread_type; }
@@ -98,11 +154,13 @@ const char* get_instance_file(std::string& file, const char* name)
     if ( sc->id_subdir )
     {
         file += '/';
-        struct stat s;
 
-        if ( stat(file.c_str(), &s) )
-            // FIXIT-L getting random 0750 or 0700 (umask not thread local)?
-            mkdir(file.c_str(), 0770);
+        // Explicitly set mode to avoid umask issues (fixes random 0750/0700)
+        mode_t old_mask = umask(0);
+        if ( mkdir(file.c_str(), 0770) == -1 and errno != EEXIST )
+            ParseError("Failed to create directory %s - %s",
+                file.c_str(), get_error(errno));
+        umask(old_mask);
     }
     else if ( sep )
         file += '_';

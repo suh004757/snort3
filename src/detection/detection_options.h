@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2007-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -17,7 +17,8 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 //--------------------------------------------------------------------------
 
-// detection_options.h author Steven Sturges <ssturges@cisco.com>
+// detection_options.cc author Steve Sturges <ssturges@cisco.com>
+// detection_options.cc author Yehor Velykozhon <yvelykoz@cisco.com>
 
 #ifndef DETECTION_OPTIONS_H
 #define DETECTION_OPTIONS_H
@@ -33,9 +34,13 @@
 
 #include <sys/time.h>
 
+#include "detection/ips_context.h"
 #include "detection/rule_option_types.h"
+#include "latency/rule_latency_state.h"
+#include "main/thread_config.h"
 #include "time/clock_defs.h"
 #include "trace/trace_api.h"
+#include "utils/util.h"
 
 namespace snort
 {
@@ -46,6 +51,8 @@ struct Packet;
 struct SnortConfig;
 }
 struct RuleLatencyState;
+struct SigInfo;
+struct OtnState;
 
 typedef int (* eval_func_t)(void* option_data, class Cursor&, snort::Packet*);
 
@@ -61,6 +68,16 @@ struct dot_node_state_t
         uint16_t run_num;
         char result;
         char flowbit_failed;
+
+        void set(const snort::Packet& p, int last_result)
+        {
+            ts = p.pkth->ts;
+            run_num = get_run_num();
+            context_num = p.context->context_num;
+            flowbit_failed = 0;
+            rebuild_flag = p.packet_flags & PKT_REBUILT_STREAM;
+            result = last_result;
+        }
     } last_check;
     void* conts;
     uint64_t context_num;
@@ -76,6 +93,15 @@ struct dot_node_state_t
     unsigned latency_timeouts;
     unsigned latency_suspends;
 
+    dot_node_state_t()
+    {
+        result = 0;
+        conts = nullptr;
+        memset(&last_check, 0, sizeof(last_check));
+        context_num = run_num = 0;
+        reset_profiling();
+    }
+
     // FIXIT-L perf profiler stuff should be factored of the node state struct
     void update(hr_duration delta, bool match)
     {
@@ -87,6 +113,13 @@ struct dot_node_state_t
             elapsed_no_match += delta;
 
         ++checks;
+    }
+
+    void reset_profiling()
+    {
+        elapsed = elapsed_match = elapsed_no_match = 0_ticks;
+        checks = disables = 0;
+        latency_suspends = latency_timeouts = 0;
     }
 };
 
@@ -102,8 +135,11 @@ struct detection_option_tree_bud_t
     detection_option_tree_bud_t()
         : relative_children(0), num_children(0), children(nullptr), otn(nullptr) {}
 
-    detection_option_tree_bud_t(int num, detection_option_tree_node_t** d_otn, const OptTreeNode* r_otn)
-        : relative_children(0), num_children(num), children(d_otn), otn(r_otn) {}
+    detection_option_tree_bud_t(int num, const OptTreeNode* _otn)
+        : relative_children(0), num_children(num), children(nullptr), otn(_otn) {}
+
+protected:
+    ~detection_option_tree_bud_t() {}
 };
 
 struct detection_option_tree_node_t : public detection_option_tree_bud_t
@@ -113,18 +149,45 @@ struct detection_option_tree_node_t : public detection_option_tree_bud_t
     dot_node_state_t* state;
     int is_relative;
     option_type_t option_type;
+
+    detection_option_tree_node_t(option_type_t type, void* data) :
+        evaluate(nullptr), option_data(data), is_relative(0), option_type(type)
+    {
+        state = new dot_node_state_t[snort::ThreadConfig::get_instance_max()];
+    }
+
+    ~detection_option_tree_node_t()
+    {
+        for (int i = 0; i < num_children; i++)
+            delete children[i];
+
+        snort_free(children);
+        delete[] state;
+    }
 };
 
 struct detection_option_tree_root_t : public detection_option_tree_bud_t
 {
     RuleLatencyState* latency_state;
 
-    detection_option_tree_root_t()
-        : detection_option_tree_bud_t(), latency_state(nullptr) {}
+    detection_option_tree_root_t() : latency_state(nullptr) {}
 
-    detection_option_tree_root_t(int num, detection_option_tree_node_t** d_otn, const OptTreeNode* r_otn,
-        RuleLatencyState* lat)
-        : detection_option_tree_bud_t(num, d_otn, r_otn), latency_state(lat) {}
+    detection_option_tree_root_t(OptTreeNode* _otn)
+        : detection_option_tree_bud_t(0, _otn)
+    {
+        latency_state = new RuleLatencyState[snort::ThreadConfig::get_instance_max()]();
+    }
+
+    detection_option_tree_root_t(int num, const OptTreeNode* _otn)
+        : detection_option_tree_bud_t(num, _otn)
+    {
+        latency_state = new RuleLatencyState[snort::ThreadConfig::get_instance_max()]();
+    }
+
+    ~detection_option_tree_root_t()
+    {
+        delete[] latency_state;
+    }
 };
 
 struct detection_option_eval_data_t
@@ -158,13 +221,11 @@ int detection_option_node_evaluate(
     const detection_option_tree_node_t*, detection_option_eval_data_t&, const class Cursor&);
 
 void print_option_tree(detection_option_tree_node_t*, int level);
-void detection_option_tree_update_otn_stats(snort::XHash*);
+void detection_option_tree_update_otn_stats(std::vector<snort::HashNode*>&,
+    std::unordered_map<SigInfo*, OtnState>&, unsigned);
+void detection_option_tree_reset_otn_stats(std::vector<snort::HashNode*>&, unsigned);
 
-detection_option_tree_root_t* new_root(OptTreeNode*);
 void free_detection_option_root(void** existing_tree);
-
-detection_option_tree_node_t* new_node(option_type_t, void*);
-void free_detection_option_tree(detection_option_tree_node_t*);
 
 #endif
 

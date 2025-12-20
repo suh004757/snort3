@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -78,7 +78,7 @@ DataBus::DataBus() = default;
 
 DataBus::~DataBus()
 {
-    for ( auto& p : pub_sub )
+    for ( const auto& p : pub_sub )
     {
         for ( auto* h : p )
         {
@@ -145,21 +145,6 @@ void DataBus::subscribe_global(const PubKey& key, unsigned eid, DataHandler* h, 
     sc.global_dbus->_subscribe(key, eid, h);
 }
 
-void DataBus::unsubscribe(const PubKey& key, unsigned eid, DataHandler* h)
-{
-    get_data_bus()._unsubscribe(key, eid, h);
-}
-
-void DataBus::unsubscribe_network(const PubKey& key, unsigned eid, DataHandler* h)
-{
-    get_network_data_bus()._unsubscribe(key, eid, h);
-}
-
-void DataBus::unsubscribe_global(const PubKey& key, unsigned eid, DataHandler* h, SnortConfig& sc)
-{
-    sc.global_dbus->_unsubscribe(key, eid, h);
-}
-
 // notify subscribers of event
 void DataBus::publish(unsigned pid, unsigned eid, DataEvent& e, Flow* f)
 {
@@ -184,6 +169,31 @@ void DataBus::publish(unsigned pid, unsigned eid, Packet* p, Flow* f)
     if ( p && !f )
         f = p->flow;
     publish(pid, eid, e, f);
+}
+
+void DataBus::publish_to_all_network_policies(unsigned pub_id, unsigned evt_id)
+{
+    BareDataEvent e;
+
+    const SnortConfig* sc = SnortConfig::get_conf();
+    sc->global_dbus->_publish(pub_id, evt_id, e, nullptr);
+
+    NetworkPolicy* current_np = get_network_policy();
+    InspectionPolicy* current_ip = get_inspection_policy();
+
+    for ( unsigned nidx = 0; nidx < sc->policy_map->network_policy_count(); ++nidx )
+    {
+        NetworkPolicy* np = sc->policy_map->get_network_policy(nidx);
+        assert(np);
+        set_network_policy(np);
+        InspectionPolicy* ip = np->get_inspection_policy(0);
+        assert(ip);
+        set_inspection_policy(ip);
+        np->dbus._publish(pub_id, evt_id, e, nullptr);
+        ip->dbus._publish(pub_id, evt_id, e, nullptr);
+    }
+    set_inspection_policy(current_ip);
+    set_network_policy(current_np);
 }
 
 //--------------------------------------------------------------------------
@@ -219,24 +229,6 @@ void DataBus::_subscribe(const PubKey& key, unsigned eid, DataHandler* h)
 {
     unsigned pid = get_id(key);
     _subscribe(pid, eid, h);
-}
-
-void DataBus::_unsubscribe(const PubKey& key, unsigned eid, DataHandler* h)
-{
-    unsigned pid = get_id(key);
-    unsigned idx = pid + eid;
-    assert(idx < pub_sub.size());
-
-    SubList& subs = pub_sub[idx];
-
-    for ( unsigned i = 0; i < subs.size(); i++ )
-    {
-        if ( subs[i] == h )
-        {
-            subs.erase(subs.begin() + i--);
-            break;
-        }
-    }
 }
 
 void DataBus::_publish(unsigned pid, unsigned eid, DataEvent& e, Flow* f) const

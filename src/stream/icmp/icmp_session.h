@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -20,7 +20,10 @@
 #define ICMP_SESSION_H
 
 #include <sys/time.h>
+
 #include "flow/session.h"
+
+#include "icmp_module.h"
 
 class IcmpSession : public Session
 {
@@ -31,10 +34,11 @@ public:
     bool setup(snort::Packet*) override;
     int process(snort::Packet*) override;
     void clear() override;
-
+    void count_stale_packet() override
+    { icmpStats.stale_packets++; }
 public:
-    uint32_t echo_count;
-    struct timeval ssn_time;
+    uint32_t echo_count = 0;
+    struct timeval ssn_time = {};
 };
 
 void icmp_stats();

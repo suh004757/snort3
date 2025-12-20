@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -20,6 +20,7 @@
 #ifndef RING_LOGIC_H
 #define RING_LOGIC_H
 
+#include <atomic>
 // Logic for simple ring implementation
 
 class RingLogic
@@ -45,16 +46,12 @@ private:
 
 private:
     int sz;
-    volatile int rx;
-    volatile int wx;
+    std::atomic<int> rx;
+    std::atomic<int> wx;
 };
 
-inline RingLogic::RingLogic(int size)
-{
-    sz = size;
-    rx = 0;
-    wx = 1;
-}
+inline RingLogic::RingLogic(int size) : sz(size), rx(0), wx(1)
+{}
 
 inline int RingLogic::read()
 {
@@ -65,7 +62,7 @@ inline int RingLogic::read()
 inline int RingLogic::write()
 {
     int nx = next(wx);
-    return ( nx == rx ) ? -1 : wx;
+    return ( nx == rx.load() ) ? -1 : wx.load();
 }
 
 inline bool RingLogic::push()

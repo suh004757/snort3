@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 1998-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -95,7 +95,8 @@ int sf_unfold_header(const uint8_t* inbuf, uint32_t inbuf_size, uint8_t* outbuf,
     if (n < outbuf_size)
         *outbuf_ptr = '\0';
     else
-        outbuf[outbuf_size - 1] = '\0';
+        if (outbuf_size)
+            outbuf[outbuf_size - 1] = '\0';
 
     *output_bytes = outbuf_ptr - outbuf;
     if (folded)

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2018-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2018-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -30,11 +30,14 @@
 #include "s7comm_decode.h"
 
 #include "detection/detection_engine.h"
-#include "events/event_queue.h"
 #include "protocols/packet.h"
 
 #include "s7comm.h"
 #include "s7comm_module.h"
+
+#ifdef REG_TEST
+#include "log/messages.h"
+#endif
 
 #pragma pack(1)
 /* TPKT header */
@@ -96,6 +99,15 @@ static bool S7commPlusProtocolDecode(S7commplusSessionData* session, Packet* p)
     }
     else
     {
+        if ( p->dsize < (sizeof(TpktHeader) + sizeof(CotpHeader) + \
+            sizeof(S7commplusHeader) + sizeof(S7commplusDataHeader) + \
+            INTEGRITY_PART_LEN) )
+        {
+#ifdef REG_TEST
+            LogMessage("s7commplus packet dsize is less than headers for version 3 protocol");
+#endif
+            return false;
+        }
         /* 33 byte Integrity part for V3 header packets */
         offset += sizeof(S7commplusHeader) + INTEGRITY_PART_LEN ;
     }
@@ -117,7 +129,7 @@ bool S7commplusDecode(Packet* p, S7commplusFlowData* mfd)
     const S7commplusHeader* s7commplus_header;
     uint16_t tpkt_length;
 
-    if (p->dsize < TPKT_MIN_HDR_LEN)
+    if (p->dsize < TPKT_MIN_PACKET_LEN)
         return false;
 
     tpkt_header = (const TpktHeader*)p->data;
@@ -125,11 +137,11 @@ bool S7commplusDecode(Packet* p, S7commplusFlowData* mfd)
     tpkt_length = ntohs(tpkt_header->length);
 
     /* It might be a TPKT/COTP packet for other purpose, e.g. connect */
-    if (cotp_header->length != COTP_HDR_LEN_FOR_S7COMMPLUS||
-        cotp_header->pdu_type != COTP_HDR_PDU_TYPE_DATA)
+    if (cotp_header->length != COTP_MIN_PACKET_LEN ||
+        (cotp_header->pdu_type >> 4) != COTP_DATA_TRANSFER_TPDU)
         return true;
     /* It might be COTP fragment data */
-    if (tpkt_length == TPKT_MIN_HDR_LEN)
+    if (tpkt_length == TPKT_MIN_PACKET_LEN)
     {
         mfd->reset();
         return true;

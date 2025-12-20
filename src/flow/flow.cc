@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -26,80 +26,43 @@
 #include "detection/context_switcher.h"
 #include "detection/detection_continuation.h"
 #include "detection/detection_engine.h"
+#include "flow/flow_control.h"
 #include "flow/flow_key.h"
 #include "flow/ha.h"
 #include "flow/session.h"
 #include "framework/data_bus.h"
 #include "helpers/bitop.h"
 #include "main/analyzer.h"
+#include "packet_io/packet_tracer.h"
 #include "protocols/packet.h"
 #include "protocols/tcp.h"
+#include "pub_sub/eof_event.h"
 #include "pub_sub/intrinsic_event_ids.h"
 #include "sfip/sf_ip.h"
+#include "time/clock_defs.h"
 #include "utils/stats.h"
 #include "utils/util.h"
 
 using namespace snort;
-
-Flow::Flow()
-{
-    constexpr size_t offset = offsetof(Flow, key);
-    // FIXIT-L need a struct to zero here to make future proof
-    memset((uint8_t*)this+offset, 0, sizeof(*this)-offset);
-}
+extern THREAD_LOCAL class FlowControl* flow_con;
 
 Flow::~Flow()
 {
-    term();
-}
-
-void Flow::init(PktType type)
-{
-    pkt_type = type;
-    bitop = nullptr;
-
-    if ( HighAvailabilityManager::active() )
-    {
-        ha_state = new FlowHAState;
-        previous_ssn_state = ssn_state;
-    }
-    mpls_client.length = 0;
-    mpls_server.length = 0;
-
-    stash = new FlowStash;
-}
-
-void Flow::term()
-{
-    if ( !session )
-        return;
-
+    EofEvent eof_event(this);
+    DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::FLOW_END, eof_event, this);
+  
+    free_flow_data();
     delete session;
-    session = nullptr;
 
-    if ( flow_data )
-        free_flow_data();
-
-    if ( mpls_client.length )
-        delete[] mpls_client.start;
-
-    if ( mpls_server.length )
-        delete[] mpls_server.start;
-
-    if ( bitop )
-        delete bitop;
+    delete_mpls_layer(mpls_client);
+    delete_mpls_layer(mpls_server);
+    delete bitop;
 
     if ( ssn_client )
-    {
         ssn_client->rem_ref();
-        ssn_client = nullptr;
-    }
 
     if ( ssn_server )
-    {
         ssn_server->rem_ref();
-        ssn_server = nullptr;
-    }
 
     if ( clouseau )
         clouseau->rem_ref();
@@ -113,39 +76,36 @@ void Flow::term()
     if ( data )
         clear_data();
 
-    if ( ha_state )
-        delete ha_state;
-
-    if (stash)
-    {
-        delete stash;
-        stash = nullptr;
-    }
-
+    delete ha_state;
     delete ips_cont;
-    ips_cont = nullptr;
+}
 
-    service = nullptr;
+void Flow::init(PktType type)
+{
+    pkt_type = type;
+    bitop = nullptr;
+
+    if ( HighAvailabilityManager::active() )
+    {
+        ha_state = new FlowHAState;
+        previous_ssn_state = ssn_state;
+    }
+    assert(!mpls_client);
+    assert(!mpls_server);
 }
 
 inline void Flow::clean()
 {
-    if ( mpls_client.length )
-    {
-        delete[] mpls_client.start;
-        mpls_client.length = 0;
-    }
-    if ( mpls_server.length )
-    {
-        delete[] mpls_server.start;
-        mpls_server.length = 0;
-    }
-    if ( bitop )
-    {
-        delete bitop;
-        bitop = nullptr;
-    }
+    delete_mpls_layer(mpls_client);
+    mpls_client = nullptr;
+    delete_mpls_layer(mpls_server);
+    mpls_server = nullptr;
+    delete bitop;
+    bitop = nullptr;
     filtering_state.clear();
+
+    inspected_packet_count = 0;
+    inspection_duration = 0;
 }
 
 void Flow::flush(bool do_cleanup)
@@ -191,44 +151,6 @@ void Flow::reset(bool do_cleanup)
             session->cleanup();
         }
     }
-
-    free_flow_data();
-    clean();
-
-    // FIXIT-M cleanup() winds up calling clear()
-    if ( ssn_client )
-    {
-        ssn_client->rem_ref();
-        ssn_client = nullptr;
-    }
-    if ( ssn_server )
-    {
-        ssn_server->rem_ref();
-        ssn_server = nullptr;
-    }
-    if ( clouseau )
-        clear_clouseau();
-
-    if ( gadget )
-        clear_gadget();
-
-    if ( data )
-        clear_data();
-
-    if ( ha_state )
-        ha_state->reset();
-
-    if ( stash )
-        stash->reset();
-
-    deferred_trust.clear();
-
-    delete ips_cont;
-    ips_cont = nullptr;
-
-    constexpr size_t offset = offsetof(Flow, context_chain);
-    // FIXIT-L need a struct to zero here to make future proof
-    memset((uint8_t*)this+offset, 0, sizeof(Flow)-offset);
 }
 
 void Flow::restart(bool dump_flow_data)
@@ -277,71 +199,32 @@ void Flow::trust()
     disable_inspection();
 }
 
-int Flow::set_flow_data(FlowData* fd)
+uint64_t Flow::fetch_add_inspection_duration()
 {
-    FlowData* old = get_flow_data(fd->get_id());
-    assert(old != fd);
+    if (inspected_packet_count != 0)
+        return get_inspection_duration();
 
-    if (old)
-        free_flow_data(old);
+    auto c = DetectionEngine::get_context();
 
-    fd->prev = nullptr;
-    fd->next = flow_data;
-
-    if ( flow_data )
-        flow_data->prev = fd;
-
-    flow_data = fd;
-    return 0;
-}
-
-FlowData* Flow::get_flow_data(unsigned id) const
-{
-    FlowData* fd = flow_data;
-
-    while (fd)
+    if (c and c->packet and c->packet->inspection_started_timestamp)
     {
-        if (fd->get_id() == id)
-            return fd;
+        auto packet = c->packet;
+        const auto timestamp = TO_USECS_FROM_EPOCH(SnortClock::now());
 
-        fd = fd->next;
+        add_inspection_duration(timestamp - packet->inspection_started_timestamp);
+        packet->inspection_started_timestamp = timestamp;
     }
-    return nullptr;
-}
 
-// FIXIT-L: implement doubly linked list with STL to cut down on code we maintain
-void Flow::free_flow_data(FlowData* fd)
-{
-    if ( fd == flow_data )
-    {
-        flow_data = fd->next;
-        if ( flow_data )
-            flow_data->prev = nullptr;
-    }
-    else if ( !fd->next )
-    {
-        fd->prev->next = nullptr;
-    }
-    else
-    {
-        fd->prev->next = fd->next;
-        fd->next->prev = fd->prev;
-    }
-    delete fd;
-}
-
-void Flow::free_flow_data(uint32_t proto)
-{
-    FlowData* fd = get_flow_data(proto);
-
-    if ( fd )
-        free_flow_data(fd);
+    return get_inspection_duration();
 }
 
 void Flow::free_flow_data()
 {
-    if (!flow_data)
+    if ( flow_data.empty() )
+    {
+        stash.reset();
         return;
+    }
     const SnortConfig* sc = SnortConfig::get_conf();
     PolicySelector* ps = sc->policy_map->get_policy_selector();
     NetworkPolicy* np = nullptr;
@@ -364,38 +247,23 @@ void Flow::free_flow_data()
         {
             _daq_pkt_hdr pkthdr = {};
             pkthdr.address_space_id = key->addressSpaceId;
-            pkthdr.tenant_id = tenant;
+#ifndef DISABLE_TENANT_ID
+            pkthdr.tenant_id = key->tenant_id;
+#else
+            pkthdr.tenant_id = 0;
+#endif
             select_default_policy(pkthdr, sc);
         }
     }
 
-    while (flow_data)
-    {
-        FlowData* tmp = flow_data;
-        flow_data = flow_data->next;
-        delete tmp;
-    }
+    flow_data.clear();
+    stash.reset();
 
     if (ps)
     {
         set_network_policy(np);
         set_inspection_policy(ip);
         set_ips_policy(ipsp);
-    }
-}
-
-void Flow::call_handlers(Packet* p, bool eof)
-{
-    FlowData* fd = flow_data;
-
-    while (fd)
-    {
-        if ( eof )
-            fd->handle_eof(p);
-        else
-            fd->handle_retransmit(p);
-
-        fd = fd->next;
     }
 }
 
@@ -496,12 +364,12 @@ void Flow::set_direction(Packet* p)
     }
 }
 
-void Flow::set_expire(const Packet* p, uint32_t timeout)
+void Flow::set_expire(const Packet* p, uint64_t timeout)
 {
     expire_time = (uint64_t)p->pkth->ts.tv_sec + timeout;
 }
 
-bool Flow::expired(const Packet* p)
+bool Flow::expired(const Packet* p) const
 {
     if ( !expire_time )
         return false;
@@ -553,29 +421,18 @@ void Flow::set_mpls_layer_per_dir(Packet* p)
     if ( !mpls_lyr || !(mpls_lyr->start) )
         return;
 
-    if ( p->packet_flags & PKT_FROM_CLIENT )
+    Layer*& mpls_layer = ( p->packet_flags & PKT_FROM_CLIENT ) ? mpls_client : mpls_server;
+    if ( !mpls_layer )
     {
-        if ( !mpls_client.length )
-        {
-            mpls_client.length = mpls_lyr->length;
-            mpls_client.prot_id = mpls_lyr->prot_id;
-            mpls_client.start = new uint8_t[mpls_lyr->length];
-            memcpy((void *)mpls_client.start, mpls_lyr->start, mpls_lyr->length);
-        }
-    }
-    else
-    {
-        if ( !mpls_server.length )
-        {
-            mpls_server.length = mpls_lyr->length;
-            mpls_server.prot_id = mpls_lyr->prot_id;
-            mpls_server.start = new uint8_t[mpls_lyr->length];
-            memcpy((void *)mpls_server.start, mpls_lyr->start, mpls_lyr->length);
-        }
+        mpls_layer = new Layer;
+        mpls_layer->length = mpls_lyr->length;
+        mpls_layer->prot_id = mpls_lyr->prot_id;
+        mpls_layer->start = new uint8_t[mpls_lyr->length];
+        memcpy((void *)mpls_layer->start, mpls_lyr->start, mpls_lyr->length);
     }
 }
 
-Layer Flow::get_mpls_layer_per_dir(bool client)
+Layer* Flow::get_mpls_layer_per_dir(bool client)
 {
     if ( client )
         return mpls_client;
@@ -583,7 +440,7 @@ Layer Flow::get_mpls_layer_per_dir(bool client)
         return mpls_server;
 }
 
-bool Flow::is_pdu_inorder(uint8_t dir)
+bool Flow::is_pdu_inorder(uint8_t dir) const
 {
     return ( (session != nullptr) && session->is_sequenced(dir)
             && (session->missing_in_reassembled(dir) == SSN_MISSING_NONE)
@@ -618,4 +475,18 @@ void Flow::swap_roles()
     std::swap(inner_client_ttl, inner_server_ttl);
     std::swap(outer_client_ttl, outer_server_ttl);
     flags.client_initiated = !flags.client_initiated;
+}
+
+bool Flow::handle_allowlist()
+{
+    if ( flow_con->get_flow_cache_config().allowlist_cache and !flags.in_allowlist )
+    {
+        if ( flow_con->move_to_allowlist(this) )
+        {
+            if ( PacketTracer::is_active() )
+                PacketTracer::log("Flow: flow has been moved to allowlist cache\n");
+            return true;
+        }
+    }
+    return false;
 }

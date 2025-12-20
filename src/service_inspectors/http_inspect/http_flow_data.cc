@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -50,9 +50,8 @@ uint64_t HttpFlowData::instance_count = 0;
 #endif
 
 HttpFlowData::HttpFlowData(Flow* flow, const HttpParaList* params_) :
-    FlowData(inspector_id), params(params_), flow(flow)
+    FlowData(inspector_id), params(params_)
 {
-    static HttpFlowStreamIntf h1_stream;
 #ifdef REG_TEST
     if (HttpTestManager::use_test_output(HttpTestManager::IN_HTTP))
     {
@@ -71,16 +70,15 @@ HttpFlowData::HttpFlowData(Flow* flow, const HttpParaList* params_) :
         HttpModule::increment_peg_counts(PEG_MAX_CONCURRENT_SESSIONS);
 
     if (flow->stream_intf)
-        flow->stream_intf->get_stream_id(flow, hx_stream_id);
-
-    if (valid_hx_stream_id())
     {
-        for_httpx = true;
-        events[0]->suppress_event(HttpEnums::EVENT_LOSS_OF_SYNC);
-        events[1]->suppress_event(HttpEnums::EVENT_LOSS_OF_SYNC);
+        flow->stream_intf->get_stream_id(flow, hx_stream_id);
+        if (hx_stream_id >= 0)
+        {
+            for_httpx = true;
+            events[0]->suppress_event(HttpEnums::EVENT_LOSS_OF_SYNC);
+            events[1]->suppress_event(HttpEnums::EVENT_LOSS_OF_SYNC);
+        }
     }
-    else
-        flow->stream_intf = &h1_stream;
 }
 
 HttpFlowData::~HttpFlowData()
@@ -128,8 +126,7 @@ HttpFlowData::~HttpFlowData()
         delete tmp;
     }
 
-    if (!for_httpx)
-        flow->stream_intf = nullptr;
+    HttpMsgSection::clear_tmp_buffers();
 }
 
 void HttpFlowData::half_reset(SourceId source_id)
@@ -142,7 +139,7 @@ void HttpFlowData::half_reset(SourceId source_id)
     data_length[source_id] = STAT_NOT_PRESENT;
     body_octets[source_id] = STAT_NOT_PRESENT;
     file_octets[source_id] = STAT_NOT_PRESENT;
-    publish_octets[source_id] = STAT_NOT_PRESENT;
+
     partial_inspected_octets[source_id] = 0;
     section_size_target[source_id] = 0;
     stretch_section_to_packet[source_id] = false;
@@ -276,8 +273,9 @@ HttpInfractions* HttpFlowData::get_infractions(SourceId source_id)
     if (infractions[source_id] != nullptr)
         return infractions[source_id];
     assert(transaction[source_id] != nullptr);
-    assert(transaction[source_id]->get_infractions(source_id) != nullptr);
-    return transaction[source_id]->get_infractions(source_id);
+    HttpInfractions* tmp_infractions = transaction[source_id]->get_infractions(source_id);
+    assert(nullptr != tmp_infractions);
+    return tmp_infractions;
 }
 
 void HttpFlowData::finish_hx_body(HttpCommon::SourceId source_id, HttpCommon::HXBodyState state,
@@ -308,29 +306,6 @@ int64_t HttpFlowData::get_hx_stream_id() const
 {
     return hx_stream_id;
 }
-
-bool HttpFlowData::valid_hx_stream_id() const
-{
-    return (hx_stream_id >= 0);
-}
-
-FlowData* HttpFlowStreamIntf::get_stream_flow_data(const Flow* flow)
-{
-    return (HttpFlowData*)flow->get_flow_data(HttpFlowData::inspector_id);
-}
-
-void HttpFlowStreamIntf::set_stream_flow_data(Flow* flow, FlowData* flow_data)
-{
-    flow->set_flow_data(flow_data);
-}
-
-void HttpFlowStreamIntf::get_stream_id(const Flow*, int64_t& stream_id)
-{
-    // HTTP Flows by itself doesn't have any stream id, thus assigning -1 to
-    // indicate invalid value
-    stream_id = -1;
-}
-
 
 #ifdef REG_TEST
 void HttpFlowData::show(FILE* out_file) const

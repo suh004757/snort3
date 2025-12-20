@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -26,6 +26,7 @@
 
 #include "detection/detection_engine.h"
 #include "flow/session.h"
+#include "main/snort_config.h"
 #include "packet_io/active.h"
 #include "protocols/packet.h"
 #include "service_inspectors/http2_inspect/http2_flow_data.h"
@@ -155,9 +156,6 @@ InjectionReturnStatus PayloadInjector::inject_http_payload(Packet* p,
 
     DetectionEngine::disable_all(p);
 
-    if ( p->flow )
-        p->flow->set_state(Flow::FlowState::BLOCK);
-
     return status;
 }
 
@@ -165,5 +163,8 @@ const char* PayloadInjector::get_err_string(InjectionReturnStatus status)
 {
     auto iter = InjectionErrorToString.find(status);
     assert (iter != InjectionErrorToString.end());
-    return iter->second;
+    if (iter != InjectionErrorToString.end())
+        return iter->second;
+    else
+        return nullptr;
 }

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,6 +25,7 @@
 
 #include "file_api/file_flows.h"
 #include "pub_sub/http_request_body_event.h"
+#include "pub_sub/http_body_event.h"
 
 #include "http_common.h"
 #include "http_cutter.h"
@@ -42,6 +43,7 @@ using namespace snort;
 
 bool HttpStreamSplitter::finish(Flow* flow)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(HttpModule::get_profile_stats());
 
     HttpFlowData* session_data = HttpInspect::http_get_flow_data(flow);
@@ -193,20 +195,45 @@ bool HttpStreamSplitter::finish(Flow* flow)
 #endif
             }
         }
-        // If we were publishing a request body need to publish that body is complete
+
+        // If we were publishing a request or response body need to publish that body is complete
         if (session_data->publish_depth_remaining[source_id] > 0)
         {
-            HttpRequestBodyEvent http_request_body_event(nullptr,
-                session_data->publish_octets[source_id], true, session_data);
-            DataBus::publish(my_inspector->get_pub_id(), HttpEventIds::REQUEST_BODY, http_request_body_event, flow);
-#ifdef REG_TEST
-            if (HttpTestManager::use_test_output(HttpTestManager::IN_HTTP))
+            int32_t should_publish_body = 0;
+            if (source_id == SRC_CLIENT)
+                flow->get_attr(STASH_PUBLISH_REQUEST_BODY, should_publish_body);
+            else
+                flow->get_attr(STASH_PUBLISH_RESPONSE_BODY, should_publish_body);
+
+            if (should_publish_body)
             {
-                fprintf(HttpTestManager::get_output_file(),
-                    "Request body event published during finish()\n");
-                fflush(HttpTestManager::get_output_file());
-            }
+                HttpBodyEvent http_body_event(nullptr, 0, (source_id == SRC_CLIENT), true);
+                DataBus::publish(my_inspector->get_pub_id(), HttpEventIds::BODY, http_body_event, flow);
+#ifdef REG_TEST
+                if (HttpTestManager::use_test_output(HttpTestManager::IN_HTTP))
+                {
+                    fprintf(HttpTestManager::get_output_file(),
+                        "Http Body event published during finish(). Originated from %s.\n",
+                        (source_id == HttpCommon::SourceId::SRC_CLIENT ? "client" : "server"));
+                    fflush(HttpTestManager::get_output_file());
+                }
 #endif
+            }
+
+            if ((source_id == SRC_CLIENT) and (session_data->publish_octets[source_id] < BODY_PUBLISH_DEPTH))
+            {
+                HttpRequestBodyEvent http_request_body_event(nullptr, 0,
+                    session_data->publish_octets[source_id], true, session_data);
+                DataBus::publish(my_inspector->get_pub_id(), HttpEventIds::REQUEST_BODY, http_request_body_event, flow);
+#ifdef REG_TEST
+                if (HttpTestManager::use_test_output(HttpTestManager::IN_HTTP))
+                {
+                    fprintf(HttpTestManager::get_output_file(),
+                        "Request body event published during finish()\n");
+                    fflush(HttpTestManager::get_output_file());
+                }
+#endif
+            }
         }
         return false;
     }
@@ -214,8 +241,10 @@ bool HttpStreamSplitter::finish(Flow* flow)
     return false;
 }
 
-void HttpStreamSplitter::prep_partial_flush(Flow* flow, uint32_t num_flush)
+void HttpStreamSplitter::prep_partial_flush(Flow* flow, uint32_t num_flush,
+    uint32_t num_excess, uint32_t num_head_lines)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(HttpModule::get_profile_stats());
 
     HttpFlowData* session_data = HttpInspect::http_get_flow_data(flow);
@@ -233,7 +262,8 @@ void HttpStreamSplitter::prep_partial_flush(Flow* flow, uint32_t num_flush)
 
     // Set up to process partial message section
     uint32_t not_used;
-    prepare_flush(session_data, &not_used, session_data->type_expected[source_id], num_flush, 0, 0,
+    prepare_flush(session_data, &not_used, session_data->type_expected[source_id], num_flush,
+        num_excess, num_head_lines,
         session_data->cutter[source_id]->get_is_broken_chunk(),
         session_data->cutter[source_id]->get_num_good_chunks(),
         session_data->cutter[source_id]->get_octets_seen() - num_flush);

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -42,6 +42,7 @@
 #include "parser/vars.h"
 #include "trace/trace_api.h"
 #include "trace/trace_config.h"
+#include "utils/stats.h"
 
 #if defined(UNIT_TEST) || defined(BENCHMARK_TEST)
 #include "catch/unit_test.h"
@@ -118,6 +119,21 @@ static const Parameter main_log_command_param[] =
     { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
 };
 
+static const Parameter reset_stat_param[] =
+{
+	{ "type", Parameter::PT_STRING, nullptr, nullptr, "possible type can be: daq|module|appid|file_id|snort|ha|all." },
+	{ nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
+};
+
+static const Parameter s_heap_params[] =
+{
+    { "enable", Parameter::PT_BOOL, nullptr, nullptr,
+      "enable/disable jemalloc tracking" },
+    { "sample_rate", Parameter::PT_INT, "0:max32", nullptr,
+      "average interval(log base 2) between memory profile dumps, as measured in bytes of allocation activity" },
+    { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
+};
+
 static const Command snort_cmds[] =
 {
     { "set_watchdog_params", main_set_watchdog_params, s_watchdog, "set watchdog parameters" },
@@ -128,25 +144,32 @@ static const Command snort_cmds[] =
 
     { "dump_stats", main_dump_stats, nullptr, "show summary statistics" },
     { "dump_heap_stats", main_dump_heap_stats, nullptr, "show heap statistics" },
-    { "reset_stats", main_reset_stats, nullptr, "clear summary statistics" },
+    { "heap_profile", main_heap_profile, s_heap_params, "jemalloc memory tracking configuration"},
+    { "dump_heap_profile", main_dump_heap_profile, nullptr, "dump jemalloc memory profile"},
+    { "show_heap_profile", main_show_heap_profile, nullptr, "show jemalloc memory profiling configuration"},
+    { "reset_stats", main_reset_stats, reset_stat_param, "clear summary statistics. "
+      "Type can be: daq|module|appid|file_id|snort|ha|all. reset_stats() without a parameter clears all statistics."},
     { "rotate_stats", main_rotate_stats, nullptr, "roll perfmonitor log files" },
     { "reload_config", main_reload_config, s_reload_w_path, "load new configuration" },
     { "reload_policy", main_reload_policy, s_reload, "reload part or all of the default policy" },
     { "reload_daq", main_reload_daq, nullptr, "reload daq module" },
     { "reload_hosts", main_reload_hosts, s_reload, "load a new hosts table" },
-    { "log_command", main_log_command,main_log_command_param, "enabled or disable logging of a command"},
+    { "log_command", main_log_command,main_log_command_param, "enable or disable command logging"},
+    { "show_config_generation", main_show_config_generation, nullptr, "show loaded configuration ID"},
+    { "show_snort_cpu", show_snort_cpu, nullptr, "show snort cpu usage"},
+    { "show_snort_packet_latency", show_snort_packet_latency, nullptr, "show snort packet latency data"},
 
     // FIXIT-M rewrite trough to permit updates on the fly
     //{ "process", main_process, nullptr, "process given pcap" },
 
-    { "pause", main_pause, nullptr, "suspend packet processing" },
+    { "pause", main_pause, nullptr, "suspend packet processing", true },
 
     { "resume", main_resume, s_pktnum, "continue packet processing. "
-      "If number of packets is specified, will resume for n packets and pause" },
+      "If number of packets is specified, will resume for n packets and pause", true },
 
-    { "detach", main_detach, nullptr, "detach from control shell (without shutting down)" },
-    { "quit", main_quit, nullptr, "shutdown and dump-stats" },
-    { "help", main_help, nullptr, "this output" },
+    { "detach", main_detach, nullptr, "detach from control shell (without shutting down)", true },
+    { "quit", main_quit, nullptr, "shutdown and dump-stats", true },
+    { "help", main_help, nullptr, "this output", true },
 
     { nullptr, nullptr, nullptr, nullptr }
 };
@@ -345,8 +368,14 @@ static const Parameter s_params[] =
       "<file> to create unix socket" },
 #endif
 
-    { "--create-pidfile", Parameter::PT_IMPLIED, nullptr, nullptr,
+    { "--create-instance-file", Parameter::PT_IMPLIED, nullptr, nullptr,
+      "create instance mappings file for this Snort process at startup" },
+
+    { "--create-pidfile", Parameter::PT_STRING, "(optional)", nullptr,
       "create PID file, even when not in Daemon mode" },
+
+    { "--max-procs", Parameter::PT_INT, "1:", nullptr,
+      "number of simultaneous Snort processes" },
 
     { "--daq", Parameter::PT_STRING, nullptr, nullptr,
       "<type> select packet acquisition module (default is pcap)" },
@@ -388,9 +417,6 @@ static const Parameter s_params[] =
     { "--dump-defaults", Parameter::PT_STRING, "(optional)", nullptr,
       "[<module prefix>] output module defaults in Lua format" },
 
-    { "--dump-rule-databases", Parameter::PT_STRING, nullptr, nullptr,
-      "dump rule databases to given directory (hyperscan only)" },
-
     { "--dump-rule-deps", Parameter::PT_IMPLIED, nullptr, nullptr,
       "dump rule dependencies in json format for use by other tools" },
 
@@ -408,6 +434,9 @@ static const Parameter s_params[] =
 
     { "--enable-test-features", Parameter::PT_IMPLIED, nullptr, nullptr,
       "enable features used in testing" },
+
+    { "--gen-dump-config", Parameter::PT_STRING, nullptr, nullptr,
+      "<file> dump configuration to a file during startup and configuration reload" },
 
     { "--gen-msg-map", Parameter::PT_IMPLIED, nullptr, nullptr,
       "dump configured rules in gen-msg.map format for use by other tools" },
@@ -544,6 +573,9 @@ static const Parameter s_params[] =
     { "--process-all-events", Parameter::PT_IMPLIED, nullptr, nullptr,
       "process all action groups" },
 
+    { "--retry-timeout", Parameter::PT_INT, "0:max32", "200",
+      "Number of milliseconds a packet stays in the retry queue before being reexamined" },
+
     { "--rule", Parameter::PT_STRING, nullptr, nullptr,
       "<rules> to be added to configuration; may be repeated" },
 
@@ -679,8 +711,16 @@ public:
     bool global_stats() const override
     { return true; }
 
-    void sum_stats(bool) override
-    { }  // accumulate externally
+    void sum_stats(bool dump_stats) override
+    { 
+      Module::sum_stats(dump_stats);
+    }
+
+    void reset_stats() override
+    {
+        if (snort::in_main_thread())
+            Module::reset_stats();
+    }
 
     ProfileStats* get_profile(unsigned, const char*&, const char*&) const override;
 
@@ -693,7 +733,7 @@ public:
 private:
     inline bool is(const Value& v, const char* opt);
 
-    SFDAQModuleConfig* module_config;
+    SFDAQModuleConfig* module_config = nullptr;
     bool no_warn_flowbits = false;
     bool no_warn_rules = false;
     std::string stub_opts;
@@ -871,7 +911,16 @@ bool SnortModule::set(const char*, Value& v, SnortConfig* sc)
 #endif
 
     else if ( is(v, "--create-pidfile") )
+    {
         sc->set_create_pid_file(true);
+        sc->set_pid_filename(v.get_string());
+    }
+
+    else if ( is(v, "--max-procs") )
+        sc->set_max_procs(v.get_uint8());
+
+    else if ( is(v, "--create-instance-file") )
+        sc->set_create_instance_file(true);
 
     else if ( is(v, "--daq") )
         module_config = sc->daq_config->add_module_config(v.get_string());
@@ -945,11 +994,6 @@ bool SnortModule::set(const char*, Value& v, SnortConfig* sc)
     else if ( is(v, "--dump-defaults") )
         dump_defaults(sc, v.get_string());
 
-    else if ( is(v, "--dump-rule-databases") )
-    {
-        sc->set_rule_db_dir(v.get_string());
-        sc->run_flags |= (RUN_FLAG__TEST | RUN_FLAG__MEM_CHECK);
-    }
     else if ( is(v, "--dump-rule-deps") )
     {
         sc->run_flags |= (RUN_FLAG__DUMP_RULE_DEPS | RUN_FLAG__TEST);
@@ -977,7 +1021,11 @@ bool SnortModule::set(const char*, Value& v, SnortConfig* sc)
         sc->run_flags |= RUN_FLAG__TEST_FEATURES;
         SfIp::test_features = true;
     }
-
+    else if ( is(v, "--gen-dump-config") )
+    {
+        sc->run_flags |= RUN_FLAG__GEN_DUMP_CONFIG;
+        sc->dump_config_file = v.get_string();
+    }
     else if ( is(v, "--gen-msg-map") )
     {
         sc->run_flags |= (RUN_FLAG__DUMP_MSG_MAP | RUN_FLAG__TEST);
@@ -1106,6 +1154,9 @@ bool SnortModule::set(const char*, Value& v, SnortConfig* sc)
 
     else if ( is(v, "--process-all-events") )
         sc->set_process_all_events(true);
+
+    else if ( is(v, "--retry-timeout") )
+        sc->retry_timeout = v.get_uint32();
 
     else if ( is(v, "--rule") )
         parser_append_rules(v.get_string());

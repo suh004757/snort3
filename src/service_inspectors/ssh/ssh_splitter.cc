@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,6 +23,7 @@
 #endif
 
 #include "ssh_splitter.h"
+#include "ssh_module.h"
 
 using namespace snort;
 
@@ -91,6 +92,12 @@ StreamSplitter::Status SshSplitter::scan(
     Flow* flow = p->flow;
     SSHData* sessp = get_session_data(flow);
 
+    if (sessp and sessp->ssh_aborted)
+    {
+        sshstats.aborted_sessions++;
+        return ABORT;
+    }
+
     if (nullptr == sessp)
     {
         sessp  = SetNewSSHData(p);
@@ -102,7 +109,7 @@ StreamSplitter::Status SshSplitter::scan(
     {
         state = SSH_PAF_ENCRYPTED;
     }
-    else if (((flags & PKT_FROM_SERVER) 
+    else if (((flags & PKT_FROM_SERVER)
         and (sessp->state_flags & SSH_FLG_SERV_IDSTRING_SEEN))
         or ((flags & PKT_FROM_CLIENT)
         and (sessp->state_flags & SSH_FLG_CLIENT_IDSTRING_SEEN)))

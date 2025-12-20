@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -25,9 +25,10 @@
 
 #include "appid_discovery.h"
 #include "host_tracker/host_cache.h"
+#include "host_tracker/host_cache_segmented.h"
 
 #include "log/messages.h"
-#include "packet_tracer/packet_tracer.h"
+#include "packet_io/packet_tracer.h"
 #include "profiler/profiler.h"
 #include "protocols/packet.h"
 #include "protocols/tcp.h"
@@ -39,11 +40,13 @@
 #include "appid_http_session.h"
 #include "appid_inspector.h"
 #include "appid_session.h"
+#include "appid_cpu_profile_table.h"
 #include "appid_utils/ip_funcs.h"
 #include "client_plugins/client_discovery.h"
 #include "detector_plugins/detector_dns.h"
 #include "detector_plugins/http_url_patterns.h"
 #include "host_port_app_cache.h"
+#include "pub_sub/domain_fronting.h"
 #include "service_plugins/service_discovery.h"
 #include "tp_lib_handler.h"
 #include "tp_appid_utils.h"
@@ -66,7 +69,7 @@ static void populate_trace_data(AppIdSession& session)
 
     PacketTracer::daq_log("AppID+%" PRId64"++service: %s(%d), "
         "client: %s(%d), payload: %s(%d), misc: %s(%d)$",
-        TO_NSECS(pt_timer->get()),
+        PacketTracer::get_time(),
         (service_app_name ? service_app_name : ""), service_id,
         (client_app_name ? client_app_name : ""), client_id,
         (payload_app_name ? payload_app_name : ""), payload_id,
@@ -80,10 +83,10 @@ AppIdDiscovery::~AppIdDiscovery()
 
     pattern_data.clear();
 
-    for (auto kv : tcp_detectors)
+    for (const auto& kv : tcp_detectors)
         delete kv.second;
 
-    for (auto kv : udp_detectors)
+    for (const auto& kv : udp_detectors)
         delete kv.second;
 }
 
@@ -99,7 +102,7 @@ void AppIdDiscovery::register_detector(const std::string& name, AppIdDetector* c
     else if (proto == IpProtocol::UDP)
         udp_detectors[name] = cd;
     else
-        ErrorMessage("Detector %s has unsupported protocol %u", name.c_str(), (unsigned)proto);
+        APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Detector %s has unsupported protocol %u\n", name.c_str(), (unsigned)proto);
 }
 
 void AppIdDiscovery::add_pattern_data(AppIdDetector* detector, SearchTool& st, int position, const
@@ -140,6 +143,12 @@ void AppIdDiscovery::do_application_discovery(Packet* p, AppIdInspector& inspect
     if (!do_pre_discovery(p, asd, inspector, protocol, outer_protocol, direction, odp_ctxt))
         return;
 
+    bool is_appid_cpu_profiling_running = (odp_ctxt.is_appid_cpu_profiler_running());
+    Stopwatch<SnortClock> per_appid_cpu_timer;
+
+    if (is_appid_cpu_profiling_running)
+        per_appid_cpu_timer.start();
+    
     AppId service_id = APP_ID_NONE;
     AppId client_id = APP_ID_NONE;
     AppId payload_id = APP_ID_NONE;
@@ -150,6 +159,12 @@ void AppIdDiscovery::do_application_discovery(Packet* p, AppIdInspector& inspect
 
     do_post_discovery(p, *asd, is_discovery_done, service_id, client_id, payload_id, misc_id,
         change_bits);
+
+    if (is_appid_cpu_profiling_running)
+    {
+        per_appid_cpu_timer.stop();
+        asd->stats.processing_time += TO_USECS(per_appid_cpu_timer.get());
+    }
 }
 
 static bool set_network_attributes(AppIdSession* asd, Packet* p, IpProtocol& protocol,
@@ -228,9 +243,9 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
         return false;
     }
 
+    const AppIdConfig& config = inspector.get_config();
     if (appidDebug->is_enabled())
-        appidDebug->activate(p->flow, asd,
-            inspector.get_ctxt().config.log_all_sessions);
+        appidDebug->activate(p->flow, asd, config.log_all_sessions);
 
     if (is_packet_ignored(p))
         return false;
@@ -241,19 +256,16 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
         if (p->flow->get_session_flags() & SSNFLAG_MIDSTREAM)
         {
             asd->flags |= APPID_SESSION_MID;
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s New AppId mid-stream session\n",
-                    appidDebug->get_debug_session());
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "New AppId mid-stream session\n");
         }
-        else if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s New AppId session\n", appidDebug->get_debug_session());
+        else
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "New AppId session\n");
     }
     else if (!asd->get_session_flags(APPID_SESSION_MID) and
         (p->flow->get_session_flags() & SSNFLAG_MIDSTREAM))
     {
         asd->flags |= APPID_SESSION_MID;
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s AppId mid-stream session\n", appidDebug->get_debug_session());
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "AppId mid-stream session\n");
     }
 
     if (!asd->get_session_flags(APPID_SESSION_DISCOVER_APP | APPID_SESSION_SPECIAL_MONITORED))
@@ -263,6 +275,7 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
     //           refactor to pass this as ref and delete any checks for null
     appid_stats.processed_packets++;
     asd->session_packet_count++;
+    asd->stats.cpu_profiler_pkt_count++;
 
     if (direction == APP_ID_FROM_INITIATOR)
     {
@@ -296,17 +309,14 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
             asd->pick_ss_referred_payload_app_id(), change_bits);
         if (PacketTracer::is_daq_activated())
             populate_trace_data(*asd);
+        change_bits.set(APPID_PROTOCOL_ID_BIT);
         asd->publish_appid_event(change_bits, *p);
         asd->set_session_flags(APPID_SESSION_FUTURE_FLOW_IDED);
 
-        if (appidDebug->is_active())
-        {
-            const char *app_name =
-                asd->get_odp_ctxt().get_app_info_mgr().get_app_name(asd->get_service_id());
-            LogMessage("AppIdDbg %s Ignoring connection with service %s (%d)\n",
-                appidDebug->get_debug_session(), app_name ? app_name : "unknown",
-                asd->get_service_id());
-        }
+        const char *app_name =
+            asd->get_odp_ctxt().get_app_info_mgr().get_app_name(asd->get_service_id());
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "Ignoring connection with service %s (%d)\n",
+            app_name ? app_name : "unknown", asd->get_service_id());
 
         return false;
     }
@@ -315,7 +325,15 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
     // processing it, but can continue processing the rest of the flow since
     // AppId should have seen this packet already.
     if (p->is_retry())
+    {
+        // Publish an event, if this is the first packet after appid processing
+        if (asd->get_session_flags(APPID_SESSION_DO_NOT_DECRYPT))
+        {
+            AppidChangeBits change_bits;
+            asd->publish_appid_event(change_bits, *p);
+        }
         return false;
+    }
 
     if (p->ptrs.tcph and !asd->get_session_flags(APPID_SESSION_OOO))
     {
@@ -323,16 +341,14 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
             (p->dsize and !(p->packet_flags & (PKT_STREAM_ORDER_OK | PKT_REBUILT_STREAM))))
         {
             asd->set_session_flags(APPID_SESSION_OOO | APPID_SESSION_OOO_CHECK_TP);
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s Packet out-of-order, %s%sflow\n",
-                    appidDebug->get_debug_session(),
-                    (p->packet_flags & PKT_STREAM_ORDER_BAD) ? "bad " : "not-ok ",
-                    asd->get_session_flags(APPID_SESSION_MID) ? "mid-stream " : "");
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "Packet out-of-order, %s%sflow\n",
+                (p->packet_flags & PKT_STREAM_ORDER_BAD) ? "bad " : "not-ok ",
+                asd->get_session_flags(APPID_SESSION_MID) ? "mid-stream " : "");
 
             // Shut off service/client discoveries, since they skip not-ok data packets and
             // may keep failing on subsequent data packets causing performance degradation
-            if (!asd->get_session_flags(APPID_SESSION_MID) or
-                (p->ptrs.sp != 21 and p->ptrs.dp != 21)) // exception for ftp-control
+            if ((!asd->get_session_flags(APPID_SESSION_MID) or
+                (p->ptrs.sp != 21 and p->ptrs.dp != 21)) and !odp_ctxt.inspect_ooo_flows) // exception for ftp-control
             {
                 asd->service_disco_state = APPID_DISCO_STATE_FINISHED;
                 if (asd->get_payload_id() == APP_ID_NONE and
@@ -341,9 +357,11 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
                 asd->client_disco_state = APPID_DISCO_STATE_FINISHED;
                 asd->set_session_flags(APPID_SESSION_SERVICE_DETECTED |
                     APPID_SESSION_CLIENT_DETECTED);
-                if (appidDebug->is_active())
-                    LogMessage("AppIdDbg %s stopped service/client discovery\n",
-                        appidDebug->get_debug_session());
+                    if ((asd->get_service_id() <= APP_ID_NONE) and (asd->expected_external_app_id > APP_ID_NONE))
+                    {
+                        asd->set_service_id(asd->expected_external_app_id, odp_ctxt);
+                    }
+                APPID_LOG(p, TRACE_DEBUG_LEVEL, "stopped service/client discovery\n");
             }
         }
         else
@@ -374,13 +392,11 @@ bool AppIdDiscovery::do_pre_discovery(Packet* p, AppIdSession*& asd, AppIdInspec
     // FIXIT-L: DECRYPT_DEBUG - Move set_proxied and first_decrypted_packet_debug to ssl-module
     // after ssl-module's decryption capability is implemented
 #ifdef REG_TEST
-    uint32_t fdpd = inspector.get_ctxt().config.first_decrypted_packet_debug;
+    uint32_t fdpd = config.first_decrypted_packet_debug;
     if (fdpd and (fdpd == asd->session_packet_count))
     {
         p->flow->set_proxied();
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s Marked the flow as decrypted at packet number %lu\n",
-                appidDebug->get_debug_session(), (long unsigned)fdpd);
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "Marked the flow as decrypted at packet number %lu\n", (long unsigned)fdpd);
     }
 #endif
 
@@ -395,6 +411,7 @@ void AppIdDiscovery::do_port_based_discovery(Packet* p, AppIdSession& asd, IpPro
     // Do port-based detection only for responder packets.
     if (asd.get_session_flags(APPID_SESSION_PORT_SERVICE_DONE) or
         !asd.get_session_flags(APPID_SESSION_PAYLOAD_SEEN) or
+        asd.get_session_flags(APPID_SESSION_WAIT_FOR_EXTERNAL) or
         (direction != APP_ID_FROM_RESPONDER))
         return;
 
@@ -412,14 +429,10 @@ void AppIdDiscovery::do_port_based_discovery(Packet* p, AppIdSession& asd, IpPro
     if (id > APP_ID_NONE)
     {
         asd.set_port_service_id(id);
-        if (appidDebug->is_active())
-        {
-            AppId ps_id = asd.get_port_service_id();
-            const char *app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(ps_id);
-            LogMessage("AppIdDbg %s Port service %s (%d) from port\n",
-                appidDebug->get_debug_session(), app_name ? app_name : "unknown",
-                asd.get_port_service_id());
-        }
+        AppId ps_id = asd.get_port_service_id();
+        const char *app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(ps_id);
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "Port service %s (%d) from port\n",
+            app_name ? app_name : "unknown", asd.get_port_service_id());
     }
     asd.set_session_flags(APPID_SESSION_PORT_SERVICE_DONE);
 }
@@ -471,7 +484,7 @@ bool AppIdDiscovery::do_host_port_based_discovery(Packet* p, AppIdSession& asd, 
             port = p->ptrs.sp;
         }
     }
-    HostPortVal* hv = nullptr;
+    const HostPortVal* hv = nullptr;
 
     if (check_static and
         (hv = asd.get_odp_ctxt().host_port_cache_find(ip, port, protocol)))
@@ -487,8 +500,9 @@ bool AppIdDiscovery::do_host_port_based_discovery(Packet* p, AppIdSession& asd, 
             asd.set_payload_id(hv->appId);
             break;
         default:
+            AppidChangeBits tmp_bits;
             asd.set_service_id(hv->appId, asd.get_odp_ctxt());
-            asd.sync_with_snort_protocol_id(hv->appId, p);
+            asd.sync_with_snort_protocol_id(hv->appId, p, tmp_bits);
             asd.service_disco_state = APPID_DISCO_STATE_FINISHED;
             asd.client_disco_state = APPID_DISCO_STATE_FINISHED;
             asd.set_session_flags(APPID_SESSION_SERVICE_DETECTED);
@@ -548,7 +562,7 @@ static inline bool is_check_host_cache_valid(AppIdSession& asd, AppId service_id
 bool AppIdDiscovery::detect_on_first_pkt(Packet* p, AppIdSession& asd,
     IpProtocol protocol, AppidSessionDirection direction, AppId& service_id,
     AppId& client_id, AppId& payload_id)
-{ 
+{
     uint16_t port;
     const SfIp* ip;
 
@@ -563,81 +577,80 @@ bool AppIdDiscovery::detect_on_first_pkt(Packet* p, AppIdSession& asd,
         port = p->ptrs.sp;
     }
 
-    HostAppIdsVal* hv = nullptr;
-    hv = asd.get_odp_ctxt().host_first_pkt_find(ip, port, protocol);
+    const HostAppIdsVal* hv = asd.get_odp_ctxt().host_first_pkt_find(ip, port, protocol);
     if (hv)
     {
         const char *service_app_name = nullptr, *client_app_name = nullptr, *payload_app_name = nullptr;
-        asd.get_odp_ctxt().first_pkt_appid_prefix = NO_APPID_FOUND;
+        asd.first_pkt_appid_prefix = NO_APPID_FOUND;
 
         if (hv->client_appId)
         {
             client_id = hv->client_appId;
             client_app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(client_id);
-            asd.get_odp_ctxt().first_pkt_client_id = client_id;
-            asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_CLIENT_APPID_FOUND;
-        } 
-        if (hv->protocol_appId) 
+            asd.first_pkt_client_id = client_id;
+            asd.first_pkt_appid_prefix = FIRST_CLIENT_APPID_FOUND;
+        }
+        if (hv->protocol_appId)
         {
             service_id = hv->protocol_appId;
             service_app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(service_id);
-            asd.get_odp_ctxt().first_pkt_service_id = service_id;
+            asd.first_pkt_service_id = service_id;
 
-            if (asd.get_odp_ctxt().first_pkt_appid_prefix == FIRST_CLIENT_APPID_FOUND)
+            if (asd.first_pkt_appid_prefix == FIRST_CLIENT_APPID_FOUND)
             {
-                asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_SERVICE_CLIENT_APPID_FOUND;
-            } 
-            else 
+                asd.first_pkt_appid_prefix = FIRST_SERVICE_CLIENT_APPID_FOUND;
+            }
+            else
             {
-                asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_SERVICE_APPID_FOUND;
+                asd.first_pkt_appid_prefix = FIRST_SERVICE_APPID_FOUND;
             }
         }
-        if (hv->web_appId) 
+        if (hv->web_appId)
         {
             payload_id = hv->web_appId;
             payload_app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(payload_id);
-            asd.get_odp_ctxt().first_pkt_payload_id = payload_id;
+            asd.first_pkt_payload_id = payload_id;
 
-            if (asd.get_odp_ctxt().first_pkt_appid_prefix == FIRST_CLIENT_APPID_FOUND)
+            if (asd.first_pkt_appid_prefix == FIRST_CLIENT_APPID_FOUND)
             {
-                asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_CLIENT_PAYLOAD_APPID_FOUND;
-            } 
-            else if (asd.get_odp_ctxt().first_pkt_appid_prefix == FIRST_SERVICE_APPID_FOUND)
-            {
-                asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_SERVICE_PAYLOAD_APPID_FOUND;
-            }   
-            else if (asd.get_odp_ctxt().first_pkt_appid_prefix == FIRST_SERVICE_CLIENT_APPID_FOUND)
-            {
-                asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_ALL_APPID_FOUND;
+                asd.first_pkt_appid_prefix = FIRST_CLIENT_PAYLOAD_APPID_FOUND;
             }
-            else 
+            else if (asd.first_pkt_appid_prefix == FIRST_SERVICE_APPID_FOUND)
             {
-                asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_PAYLOAD_APPID_FOUND;
+                asd.first_pkt_appid_prefix = FIRST_SERVICE_PAYLOAD_APPID_FOUND;
+            }
+            else if (asd.first_pkt_appid_prefix == FIRST_SERVICE_CLIENT_APPID_FOUND)
+            {
+                asd.first_pkt_appid_prefix = FIRST_ALL_APPID_FOUND;
+            }
+            else
+            {
+                asd.first_pkt_appid_prefix = FIRST_PAYLOAD_APPID_FOUND;
             }
         }
-        asd.get_odp_ctxt().need_reinspection = hv->reinspect;  
+        asd.get_odp_ctxt().need_reinspection = hv->reinspect;
 
-        switch (asd.get_odp_ctxt().first_pkt_appid_prefix) 
+        switch (asd.first_pkt_appid_prefix)
         {
         case FIRST_PAYLOAD_APPID_FOUND :
             service_id = payload_id;
             service_app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(service_id);
-            asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_SERVICE_PAYLOAD_APPID_FOUND;
-            asd.get_odp_ctxt().first_pkt_service_id = service_id;
+            asd.first_pkt_appid_prefix = FIRST_SERVICE_PAYLOAD_APPID_FOUND;
+            asd.first_pkt_service_id = service_id;
             break;
 
         case FIRST_CLIENT_APPID_FOUND :
             service_id = client_id;
             service_app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(service_id);
-            asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_SERVICE_CLIENT_APPID_FOUND;
-            asd.get_odp_ctxt().first_pkt_service_id = service_id;
+            asd.first_pkt_appid_prefix = FIRST_SERVICE_CLIENT_APPID_FOUND;
+            asd.first_pkt_service_id = service_id;
             break;
 
         case FIRST_CLIENT_PAYLOAD_APPID_FOUND :
             service_id = client_id;
             service_app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(service_id);
-            asd.get_odp_ctxt().first_pkt_appid_prefix = FIRST_ALL_APPID_FOUND;
-            asd.get_odp_ctxt().first_pkt_service_id = service_id;
+            asd.first_pkt_appid_prefix = FIRST_ALL_APPID_FOUND;
+            asd.first_pkt_service_id = service_id;
             break;
 
         case NO_APPID_FOUND :
@@ -649,14 +662,11 @@ bool AppIdDiscovery::detect_on_first_pkt(Packet* p, AppIdSession& asd,
             break;
         }
         asd.set_session_flags(APPID_SESSION_FIRST_PKT_CACHE_MATCHED);
-        if (appidDebug->is_active())
-        {
-            LogMessage("AppIdDbg %s Host cache match found on first packet, service: %s(%d), "
-                "client: %s(%d), payload: %s(%d), reinspect: %s \n", appidDebug->get_debug_session(),
-                (service_app_name ? service_app_name : ""), service_id,
-                (client_app_name ? client_app_name : ""), client_id,
-                (payload_app_name ? payload_app_name : ""), payload_id, (hv->reinspect ? "True" : "False"));
-        }
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "Host cache match found on first packet, service: %s(%d), "
+            "client: %s(%d), payload: %s(%d), reinspect: %s \n",
+            (service_app_name ? service_app_name : ""), service_id,
+            (client_app_name ? client_app_name : ""), client_id,
+            (payload_app_name ? payload_app_name : ""), payload_id, (hv->reinspect ? "True" : "False"));
         return true;
     }
     return false;
@@ -669,23 +679,23 @@ bool AppIdDiscovery::do_discovery(Packet* p, AppIdSession& asd, IpProtocol proto
 {
     bool is_discovery_done = false;
 
-    if (asd.session_packet_count == 1) 
+    if (asd.session_packet_count == 1)
     {
         detect_on_first_pkt(p, asd, protocol, direction, service_id, client_id, payload_id);
-    } 
+    }
 
-    if (asd.get_session_flags(APPID_SESSION_FIRST_PKT_CACHE_MATCHED) and !asd.get_odp_ctxt().need_reinspection) 
+    if (asd.get_session_flags(APPID_SESSION_FIRST_PKT_CACHE_MATCHED) and !asd.get_odp_ctxt().need_reinspection)
     {
        is_discovery_done = true;
        asd.set_session_flags(APPID_SESSION_SERVICE_DETECTED);
-       asd.client_disco_state = APPID_DISCO_STATE_FINISHED; 
+       asd.client_disco_state = APPID_DISCO_STATE_FINISHED;
        asd.service_disco_state = APPID_DISCO_STATE_FINISHED;
        service_id = asd.pick_service_app_id();
        client_id = asd.pick_ss_client_app_id();
        payload_id = asd.pick_ss_payload_app_id(service_id);
-       
+
        return is_discovery_done;
-    }  
+    }
 
     asd.check_app_detection_restart(change_bits, tp_appid_ctxt);
 
@@ -695,14 +705,9 @@ bool AppIdDiscovery::do_discovery(Packet* p, AppIdSession& asd, IpProtocol proto
         if (id > APP_ID_NONE)
         {
             asd.misc_app_id = misc_id = id;
-            if (appidDebug->is_active())
-            {
-                const char *app_name =
-                    asd.get_odp_ctxt().get_app_info_mgr().get_app_name(asd.misc_app_id);
-                LogMessage("AppIdDbg %s Outer protocol service %s (%d)\n",
-                    appidDebug->get_debug_session(), app_name ? app_name : "unknown",
-                    asd.misc_app_id);
-            }
+            const char *app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(asd.misc_app_id);
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "Outer protocol service %s (%d)\n",
+                app_name ? app_name : "unknown", asd.misc_app_id);
         }
     }
 
@@ -716,22 +721,27 @@ bool AppIdDiscovery::do_discovery(Packet* p, AppIdSession& asd, IpProtocol proto
                 asd.set_port_service_id(id);
                 service_id = id;
                 asd.service_disco_state = APPID_DISCO_STATE_FINISHED;
-                if (appidDebug->is_active())
-                {
-                    AppId ps_id = asd.get_port_service_id();
-                    const char *app_name =
-                        asd.get_odp_ctxt().get_app_info_mgr().get_app_name(ps_id);
-                    LogMessage("AppIdDbg %s Protocol service %s (%d) from protocol\n",
-                        appidDebug->get_debug_session(), app_name ? app_name : "unknown", ps_id);
-                }
+                AppId ps_id = asd.get_port_service_id();
+                const char *app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(ps_id);
+                APPID_LOG(p, TRACE_DEBUG_LEVEL, "Protocol service %s (%d) from protocol\n",
+                    app_name ? app_name : "unknown", ps_id);
+
+                asd.sync_with_snort_protocol_id(id, p, change_bits);
             }
             asd.set_session_flags(APPID_SESSION_PORT_SERVICE_DONE);
+            
         }
         else
         {
             service_id = asd.pick_service_app_id();
             misc_id = asd.pick_ss_misc_app_id();
         }
+        if (asd.tpsession)
+            asd.tpsession->set_state(TP_STATE_TERMINATED);
+        asd.set_session_flags(APPID_SESSION_NO_TPI);
+        asd.set_session_flags(APPID_SESSION_SERVICE_DETECTED);
+        asd.client_disco_state = APPID_DISCO_STATE_FINISHED;
+        asd.service_disco_state = APPID_DISCO_STATE_FINISHED;
         return true;
     }
 
@@ -774,7 +784,7 @@ bool AppIdDiscovery::do_discovery(Packet* p, AppIdSession& asd, IpProtocol proto
         }
     }
     // FIXIT-M - snort 2.x has added a check for midstream pickup to this, do we need that?
-    else if (protocol != IpProtocol::TCP or (p->packet_flags & PKT_STREAM_ORDER_OK))
+    else if (protocol != IpProtocol::TCP or ((p->packet_flags & PKT_STREAM_ORDER_OK) || asd.get_session_flags(APPID_SESSION_OOO)))
     {
         if (asd.service_disco_state != APPID_DISCO_STATE_FINISHED)
             is_discovery_done =
@@ -786,6 +796,9 @@ bool AppIdDiscovery::do_discovery(Packet* p, AppIdSession& asd, IpProtocol proto
                     direction, change_bits);
         asd.set_session_flags(APPID_SESSION_ADDITIONAL_PACKET);
     }
+
+    if (asd.tsession)
+        asd.examine_ssl_metadata(change_bits, true);
 
     service_id = asd.pick_service_app_id();
 
@@ -804,12 +817,9 @@ bool AppIdDiscovery::do_discovery(Packet* p, AppIdSession& asd, IpProtocol proto
         {
             service_id = id;
             asd.set_port_service_id(id);
-            if (appidDebug->is_active())
-            {
-                const char *app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(id);
-                LogMessage("AppIdDbg %s Port service %s (%d) from length\n",
-                    appidDebug->get_debug_session(), app_name ? app_name : "unknown", id);
-            }
+            const char *app_name = asd.get_odp_ctxt().get_app_info_mgr().get_app_name(id);
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "Port service %s (%d) from length\n",
+                app_name ? app_name : "unknown", id);
             asd.set_session_flags(APPID_SESSION_PORT_SERVICE_DONE);
         }
     }
@@ -873,20 +883,12 @@ void AppIdDiscovery::do_post_discovery(Packet* p, AppIdSession& asd,
         if (!asd.is_tp_appid_done())
         {
             asd.tpsession->set_state(TP_STATE_TERMINATED);
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s Stopped 3rd party detection\n",
-                    appidDebug->get_debug_session());
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "Stopped 3rd party detection\n");
         }
     }
 
     asd.set_ss_application_ids(service_id, client_id, payload_id, misc_id,
         asd.pick_ss_referred_payload_app_id(), change_bits);
-    asd.set_tls_host(change_bits);
-    if (asd.tsession and asd.tsession->is_tls_host_unpublished())
-    {
-        change_bits.set(APPID_TLSHOST_BIT);
-        asd.tsession->set_tls_host_unpublished(false);
-    }
 
     if (asd.is_client_info_unpublished())
     {
@@ -895,7 +897,24 @@ void AppIdDiscovery::do_post_discovery(Packet* p, AppIdSession& asd,
     }
 
     if (PacketTracer::is_daq_activated())
-        populate_trace_data(asd); 
+        populate_trace_data(asd);
+
+    if (is_discovery_done and asd.get_shadow_traffic_bits() == 0 )
+        asd.process_shadow_traffic_appids();
+
+    if (change_bits.test(APPID_SERVICE_BIT))
+    {
+        asd.sync_with_snort_protocol_id(service_id, p, change_bits);
+    }
+    
+    if (asd.get_odp_ctxt().get_appid_shadow_traffic_status())
+    {
+        if (asd.get_shadow_traffic_bits() != 0)
+        {
+            uint32_t shadow_bits = asd.get_shadow_traffic_bits();
+            asd.publish_shadow_traffic_event(shadow_bits, asd.flow);
+        }
+    }
 
     asd.publish_appid_event(change_bits, *p);
 }

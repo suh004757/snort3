@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -16,7 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 //--------------------------------------------------------------------------
 
-// tcp_stream_tracker.cpp author davis mcpherson <davmcphe@cisco.com>
+// tcp_stream_tracker.cc author davis mcpherson <davmcphe@cisco.com>
 // Created on: Jun 24, 2015
 
 #ifdef HAVE_CONFIG_H
@@ -30,27 +30,28 @@
 #include "main/analyzer.h"
 #include "main/snort.h"
 #include "packet_io/active.h"
+#include "packet_io/packet_tracer.h"
 #include "profiler/profiler_defs.h"
 #include "protocols/eth.h"
 #include "pub_sub/stream_event_ids.h"
 #include "stream/stream.h"
 
 #include "held_packet_queue.h"
-#include "segment_overlap_editor.h"
+#include "tcp_overlap_resolver.h"
 #include "tcp_normalizers.h"
-#include "tcp_reassemblers.h"
+#include "tcp_reassembler.h"
+#include "tcp_reassembler_ids.h"
+#include "tcp_reassembler_ips.h"
 #include "tcp_session.h"
 
 using namespace snort;
 
 THREAD_LOCAL HeldPacketQueue* hpq = nullptr;
 
-const std::list<HeldPacket>::iterator TcpStreamTracker::null_iterator { };
-
 const char* tcp_state_names[] =
 {
     "TCP_LISTEN", "TCP_SYN_SENT", "TCP_SYN_RECV",
-    "TCP_ESTABLISHED",
+    "TCP_ESTABLISHED", "TCP_MID_STREAM_SENT", "TCP_MID_STREAM_RECV",
     "TCP_FIN_WAIT1", "TCP_FIN_WAIT2", "TCP_CLOSE_WAIT", "TCP_CLOSING",
     "TCP_LAST_ACK", "TCP_TIME_WAIT", "TCP_CLOSED",
     "TCP_STATE_NONE"
@@ -65,13 +66,58 @@ const char* tcp_event_names[] = {
     "TCP_RST_SENT_EVENT", "TCP_RST_RECV_EVENT"
 };
 
+static constexpr uint32_t BOTH_SPLITTERS_YOINKED = (SSNFLAG_ABORT_CLIENT | SSNFLAG_ABORT_SERVER);
+
 TcpStreamTracker::TcpStreamTracker(bool client) :
-    tcp_state(client ? TCP_STATE_NONE : TCP_LISTEN), client_tracker(client),
-    held_packet(null_iterator)
-{ }
+    client_tracker(client), tcp_state(client ? TCP_STATE_NONE : TCP_LISTEN)
+{ 
+    flush_policy = STREAM_FLPOLICY_IGNORE;
+    update_flush_policy(nullptr);
+    if (hpq)
+        held_packet = hpq->end();
+}
 
 TcpStreamTracker::~TcpStreamTracker()
-{ if (splitter != nullptr) splitter->go_away(); }
+{
+    if ( reassembler and (reassembler->get_flush_policy() != STREAM_FLPOLICY_IGNORE) )
+    	delete reassembler;
+
+    if( oaitw_reassembler )
+    {
+        delete oaitw_reassembler;
+        oaitw_reassembler = nullptr;
+    }
+
+    if ( splitter )
+        splitter->go_away();
+}
+
+void TcpStreamTracker::reset()
+{
+    tcp_alerts.clear();
+    seglist.reset();
+    reassembler->reset_paf();
+}
+
+void TcpStreamTracker::clear_tracker(snort::Flow* flow, snort::Packet* p, bool flush_segments, bool restart)
+{
+    if ( flush_segments )
+        reassembler->flush_queued_segments(flow, true, p);
+
+    if ( p )
+        finalize_held_packet(p);
+    else
+        finalize_held_packet(flow);
+
+    seglist.purge_segment_list();
+
+    if ( restart )
+        reassembler->reset_paf();
+    else
+        reassembler->clear_paf();
+
+    set_splitter((StreamSplitter*)nullptr);
+}
 
 TcpStreamTracker::TcpEvent TcpStreamTracker::set_tcp_event(const TcpSegmentDescriptor& tsd)
 {
@@ -126,6 +172,9 @@ TcpStreamTracker::TcpEvent TcpStreamTracker::set_tcp_event(const TcpSegmentDescr
             tcpStats.no_flags_set++;
             tcp_event = TCP_NO_FLAGS_EVENT;
         }
+
+        (client_tracker) ? session->tcp_ssn_stats.client_events.set(tcp_event) :
+            session->tcp_ssn_stats.server_events.set(tcp_event);
     }
     else
     {
@@ -143,7 +192,7 @@ TcpStreamTracker::TcpEvent TcpStreamTracker::set_tcp_event(const TcpSegmentDescr
         else if ( tcph->is_rst() )
         {
             tcp_event = TCP_RST_RECV_EVENT;
-            tcpStats.resets++;
+            tcpStats.rsts++;
         }
         else if ( tcph->is_fin( ) )
         {
@@ -212,7 +261,6 @@ void TcpStreamTracker::cache_mac_address(const TcpSegmentDescriptor& tsd, uint8_
     }
 }
 
-
 void TcpStreamTracker::set_fin_seq_status_seen(const TcpSegmentDescriptor& tsd)
 {
     if ( !fin_seq_set and SEQ_GEQ(tsd.get_end_seq(), r_win_base) )
@@ -220,12 +268,13 @@ void TcpStreamTracker::set_fin_seq_status_seen(const TcpSegmentDescriptor& tsd)
         fin_i_seq = tsd.get_seq();
         fin_final_seq = tsd.get_end_seq();
         fin_seq_set = true;
-        fin_seq_status = TcpStreamTracker::FIN_WITH_SEQ_SEEN;
+        fin_seq_status = FIN_WITH_SEQ_SEEN;
     }
 }
 
-void TcpStreamTracker::init_tcp_state()
+void TcpStreamTracker::init_tcp_state(TcpSession* s)
 {
+    session = s;
     tcp_state = ( client_tracker ) ?
         TcpStreamTracker::TCP_STATE_NONE : TcpStreamTracker::TCP_LISTEN;
 
@@ -239,41 +288,134 @@ void TcpStreamTracker::init_tcp_state()
     mac_addr_valid = false;
     fin_i_seq = 0;
     fin_final_seq = 0;
-    fin_seq_status = TcpStreamTracker::FIN_NOT_SEEN;
+    fin_seq_status = FIN_NOT_SEEN;
     fin_seq_set = false;
     rst_pkt_sent = false;
-    order = 0;
-    held_packet = null_iterator;
+    order = TcpStreamTracker::IN_SEQUENCE;
+    if (hpq)
+        held_packet = hpq->end();
+    else
+        held_packet = {};
+
     flush_policy = STREAM_FLPOLICY_IGNORE;
-    reassembler.reset();
-    splitter_finish_flag = false;
+    update_flush_policy(nullptr);
+
+    seglist.reset();
+    tcp_alerts.clear();
 }
 
-//-------------------------------------------------------------------------
-// flush policy stuff
-//-------------------------------------------------------------------------
-
-void TcpStreamTracker::init_flush_policy()
+void TcpStreamTracker::update_stream_order(const TcpSegmentDescriptor& tsd, bool aligned)
 {
-    if ( !splitter )
-        flush_policy = STREAM_FLPOLICY_IGNORE;
-    else if ( normalizer.is_tcp_ips_enabled() )
-        flush_policy = STREAM_FLPOLICY_ON_DATA;
+    uint32_t seq = tsd.get_seq();
+
+    switch ( order )
+    {
+        case TcpStreamTracker::IN_SEQUENCE:
+            if ( aligned )
+                tsd.set_packet_flags(PKT_STREAM_ORDER_OK);
+            else if ( SEQ_GT(seq, rcv_nxt) )
+            {
+                order = TcpStreamTracker::NONE;
+                hole_left_edge = rcv_nxt;
+                hole_right_edge = seq - 1;
+            }
+            break;
+
+        case TcpStreamTracker::NONE:
+            if ( aligned )
+            {
+                tsd.set_packet_flags(PKT_STREAM_ORDER_OK);
+                if ( SEQ_GT(tsd.get_end_seq(), hole_right_edge) )
+                    order = TcpStreamTracker::OUT_OF_SEQUENCE;
+                else
+                    hole_left_edge = tsd.get_end_seq();
+            }
+            else
+            {
+                if ( SEQ_LEQ(seq, hole_right_edge) )
+                {
+                    if ( SEQ_GT(seq, hole_left_edge) )
+                        hole_right_edge = seq - 1;
+                    else if ( SEQ_GT(tsd.get_end_seq(), hole_left_edge) )
+                    {
+                        hole_left_edge = tsd.get_end_seq();
+                        tsd.set_packet_flags(PKT_STREAM_ORDER_OK);
+                    }
+                }
+                // accounting for overlaps when not aligned
+                if ( SEQ_GT(hole_left_edge, hole_right_edge) )
+                    order = TcpStreamTracker::OUT_OF_SEQUENCE;
+            }
+            break;
+
+        case TcpStreamTracker::OUT_OF_SEQUENCE:
+            tsd.set_packet_flags(PKT_STREAM_ORDER_BAD);
+    }
+}
+
+void TcpStreamTracker::update_flush_policy(StreamSplitter* splitter)
+{
+    if( oaitw_reassembler )
+    {
+        delete oaitw_reassembler;
+        oaitw_reassembler = nullptr;
+    }
+
+   if ( reassembler and flush_policy == reassembler->get_flush_policy() )
+    {
+        reassembler->init(!client_tracker, splitter);
+        return;
+    }
+
+    if ( flush_policy == STREAM_FLPOLICY_IGNORE )
+    {
+        // switching to Ignore flush policy...save pointer to current reassembler to delete later
+        if ( reassembler )
+        {
+            seglist.purge_segment_list();
+            oaitw_reassembler = reassembler;
+        }
+
+        reassembler = TcpReassemblerIgnore::get_instance(!client_tracker);
+    }
+    else if ( flush_policy == STREAM_FLPOLICY_ON_DATA )
+    {
+        // update from IDS -> IPS is not supported
+        assert( !reassembler or reassembler->get_flush_policy() != STREAM_FLPOLICY_ON_ACK );
+
+        reassembler = new TcpReassemblerIps(*this, seglist);
+        reassembler->init(!client_tracker, splitter);
+    }
     else
-        flush_policy = STREAM_FLPOLICY_ON_ACK;
+    {
+        // update from IPS -> IDS is not supported
+        assert( !reassembler or reassembler->get_flush_policy() != STREAM_FLPOLICY_ON_DATA );
+
+        reassembler = new TcpReassemblerIds(*this, seglist);
+        reassembler->init(!client_tracker, splitter);
+    }
 }
 
 void TcpStreamTracker::set_splitter(StreamSplitter* ss)
 {
     if ( splitter )
+    {
+        reassembler->release_splitter();
         splitter->go_away();
+    }
 
     splitter = ss;
-
-    if ( !splitter )
-        flush_policy = STREAM_FLPOLICY_IGNORE;
+    if ( ss )
+    {
+        if ( normalizer.is_tcp_ips_enabled() )
+            flush_policy = STREAM_FLPOLICY_ON_DATA;
+        else
+            flush_policy = STREAM_FLPOLICY_ON_ACK;
+    }
     else
-        reassembler.setup_paf();
+        flush_policy = STREAM_FLPOLICY_IGNORE;
+
+    update_flush_policy(ss);
 }
 
 void TcpStreamTracker::set_splitter(const Flow* flow)
@@ -284,29 +426,60 @@ void TcpStreamTracker::set_splitter(const Flow* flow)
         ins = flow->clouseau;
 
     if ( ins )
-        set_splitter(ins->get_splitter(!client_tracker) );
+        set_splitter(ins->get_splitter(!client_tracker));
     else
-        set_splitter(new AtomSplitter(!client_tracker) );
+        set_splitter(new AtomSplitter(!client_tracker));
 }
 
-bool TcpStreamTracker::splitter_finish(snort::Flow* flow)
+static inline bool both_splitters_aborted(Flow* flow)
 {
-    if (!splitter)
-        return true;
+    return (flow->get_session_flags() & BOTH_SPLITTERS_YOINKED) == BOTH_SPLITTERS_YOINKED;
+}
 
-    if (!splitter_finish_flag)
+void TcpStreamTracker::fallback()
+{
+#ifndef NDEBUG
+    assert(splitter);
+
+    // FIXIT-L: consolidate these 3
+    //bool to_server = splitter->to_server();
+    //assert(server_side == to_server && server_side == !tracker.client_tracker);
+#endif
+
+    if (PacketTracer::is_active())
+        PacketTracer::log("stream_tcp: %s tracker fallback to the Atom splitter.\n",
+            client_tracker ? "client" : "server");
+
+    set_splitter(new AtomSplitter(!client_tracker));
+    tcpStats.partial_fallbacks++;
+
+    Flow* flow = session->flow;
+    if ( !client_tracker )
+        flow->set_session_flags(SSNFLAG_ABORT_SERVER);
+    else
+        flow->set_session_flags(SSNFLAG_ABORT_CLIENT);
+
+    if ( flow->gadget and both_splitters_aborted(flow) )
     {
-        splitter_finish_flag = true;
-        return splitter->finish(flow);
+        flow->clear_gadget();
+
+        if (flow->clouseau)
+            flow->clear_clouseau();
+
+        tcpStats.inspector_fallbacks++;
     }
-    // there shouldn't be any un-flushed data beyond this point,
-    // returning false here, discards it
-    return false;
+}
+
+void TcpStreamTracker::disable_reassembly(Flow* f)
+{
+    set_splitter((StreamSplitter*)nullptr);
+    seglist.purge_segment_list();
+    reassembler->reset_paf();
+    finalize_held_packet(f);
 }
 
 void TcpStreamTracker::init_on_syn_sent(TcpSegmentDescriptor& tsd)
 {
-    tsd.get_flow()->set_session_flags(SSNFLAG_SEEN_CLIENT);
     if ( tsd.get_tcph()->are_flags_set(TH_CWR | TH_ECE) )
         tsd.get_flow()->set_session_flags(SSNFLAG_ECN_CLIENT_QUERY);
 
@@ -328,13 +501,13 @@ void TcpStreamTracker::init_on_syn_sent(TcpSegmentDescriptor& tsd)
     tcpStats.sessions_on_syn++;
 }
 
-void TcpStreamTracker::init_on_syn_recv(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::init_on_syn_recv(const TcpSegmentDescriptor& tsd)
 {
     irs = tsd.get_seq();
 
     rcv_nxt = tsd.get_seq() + 1;
     r_win_base = tsd.get_seq() + 1;
-    reassembler.set_seglist_base_seq(tsd.get_seq() + 1);
+    seglist.set_seglist_base_seq(tsd.get_seq() + 1);
 
     cache_mac_address(tsd, FROM_CLIENT);
     tcp_state = TcpStreamTracker::TCP_SYN_RECV;
@@ -342,7 +515,6 @@ void TcpStreamTracker::init_on_syn_recv(TcpSegmentDescriptor& tsd)
 
 void TcpStreamTracker::init_on_synack_sent(TcpSegmentDescriptor& tsd)
 {
-    tsd.get_flow()->set_session_flags(SSNFLAG_SEEN_SERVER);
     if (tsd.get_tcph()->are_flags_set(TH_CWR | TH_ECE))
         tsd.get_flow()->set_session_flags(SSNFLAG_ECN_SERVER_REPLY);
 
@@ -354,7 +526,7 @@ void TcpStreamTracker::init_on_synack_sent(TcpSegmentDescriptor& tsd)
 
     r_win_base = tsd.get_ack();
     rcv_nxt = tsd.get_ack();
-    reassembler.set_seglist_base_seq(tsd.get_ack() );
+    seglist.set_seglist_base_seq(tsd.get_ack() );
 
     ts_last_packet = tsd.get_packet_timestamp();
     tf_flags |= normalizer.get_tcp_timestamp(tsd, false);
@@ -369,7 +541,7 @@ void TcpStreamTracker::init_on_synack_sent(TcpSegmentDescriptor& tsd)
     tcpStats.sessions_on_syn_ack++;
 }
 
-void TcpStreamTracker::init_on_synack_recv(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::init_on_synack_recv(const TcpSegmentDescriptor& tsd)
 {
     iss = tsd.get_ack() - 1;
     irs = tsd.get_seq();
@@ -378,7 +550,7 @@ void TcpStreamTracker::init_on_synack_recv(TcpSegmentDescriptor& tsd)
 
     rcv_nxt = tsd.get_seq() + 1;
     r_win_base = tsd.get_seq() + 1;
-    reassembler.set_seglist_base_seq(tsd.get_seq() + 1);
+    seglist.set_seglist_base_seq(tsd.get_seq() + 1);
 
     cache_mac_address(tsd, FROM_SERVER);
     if ( TcpStreamTracker::TCP_SYN_SENT == tcp_state )
@@ -389,13 +561,6 @@ void TcpStreamTracker::init_on_synack_recv(TcpSegmentDescriptor& tsd)
 
 void TcpStreamTracker::init_on_data_seg_sent(TcpSegmentDescriptor& tsd)
 {
-    Flow* flow = tsd.get_flow();
-
-    if ( flow->ssn_state.direction == FROM_CLIENT )
-        flow->set_session_flags(SSNFLAG_SEEN_CLIENT);
-    else
-        flow->set_session_flags(SSNFLAG_SEEN_SERVER);
-
     iss = tsd.get_seq() - 1;
     irs = tsd.get_ack() - 1;
     snd_una = tsd.get_seq();
@@ -404,8 +569,7 @@ void TcpStreamTracker::init_on_data_seg_sent(TcpSegmentDescriptor& tsd)
 
     r_win_base = tsd.get_ack();
     rcv_nxt = tsd.get_ack();
-    reassembler.set_seglist_base_seq(tsd.get_ack());
-    reinit_seg_base = true;
+    seglist.set_seglist_base_seq(tsd.get_ack());
 
     ts_last_packet = tsd.get_packet_timestamp();
     tf_flags |= normalizer.get_tcp_timestamp(tsd, false);
@@ -415,13 +579,10 @@ void TcpStreamTracker::init_on_data_seg_sent(TcpSegmentDescriptor& tsd)
     tf_flags |= tsd.init_wscale(&wscale);
 
     cache_mac_address(tsd, tsd.get_direction() );
-    if ( TcpStreamTracker::TCP_LISTEN == tcp_state || TcpStreamTracker::TCP_STATE_NONE == tcp_state)
-        tcp_state = TcpStreamTracker::TCP_MID_STREAM_SENT;
-    else
-        tcp_state = TcpStreamTracker::TCP_ESTABLISHED;
+    tcp_state = TcpStreamTracker::TCP_MID_STREAM_SENT;
 }
 
-void TcpStreamTracker::init_on_data_seg_recv(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::init_on_data_seg_recv(const TcpSegmentDescriptor& tsd)
 {
     iss = tsd.get_ack() - 1;
     irs = tsd.get_seq() - 1;
@@ -431,14 +592,11 @@ void TcpStreamTracker::init_on_data_seg_recv(TcpSegmentDescriptor& tsd)
 
     rcv_nxt = tsd.get_seq();
     r_win_base = tsd.get_seq();
-    reassembler.set_seglist_base_seq(tsd.get_seq());
+    seglist.set_seglist_base_seq(tsd.get_seq());
 
     cache_mac_address(tsd, tsd.get_direction() );
-    if ( TcpStreamTracker::TCP_LISTEN == tcp_state || TcpStreamTracker::TCP_STATE_NONE == tcp_state )
-        tcp_state = TcpStreamTracker::TCP_MID_STREAM_RECV;
-    else
-        tcp_state = TcpStreamTracker::TCP_ESTABLISHED;
     tcpStats.sessions_on_data++;
+    tcp_state = TcpStreamTracker::TCP_MID_STREAM_RECV;
 }
 
 void TcpStreamTracker::finish_server_init(TcpSegmentDescriptor& tsd)
@@ -462,26 +620,26 @@ void TcpStreamTracker::finish_server_init(TcpSegmentDescriptor& tsd)
     tf_flags |= ( tsd.init_mss(&mss) | tsd.init_wscale(&wscale) );
 }
 
-void TcpStreamTracker::finish_client_init(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::finish_client_init(const TcpSegmentDescriptor& tsd)
 {
     Flow* flow = tsd.get_flow();
     rcv_nxt = tsd.get_end_seq();
 
-    if ( reassembler.data_was_queued() )
+    if ( seglist.data_was_queued() )
         return;  // we already have state, don't mess it up
 
-    if ( !( flow->session_state & STREAM_STATE_MIDSTREAM ) )
+    if ( !Stream::is_midstream(flow) )
     {
         if ( tsd.get_tcph()->is_syn() )
-            reassembler.set_seglist_base_seq(tsd.get_seq() + 1);
+            seglist.set_seglist_base_seq(tsd.get_seq() + 1);
         else
-            reassembler.set_seglist_base_seq(tsd.get_seq());
+            seglist.set_seglist_base_seq(tsd.get_seq());
 
         r_win_base = tsd.get_end_seq();
     }
     else
     {
-        reassembler.set_seglist_base_seq(tsd.get_seq() );
+        seglist.set_seglist_base_seq(tsd.get_seq());
         r_win_base = tsd.get_seq();
     }
 }
@@ -491,21 +649,29 @@ void TcpStreamTracker::update_tracker_ack_recv(TcpSegmentDescriptor& tsd)
     if ( SEQ_GT(tsd.get_ack(), snd_una) )
     {
         snd_una = tsd.get_ack();
-        if ( snd_nxt < snd_una )
+        if ( SEQ_LT(snd_nxt, snd_una) )
             snd_nxt = snd_una;
+    }
+    if ( !tsd.get_len() and SEQ_LT(tsd.get_seq(), r_win_base) )
+    {
+        if ( snd_wnd == 0 )
+            tcpStats.zero_win_probes++;
+        else if ( (r_win_base - tsd.get_seq()) == MAX_KEEP_ALIVE_PROBE_LEN
+            and !(tsd.get_tcph()->th_flags & (TH_SYN|TH_FIN|TH_RST)) )
+            tcpStats.keep_alive_probes++;
     }
 }
 
 // In no-ack policy, data is implicitly acked immediately.
-void TcpStreamTracker::update_tracker_no_ack_recv(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::update_tracker_no_ack_recv(const TcpSegmentDescriptor& tsd)
 {
     snd_una = snd_nxt = tsd.get_end_seq();
 }
 
-void TcpStreamTracker::update_tracker_no_ack_sent(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::update_tracker_no_ack_sent(const TcpSegmentDescriptor& tsd)
 {
     r_win_base = tsd.get_end_seq();
-    reassembler.flush_on_ack_policy(tsd.get_pkt());
+    reassembler->eval_flush_policy_on_ack(tsd.get_pkt());
 }
 
 void TcpStreamTracker::update_tracker_ack_sent(TcpSegmentDescriptor& tsd)
@@ -521,13 +687,17 @@ void TcpStreamTracker::update_tracker_ack_sent(TcpSegmentDescriptor& tsd)
         snd_wnd = tsd.get_wnd();
     }
 
-    if ( ( fin_seq_status == TcpStreamTracker::FIN_WITH_SEQ_SEEN )
+    if ( flush_policy == STREAM_FLPOLICY_IGNORE
+        and SEQ_GT(tsd.get_ack(), rcv_nxt) )
+        rcv_nxt = tsd.get_ack();
+
+    if ( ( fin_seq_status == FIN_WITH_SEQ_SEEN )
         && SEQ_GEQ(tsd.get_ack(), fin_final_seq + 1) && !(tsd.is_meta_ack_packet()) )
     {
-        fin_seq_status = TcpStreamTracker::FIN_WITH_SEQ_ACKED;
+        fin_seq_status = FIN_WITH_SEQ_ACKED;
     }
 
-    reassembler.flush_on_ack_policy(tsd.get_pkt());
+    reassembler->eval_flush_policy_on_ack(tsd.get_pkt());
 }
 
 bool TcpStreamTracker::update_on_3whs_ack(TcpSegmentDescriptor& tsd)
@@ -549,26 +719,64 @@ bool TcpStreamTracker::update_on_3whs_ack(TcpSegmentDescriptor& tsd)
     return good_ack;
 }
 
-bool TcpStreamTracker::update_on_rst_recv(TcpSegmentDescriptor& tsd)
+void TcpStreamTracker::update_on_bad_rst(TcpSegmentDescriptor& tsd)
 {
-    normalizer.trim_rst_payload(tsd);
-    bool good_rst = normalizer.validate_rst(tsd);
-    if ( good_rst )
-    {
-        Flow* flow = tsd.get_flow();
+    session->tel.set_tcp_event(EVENT_BAD_RST);
+    normalizer.packet_dropper(tsd, NORM_TCP_BLOCK);
+    session->set_pkt_action_flag(ACTION_BAD_PKT);
+}
 
-        flow->set_session_flags(SSNFLAG_RESET);
-        if ( normalizer.is_tcp_ips_enabled() )
-            tcp_state = TcpStreamTracker::TCP_CLOSED;
+TcpNormalizer::RstStatus TcpStreamTracker::is_rst_valid_syn_sent(TcpSegmentDescriptor& tsd)
+{
+    // ack number must ack syn seq
+   TcpNormalizer::RstStatus rst_status = SEQ_EQ(tsd.get_ack(), snd_nxt) ?
+        TcpNormalizer::RST_OK : TcpNormalizer::RST_BAD_ACK;
+    if ( rst_status == TcpNormalizer::RST_OK )
+    {
+        if ( PacketTracer::is_active() )
+            PacketTracer::log("stream_tcp: RST is valid in SYN-SENT state, ack %u == snd_nxt %u.\n",
+                tsd.get_ack(), snd_nxt);
+                
+         tcpStats.rsts_ack_ok++;
     }
     else
     {
-        session->tel.set_tcp_event(EVENT_BAD_RST);
-        normalizer.packet_dropper(tsd, NORM_TCP_BLOCK);
-        session->set_pkt_action_flag(ACTION_BAD_PKT);
+        if ( PacketTracer::is_active() )
+            PacketTracer::log("stream_tcp: RST is NOT valid in SYN-SENT state, ack %u != snd_nxt %u.\n",
+                tsd.get_ack(), snd_nxt);
+        tcpStats.rsts_ack_bad++;
+        update_on_bad_rst(tsd);
+    }
+    
+    return rst_status;
+}
+
+TcpNormalizer::RstStatus TcpStreamTracker::handle_rst_packet(TcpSegmentDescriptor& tsd, bool flush,
+     TcpStreamTracker::TcpState next_state)
+{
+    // seq number of RST must be in receiver's window
+    TcpNormalizer::RstStatus rst_status = normalizer.validate_rst(tsd);
+    switch ( rst_status )
+    {
+    case TcpNormalizer::RST_OK:
+        session->update_session_on_rst(tsd, flush, next_state);
+        break;
+
+    case TcpNormalizer::RST_IN_WINDOW:
+        // per RFC 5961, RSTs in window but not exact match do not cause the
+        // connection to be closed immediately.  Trim the payload but otherwise
+        // ignore the RST and let the packet be sent.
+        normalizer.trim_rst_payload(tsd);
+        break;
+            
+    case TcpNormalizer::RST_BAD_ACK:
+    case TcpNormalizer::RST_BAD_SEQ:
+    default:
+        update_on_bad_rst(tsd);
+        break;
     }
 
-    return good_rst;
+    return rst_status;
 }
 
 void TcpStreamTracker::update_on_rst_sent()
@@ -606,9 +814,9 @@ bool TcpStreamTracker::update_on_fin_sent(TcpSegmentDescriptor& tsd)
     return true;
 }
 
-bool TcpStreamTracker::is_segment_seq_valid(TcpSegmentDescriptor& tsd)
+ValidSeqStatus TcpStreamTracker::is_segment_seq_valid(TcpSegmentDescriptor& tsd)
 {
-    bool valid_seq = true;
+    ValidSeqStatus valid_seq = ValidSeqStatus::VALID;
 
     int right_ok;
     uint32_t left_seq;
@@ -628,19 +836,25 @@ bool TcpStreamTracker::is_segment_seq_valid(TcpSegmentDescriptor& tsd)
         uint32_t win = normalizer.get_stream_window(tsd);
 
         if ( SEQ_LEQ(tsd.get_seq(), r_win_base + win) )
-            return true;
+            return ValidSeqStatus::VALID;
         else
-            valid_seq = false;
+            valid_seq = ValidSeqStatus::RIGHT_INVALID;
     }
     else
-        valid_seq = false;
+        valid_seq = ValidSeqStatus::LEFT_INVALID;
 
     return valid_seq;
 }
 
+bool TcpStreamTracker::is_holding_packet() const
+{
+    assert(hpq);
+    return held_packet != hpq->end();
+}
+
 bool TcpStreamTracker::set_held_packet(Packet* p)
 {
-    if ( held_packet != null_iterator )
+    if ( is_holding_packet() )
         return false;
 
     held_packet = hpq->append(p->daq_msg, p->ptrs.tcph->seq(), *this);
@@ -653,23 +867,56 @@ bool TcpStreamTracker::set_held_packet(Packet* p)
     return true;
 }
 
+int32_t TcpStreamTracker::kickstart_asymmetric_flow(const TcpSegmentDescriptor& tsd, uint32_t max_queued_bytes)
+{
+    seglist.skip_holes();
+
+    if ( reassembler->is_splitter_paf() )
+        fallback();
+    else
+        reassembler->reset_paf();
+
+    reassembler->eval_asymmetric_flush(tsd.get_pkt());
+
+    int32_t space_left = max_queued_bytes - seglist.get_seg_bytes_total();
+
+    if ( get_tcp_state() == TcpStreamTracker::TCP_MID_STREAM_RECV )
+    {
+        set_tcp_state(TcpStreamTracker::TCP_ESTABLISHED);
+        if (PacketTracer::is_active())
+            PacketTracer::log("stream_tcp: Kickstart of midstream asymmetric flow! Seglist queue space: %u\n",
+                space_left );
+    }
+    else
+    {
+        if (PacketTracer::is_active())
+            PacketTracer::log("stream_tcp: Kickstart of asymmetric flow! Seglist queue space: %u\n",
+                space_left );
+    }
+
+    return space_left;
+}
+
 void TcpStreamTracker::perform_fin_recv_flush(TcpSegmentDescriptor& tsd)
 {
     if ( tsd.is_data_segment() )
         session->handle_data_segment(tsd);
 
+    Packet* p = tsd.get_pkt();
     if ( flush_policy == STREAM_FLPOLICY_ON_DATA and SEQ_EQ(tsd.get_end_seq(), rcv_nxt)
-         and !tsd.get_flow()->searching_for_service() )
-        reassembler.finish_and_final_flush(tsd.get_flow(), true, tsd.get_pkt());
+         and !p->flow->searching_for_service() )
+        reassembler->finish_and_final_flush(p->flow, true, p);
+    else if ( !p->flow->two_way_traffic() )
+        reassembler->eval_asymmetric_flush(p);
 }
 
 uint32_t TcpStreamTracker::perform_partial_flush()
 {
     uint32_t flushed = 0;
-    if ( held_packet != null_iterator )
+    if ( is_holding_packet() )
     {
         Packet* p;
-        flushed = reassembler.perform_partial_flush(session->flow, p);
+        flushed = reassembler->perform_partial_flush(session->flow, p);
 
         // If the held_packet hasn't been released by perform_partial_flush(),
         // call finalize directly.
@@ -688,7 +935,10 @@ uint32_t TcpStreamTracker::perform_partial_flush()
 
 bool TcpStreamTracker::is_retransmit_of_held_packet(Packet* cp)
 {
-    if ( (held_packet == null_iterator) or ( cp->daq_msg == held_packet->get_daq_msg() ) )
+    if ( !is_holding_packet() )
+        return false;
+
+    if ( cp->daq_msg == held_packet->get_daq_msg() )
         return false;
 
     uint32_t next_send_seq = cp->ptrs.tcph->seq() + (uint32_t)cp->dsize;
@@ -703,7 +953,7 @@ bool TcpStreamTracker::is_retransmit_of_held_packet(Packet* cp)
 
 void TcpStreamTracker::finalize_held_packet(Packet* cp)
 {
-    if ( held_packet != null_iterator )
+    if ( is_holding_packet() )
     {
         DAQ_Msg_h msg = held_packet->get_daq_msg();
 
@@ -726,12 +976,12 @@ void TcpStreamTracker::finalize_held_packet(Packet* cp)
                 tcpStats.held_packets_passed++;
             }
 
-            TcpStreamSession* tcp_session = (TcpStreamSession*)cp->flow->session;
+            TcpSession* tcp_session = (TcpSession*)cp->flow->session;
             tcp_session->held_packet_dir = SSN_DIR_NONE;
         }
 
         hpq->erase(held_packet);
-        held_packet = null_iterator;
+        held_packet = hpq->end();
         tcpStats.current_packets_held--;
     }
 
@@ -741,7 +991,7 @@ void TcpStreamTracker::finalize_held_packet(Packet* cp)
 
 void TcpStreamTracker::finalize_held_packet(Flow* flow)
 {
-    if ( held_packet != null_iterator )
+    if ( is_holding_packet() )
     {
         DAQ_Msg_h msg = held_packet->get_daq_msg();
 
@@ -754,14 +1004,14 @@ void TcpStreamTracker::finalize_held_packet(Flow* flow)
         }
         else
         {
-            TcpStreamSession* tcp_session = (TcpStreamSession*)flow->session;
+            TcpSession* tcp_session = (TcpSession*)flow->session;
             tcp_session->held_packet_dir = SSN_DIR_NONE;
             Analyzer::get_local_analyzer()->finalize_daq_message(msg, DAQ_VERDICT_PASS);
             tcpStats.held_packets_passed++;
         }
 
         hpq->erase(held_packet);
-        held_packet = null_iterator;
+        held_packet = hpq->end();
         tcpStats.current_packets_held--;
     }
 }
@@ -790,6 +1040,8 @@ void TcpStreamTracker::thread_init()
 {
     assert(!hpq);
     hpq = new HeldPacketQueue();
+
+    TcpReassembler::tinit();
 }
 
 void TcpStreamTracker::thread_term()
@@ -797,4 +1049,6 @@ void TcpStreamTracker::thread_term()
     assert(hpq->empty());
     delete hpq;
     hpq = nullptr;
+
+    TcpReassembler::tterm();
 }

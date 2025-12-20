@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -35,6 +35,7 @@
 #define FTP_ENCRYPTED                    7
 #define FTP_BOUNCE                       8
 #define FTP_EVASIVE_TELNET_CMD           9
+#define FTP_ABORTED_SESSION              10
 
 namespace snort
 {
@@ -74,11 +75,12 @@ public:
     { return true; }
 
 private:
-    FTP_CLIENT_PROTO_CONF* conf;
+    FTP_CLIENT_PROTO_CONF* conf = nullptr;
     std::vector<BounceTo*> bounce_to;
 
     std::string address;
-    Port port, last_port;
+    Port port = 0;
+    Port last_port = 0;
 };
 
 //-------------------------------------------------------------------------
@@ -140,11 +142,11 @@ private:
     void add_commands(snort::Value&, uint32_t flags, int num = 0);
 
 private:
-    FTP_SERVER_PROTO_CONF* conf;
+    FTP_SERVER_PROTO_CONF* conf = nullptr;
     std::vector<FtpCmd*> cmds;
     std::string names;
     std::string format;
-    int number;
+    int number = 0;
 };
 
 #endif

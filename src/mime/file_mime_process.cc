@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2012-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -77,6 +77,11 @@ static THREAD_LOCAL MIMESearch* mime_current_search = nullptr;
 SearchTool* mime_hdr_search_mpse = nullptr;
 MIMESearch mime_hdr_search[HDR_LAST];
 
+static bool is_wsp(const uint8_t* c)
+{
+    return (*c == ' ' or *c == '\t');
+}
+
 static bool get_mime_eol(const uint8_t* ptr, const uint8_t* end,
     const uint8_t** eol, const uint8_t** eolm)
 {
@@ -92,6 +97,12 @@ static bool get_mime_eol(const uint8_t* ptr, const uint8_t* end,
     }
 
     tmp_eol = (const uint8_t*)memchr(ptr, '\n', end - ptr);
+    while (tmp_eol and tmp_eol < end - 1 and is_wsp(tmp_eol + 1))
+    {
+        const size_t search_size = end - tmp_eol - 1;
+        tmp_eol = (const uint8_t*)memchr(tmp_eol + 1, '\n', search_size);
+    }
+
     if (tmp_eol == nullptr)
     {
         *eol = *eolm = end;
@@ -233,13 +244,11 @@ const uint8_t* MimeSession::process_mime_header(Packet* p, const uint8_t* ptr,
     if (!cont)
     {
         data_state = STATE_DATA_BODY;
+        delete[] partial_data;
+        partial_data = nullptr;
+        partial_data_len = 0;
     }
     return ptr;
-}
-
-static bool is_wsp(const uint8_t* c)
-{
-    return (*c == ' ' or *c == '\t');
 }
 
 bool MimeSession::process_header_line(const uint8_t*& ptr, const uint8_t* eol, const uint8_t* eolm,
@@ -248,8 +257,7 @@ bool MimeSession::process_header_line(const uint8_t*& ptr, const uint8_t* eol, c
     const uint8_t* colon;
     const uint8_t* header_value_ptr = nullptr;
     int max_header_name_len = 0;
-    
-    int header_found;
+
     /* got a line with only end of line marker should signify end of header */
     if (eolm == ptr)
     {
@@ -287,7 +295,7 @@ bool MimeSession::process_header_line(const uint8_t*& ptr, const uint8_t* eol, c
 
             colon++;
         }
-        
+
         if (colon + 1 < eolm)
             header_value_ptr = colon + 1;
 
@@ -312,7 +320,7 @@ bool MimeSession::process_header_line(const uint8_t*& ptr, const uint8_t* eol, c
         if (tolower((int)*ptr) == 'c')
         {
             mime_current_search = &mime_hdr_search[0];
-            header_found = mime_hdr_search_mpse->find(
+            int header_found = mime_hdr_search_mpse->find(
                 (const char*)ptr, eolm - ptr, search_str_found, true);
 
             /* Headers must start at beginning of line */
@@ -365,14 +373,24 @@ bool MimeSession::process_header_line(const uint8_t*& ptr, const uint8_t* eol, c
 
     // Now handle the header value
     const uint32_t header_value_len = eolm - header_value_ptr;
+    ptr = eol;
 
+    if (!header_value_ptr)
+    {
+        // FIXIT-L: either no data in header value OR this is folding split across PDU - second case should be implemented later on
+        return true;
+    }
+   
     if (state_flags & MIME_FLAG_IN_CONTENT_TYPE)
     {
         if (data_state == STATE_MIME_HEADER)
         {
             setup_attachment_processing();
         }
-        // We don't need the value, so it doesn't matter if we're folding
+
+        int len = extract_content_type((const char*&)header_value_ptr, header_value_len);
+        if (len > 0)
+            content_type.assign((const char*)header_value_ptr, len);
         state_flags &= ~MIME_FLAG_IN_CONTENT_TYPE;
     }
     else if (state_flags & MIME_FLAG_IN_CONT_TRANS_ENC)
@@ -400,7 +418,6 @@ bool MimeSession::process_header_line(const uint8_t*& ptr, const uint8_t* eol, c
         }
     }
 
-    ptr = eol;
     return true;
 }
 
@@ -437,42 +454,48 @@ static const uint8_t* GetDataEnd(const uint8_t* data_start,
     return data_end_marker;
 }
 
-/*
- * Handle DATA_BODY state
- * @param   packet standard Packet structure
- * @param   i index into p->payload buffer to start looking at data
- * @return  i index into p->payload where we stopped looking at data
- */
 const uint8_t* MimeSession::process_mime_body(const uint8_t* ptr,
-    const uint8_t* data_end, bool is_body_end)
+    const uint8_t* data_end, FilePosition position)
 {
-    if (state_flags & MIME_FLAG_FILE_ATTACH)
+    auto data_size = data_end - ptr;
+
+    if (partial_data)
     {
-        const uint8_t* attach_start = ptr;
-        const uint8_t* attach_end;
+        delete[] rebuilt_data;
+        rebuilt_data = new uint8_t[partial_data_len + data_size];
+        memcpy(rebuilt_data, partial_data, partial_data_len);
+        memcpy(rebuilt_data + partial_data_len, ptr, data_size);
 
-        if (is_body_end )
-        {
-            attach_end = GetDataEnd(ptr, data_end);
-        }
-        else
-        {
-            attach_end = data_end;
-        }
+        ptr = rebuilt_data;
+        data_size = partial_data_len + data_size;
 
-        if (( attach_start < attach_end ) && decode_state)
-        {
-            decode_state->finalize_decoder(mime_stats);
-            if (decode_state->decode_data(attach_start, attach_end) == DECODE_FAIL )
-            {
-                decode_alert();
-            }
-        }
+        delete[] partial_data;
+        partial_data = nullptr;
+        partial_data_len = 0;
     }
 
-    if (is_body_end)
+    assert(isFileEnd(position) or mime_boundary.boundary_search_len <= data_size);
+
+    const uint8_t* attach_end = isFileEnd(position)
+        ? GetDataEnd(ptr, ptr + data_size) : ptr + data_size - mime_boundary.boundary_search_len;
+
+    if (!isFileEnd(position)
+        && mime_boundary.boundary_search_len && mime_boundary.boundary_state != MIME_PAF_BOUNDARY_UNKNOWN)
     {
-        data_state = STATE_MIME_HEADER;
+        delete[] partial_data;
+        partial_data_len = mime_boundary.boundary_search_len;
+        partial_data = new uint8_t[partial_data_len];
+        memcpy(partial_data, attach_end, partial_data_len);
+
+        assert(ptr <= attach_end);
+        assert(ptr + data_size == attach_end + partial_data_len);
+    }
+
+    if (ptr < attach_end && decode_state)
+    {
+        decode_state->finalize_decoder(mime_stats);
+        if (decode_state->decode_data(ptr, attach_end) == DECODE_FAIL)
+            decode_alert();
     }
 
     return data_end;
@@ -490,7 +513,8 @@ void MimeSession::reset_mime_state()
 }
 
 const uint8_t* MimeSession::process_mime_data_paf(
-    Packet* p, const uint8_t* start, const uint8_t* end, bool upload, FilePosition position)
+    Packet* p, const uint8_t* start, const uint8_t* end, bool upload, FilePosition position,
+    AttachmentBuffer* attachment)
 {
     Flow* flow = p->flow;
     bool done_data = is_end_of_data(flow);
@@ -556,11 +580,17 @@ const uint8_t* MimeSession::process_mime_data_paf(
         case STATE_MIME_HEADER:
             start = process_mime_header(p, start, end);
             break;
-        case STATE_DATA_BODY:
-            start = process_mime_body(start, end, isFileEnd(position) );
 
-            if (state_flags & MIME_FLAG_FILE_ATTACH)
+        case STATE_DATA_BODY:
+            if (isFileEnd(position))
+                data_state = STATE_MIME_HEADER;
+
+            if (!(state_flags & MIME_FLAG_FILE_ATTACH))
+                start = end;
+            else
             {
+                start = process_mime_body(start, end, position);
+
                 const DecodeConfig* conf = decode_conf;
                 const uint8_t* buffer = nullptr;
                 uint32_t buf_size = 0;
@@ -574,11 +604,10 @@ const uint8_t* MimeSession::process_mime_data_paf(
 
                     detection_size = (uint32_t)decode_state->get_detection_depth();
 
-                    DecodeResult result = decode_state->decompress_data(
-                        buffer, detection_size, decomp_buffer, decomp_buf_size
-                        );
+                    DecodeResult result =
+                        decode_state->decompress_data(buffer, detection_size, decomp_buffer, decomp_buf_size);
 
-                    if ( result != DECODE_SUCCESS )
+                    if (result != DECODE_SUCCESS)
                         decompress_alert();
 
                     if (session_base_file_id)
@@ -586,9 +615,19 @@ const uint8_t* MimeSession::process_mime_data_paf(
                     else
                         set_file_data(decomp_buffer, decomp_buf_size, file_counter);
 
-                    attachment.data = decomp_buffer;
-                    attachment.length = decomp_buf_size;
-                    attachment.finished = isFileEnd(position);
+                    if (attachment)
+                    {
+                        attachment->data = decomp_buffer;
+                        attachment->length = decomp_buf_size;
+                        attachment->finished = isFileEnd(position);
+
+                        attachment->started = isFileStart(position);
+                        if (attachment->started)
+                        {
+                            attachment->filename = filename;
+                            attachment->content_type = content_type;
+                        }
+                    }
                 }
 
                 // Process file type/file signature
@@ -639,9 +678,15 @@ void MimeSession::reset_part_state()
 {
     state_flags = 0;
     filename_state = CONT_DISP_FILENAME_PARAM_NAME;
+
     delete[] partial_header;
     partial_header = nullptr;
     partial_header_len = 0;
+
+    delete[] partial_data;
+    partial_data = nullptr;
+    partial_data_len = 0;
+
     if (decode_state)
     {
         decode_state->clear_decode_state();
@@ -650,6 +695,7 @@ void MimeSession::reset_part_state()
 
     // Clear MIME's file data to prepare for next file
     filename.clear();
+    content_type.clear();
     file_counter++;
     file_offset = 0;
     current_file_cache_file_id = 0;
@@ -660,21 +706,20 @@ void MimeSession::reset_part_state()
 // Main function for mime processing
 // This should be called when mime data is available
 const uint8_t* MimeSession::process_mime_data(Packet* p, const uint8_t* start,
-    int data_size, bool upload, FilePosition position)
+    int data_size, bool upload, FilePosition position, AttachmentBuffer* attachment)
 {
     const uint8_t* attach_start = start;
     const uint8_t* attach_end;
 
     const uint8_t* data_end_marker = start + data_size;
 
-    attachment.data = nullptr;
-    attachment.length = 0;
-    attachment.finished = true;
+    if (attachment)
+        attachment->clear();
 
     if (position != SNORT_FILE_POSITION_UNKNOWN)
     {
         process_mime_data_paf(p, attach_start, data_end_marker,
-            upload, position);
+            upload, position, attachment);
         return data_end_marker;
     }
 
@@ -688,9 +733,8 @@ const uint8_t* MimeSession::process_mime_data(Packet* p, const uint8_t* start,
             attach_end = start;
             finalFilePosition(&position);
             process_mime_data_paf(p, attach_start, attach_end,
-                upload, position);
+                upload, position, attachment);
             data_state = STATE_MIME_HEADER;
-            position = SNORT_FILE_START;
             return attach_end;
         }
 
@@ -701,7 +745,7 @@ const uint8_t* MimeSession::process_mime_data(Packet* p, const uint8_t* start,
     {
         updateFilePosition(&position, file_offset);
         process_mime_data_paf(p, attach_start, data_end_marker,
-            upload, position);
+            upload, position, attachment);
     }
 
     return data_end_marker;
@@ -814,6 +858,24 @@ int MimeSession::extract_file_name(const char*& start, int length)
     return -1;
 }
 
+int MimeSession::extract_content_type(const char*& start, uint32_t length)
+{
+    assert(start);
+
+    const char* tmp = start;
+    const char* end = start + length;
+
+    while (tmp < end and isspace(*tmp))
+        tmp++;
+    start = tmp;
+
+    while (tmp < end and *tmp != ';' and !isspace(*tmp))
+        tmp++;
+    end = tmp;
+
+    return (end - start);
+}
+
 /*
  * This is the initialization function for mime processing.
  * This should be called when snort initializes
@@ -848,7 +910,7 @@ MimeSession::MimeSession(Packet* p, const DecodeConfig* dconf, MailLogConfig* lc
     uri(uri),
     uri_length(uri_length)
 {
-    p->flow->stash->store(STASH_EXTRADATA_MIME, log_state);
+    p->flow->set_attr(STASH_EXTRADATA_MIME, log_state);
     reset_mime_paf_state(&mime_boundary);
 }
 
@@ -856,6 +918,8 @@ MimeSession::~MimeSession()
 {
     delete decode_state;
     delete[] partial_header;
+    delete[] partial_data;
+    delete[] rebuilt_data;
 }
 
 // File verdicts get cached with key (file_id, sip, dip). File_id is hash of filename if available.
@@ -898,12 +962,14 @@ void MimeSession::mime_file_process(Packet* p, const uint8_t* data, int data_siz
         {
             const FileDirection dir = upload ? FILE_UPLOAD : FILE_DOWNLOAD;
             continue_inspecting_file = file_flows->file_process(p, get_file_cache_file_id(), data,
-                data_size, file_offset, dir, get_multiprocessing_file_id(), position);
+                data_size, file_offset, dir, get_multiprocessing_file_id(), position, (const uint8_t*)filename.c_str(),
+                filename.length(), uri, uri_length, host_name);
         }
         else
         {
             continue_inspecting_file = file_flows->file_process(p, data, data_size, position,
-                upload);
+                upload, 0, (const uint8_t*)filename.c_str(),
+                filename.length());
         }
         file_offset += data_size;
         if (continue_inspecting_file and (isFileStart(position)) && log_state)
@@ -914,3 +980,97 @@ void MimeSession::mime_file_process(Packet* p, const uint8_t* data, int data_siz
         }
     }
 }
+
+void MimeSession::set_host_name(const std::string& host)
+{
+    if (host.empty())
+        return;
+
+    host_name = host;
+    host_set = true;
+}
+
+bool MimeSession::is_host_set() const
+{
+    return host_set;
+}
+
+//--------------------------------------------------------------------------
+// unit tests
+//--------------------------------------------------------------------------
+
+#ifdef UNIT_TEST
+
+#include "catch/snort_catch.h"
+
+TEST_CASE("get_mime_eol out of bound", "[mime]")
+{
+    // Here we imagine that \n in ptr is out of bounds and just happened to be present in the memory
+    const uint8_t ptr[3] = {'\r', '\r', '\n' };
+
+    const uint8_t* end = ptr + 2;
+
+    const uint8_t* eol = nullptr;
+    const uint8_t* eolm = nullptr;
+
+    const auto r = get_mime_eol(ptr, end, &eol, &eolm);
+
+    CHECK(r == false);
+    CHECK(eol == end);
+    CHECK(eolm == end);
+}
+
+TEST_CASE("get_mime_eol in bound", "[mime]")
+{
+    // Here we imagine that the latest ' ' in ptr is out of bounds and just happened to be present in the memory
+    const uint8_t ptr[8] = {'\r', '\r', '\n', ' ', '\r', '\r', '\n', ' '};
+
+    const uint8_t* end = ptr + 7;
+
+    const uint8_t* eol = nullptr;
+    const uint8_t* eolm = nullptr;
+
+    const auto r = get_mime_eol(ptr, end, &eol, &eolm);
+
+    CHECK(r == true);
+    CHECK(end - eol == 0);
+    CHECK(end - eolm == 2);
+}
+
+TEST_CASE("get_mime_eol out of bound content-disposition", "[mime]")
+{
+    // Here we imagine that the latest \n in ptr is out of bounds and just happened to be present in the memory
+    const char ptr[] = "Content-Disposition:\r\n attachment;\r\n name=\"file\";\r\n filename=\"file.exe\"\r\r\n";
+
+    const uint8_t LAST_ACCESSIBLE_ELEMENT_OFFSET = 2;
+    const uint8_t* end = (const uint8_t*)ptr + sizeof(ptr) - LAST_ACCESSIBLE_ELEMENT_OFFSET;
+
+    const uint8_t* eol = nullptr;
+    const uint8_t* eolm = nullptr;
+
+    const auto r = get_mime_eol((const uint8_t*)ptr, end, &eol, &eolm);
+
+    CHECK(r == false);
+    CHECK(eol == end);
+    CHECK(eolm == end);
+}
+
+TEST_CASE("get_mime_eol in bound content-disposition", "[mime]")
+{
+    // Here we imagine that the latest \n in ptr is out of bounds and just happened to be present in the memory
+    const char ptr[] = "Content-Disposition:\r\n attachment;\r\n name=\"file\";\r\n filename=\"file.exe\"\r\n\n";
+
+    const uint8_t LAST_ACCESSIBLE_ELEMENT_OFFSET = 2;
+    const uint8_t* end = (const uint8_t*)ptr + sizeof(ptr) - LAST_ACCESSIBLE_ELEMENT_OFFSET;
+
+    const uint8_t* eol = nullptr;
+    const uint8_t* eolm = nullptr;
+
+    const auto r = get_mime_eol((const uint8_t*)ptr, end, &eol, &eolm);
+
+    CHECK(r == true);
+    CHECK(end - eol == 0);
+    CHECK(end - eolm == 2);
+}
+
+#endif

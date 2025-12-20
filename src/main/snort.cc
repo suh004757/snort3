@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -23,13 +23,16 @@
 
 #include "snort.h"
 
+#include <cmath>
 #include <daq.h>
+#include <openssl/crypto.h>
 #include <sys/stat.h>
 #include <syslog.h>
 
 #include "actions/ips_actions.h"
 #include "codecs/codec_api.h"
 #include "connectors/connectors.h"
+#include "detection/detection_engine.h"
 #include "detection/fp_config.h"
 #include "file_api/file_service.h"
 #include "filters/detection_filter.h"
@@ -38,13 +41,15 @@
 #include "filters/sfthreshold.h"
 #include "flow/ha.h"
 #include "framework/mpse.h"
-#include "helpers/process.h"
 #include "host_tracker/host_cache.h"
+#include "host_tracker/host_cache_segmented.h"
+#include "host_tracker/host_tracker_module.h"
 #include "ips_options/ips_options.h"
 #include "log/log.h"
-#include "log/messages.h"
+#include "log/log_errors.h"
 #include "loggers/loggers.h"
 #include "main.h"
+#include "main/process.h"
 #include "main/shell.h"
 #include "managers/codec_manager.h"
 #include "managers/inspector_manager.h"
@@ -55,6 +60,7 @@
 #include "managers/plugin_manager.h"
 #include "managers/policy_selector_manager.h"
 #include "managers/script_manager.h"
+#include "managers/mp_transport_manager.h"
 #include "memory/memory_cap.h"
 #include "network_inspectors/network_inspectors.h"
 #include "packet_io/active.h"
@@ -74,11 +80,17 @@
 #include "trace/trace_api.h"
 #include "trace/trace_config.h"
 #include "trace/trace_logger.h"
+#include "mp_transport/mp_transports.h"
+#include "utils/stats.h"
 #include "utils/util.h"
 
 #ifdef SHELL
 #include "control/control_mgmt.h"
 #include "ac_shell_cmd.h"
+#endif
+
+#ifdef UNIT_TEST
+#include "catch/snort_catch.h"
 #endif
 
 #include "snort_config.h"
@@ -108,6 +120,10 @@ void Snort::init(int argc, char** argv)
     InitProtoNames();
     DataBus::init();
 
+    DetectionEngine::init();
+
+    OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, nullptr);
+
     load_actions();
     load_codecs();
     load_connectors();
@@ -118,9 +134,12 @@ void Snort::init(int argc, char** argv)
     load_stream_inspectors();
     load_network_inspectors();
     load_service_inspectors();
+    load_mp_transports();
 
     snort_cmd_line_conf = parse_cmd_line(argc, argv);
     SnortConfig::set_conf(snort_cmd_line_conf);
+
+    init_process_id();
 
     LogMessage("--------------------------------------------------\n");
 #ifdef BUILD
@@ -154,6 +173,10 @@ void Snort::init(int argc, char** argv)
     // This call must be immediately after "SnortConfig::set_conf(sc)"
     // since the first trace call may happen somewhere after this point
     TraceApi::thread_init(sc->trace_config);
+    if (sc->max_procs > 1)
+    {
+        sc->mp_dbus = new MPDataBus();
+    }
 
     PluginManager::load_so_plugins(sc);
 
@@ -170,10 +193,16 @@ void Snort::init(int argc, char** argv)
     HighAvailabilityManager::configure(sc->ha_config);
     memory::MemoryCap::init(sc->thread_config->get_instance_max());
 
+    ModuleManager::init_stats();
     ModuleManager::reset_stats(sc);
 
+    if (sc->mp_dbus)
+    {
+        sc->mp_dbus->init(sc->max_procs);
+    }
+
     if (sc->alert_before_pass())
-        sc->rule_order = Actions::get_default_priorities(true);
+        sc->rule_order = IpsAction::get_default_priorities(true);
 
     sc->setup();
 
@@ -207,6 +236,7 @@ void Snort::init(int argc, char** argv)
 
     /* Need to do this after dynamic detection stuff is initialized, too */
     IpsManager::global_init(sc);
+    PacketManager::global_init(sc->num_layers);
 
     sc->post_setup();
     sc->update_reload_id();
@@ -216,9 +246,10 @@ void Snort::init(int argc, char** argv)
     const MpseApi* search_api = sc->fast_pattern_config->get_search_api();
     const MpseApi* offload_search_api = sc->fast_pattern_config->get_offload_search_api();
 
-    MpseManager::activate_search_engine(search_api, sc);
+    if ( search_api )
+        MpseManager::activate_search_engine(search_api, sc);
 
-    if ((offload_search_api != nullptr) and (offload_search_api != search_api))
+    if ( offload_search_api and offload_search_api != search_api )
         MpseManager::activate_search_engine(offload_search_api, sc);
 
     /* Finish up the pcap list and put in the queues */
@@ -304,13 +335,13 @@ void Snort::term()
      * double-freeing any memory.  Not guaranteed to be
      * thread-safe, but it will prevent the simple cases.
      */
-    static bool already_exiting = false;
     if ( already_exiting )
         return;
     already_exiting = true;
 
     const SnortConfig* sc = SnortConfig::get_conf();
 
+    MPTransportManager::term();
     IpsManager::global_term(sc);
     HostAttributesManager::term();
 
@@ -339,18 +370,20 @@ void Snort::term()
     // since the "TraceApi::thread_term()" uses SnortConfig
     TraceApi::thread_term();
 
+    SnortConfig::set_conf(nullptr);
+
     /* free allocated memory */
     if (sc != snort_cmd_line_conf)
         delete sc;
 
     delete snort_cmd_line_conf;
     snort_cmd_line_conf = nullptr;
-    SnortConfig::set_conf(nullptr);
 
     CleanupProtoNames();
     HighAvailabilityManager::term();
     SideChannelManager::term();
     ModuleManager::term();
+    host_cache.term();
     PluginManager::release_plugins();
     ScriptManager::release_scripts();
     memory::MemoryCap::term();
@@ -371,12 +404,25 @@ void Snort::clean_exit(int)
 
 bool Snort::reloading = false;
 bool Snort::privileges_dropped = false;
+bool Snort::already_exiting = false;
 
 bool Snort::is_reloading()
 { return reloading; }
 
 bool Snort::has_dropped_privileges()
 { return privileges_dropped; }
+
+void Snort::init_process_id()
+{
+    const SnortConfig* sc = SnortConfig::get_conf();
+    if (!sc->id_offset)
+        process_id = 1;
+    else
+        process_id = std::ceil(sc->id_offset / (float) ThreadConfig::get_instance_max());
+}
+
+unsigned Snort::get_process_id()
+{ return process_id; }
 
 void Snort::setup(int argc, char* argv[])
 {
@@ -403,7 +449,14 @@ void Snort::setup(int argc, char* argv[])
     memory::MemoryCap::start(*sc->memory, Stream::prune_flows);
     memory::MemoryCap::print(SnortConfig::log_verbose(), true);
 
+    host_cache.init();
+    ((HostTrackerModule*)ModuleManager::get_module(HOST_TRACKER_NAME))->init_data();
     host_cache.print_config();
+
+#ifdef USE_TSC_CLOCK
+    // Call clock_scale once to determine internal ticks to time scale
+    clock_scale();
+#endif
 
     TimeStart();
 }
@@ -419,9 +472,9 @@ void Snort::cleanup()
     if ( !SnortConfig::get_conf()->test_mode() )  // FIXIT-M ideally the check is in one place
         PrintStatistics();
 
-    CloseLogger();
     ThreadConfig::term();
     clean_exit(0);
+    CloseLogger();
 }
 
 void Snort::reload_failure_cleanup(SnortConfig* sc)
@@ -537,6 +590,9 @@ SnortConfig* Snort::get_updated_policy(
     SnortConfig* sc = new SnortConfig(other_conf, iname);
     sc->global_dbus->clone(*other_conf->global_dbus, iname);
 
+    if (other_conf->mp_dbus != nullptr)
+        sc->mp_dbus->clone(*other_conf->mp_dbus, iname);
+
     if ( fname )
     {
         bool uninitialized_trace = !other_conf->trace_config or
@@ -596,12 +652,45 @@ SnortConfig* Snort::get_updated_policy(
     return sc;
 }
 
-OopsHandlerSuspend::OopsHandlerSuspend()
+// -----------------------------------------------------------------------------
+// unit tests
+// -----------------------------------------------------------------------------
+
+#ifdef UNIT_TEST
+
+TEST_CASE("Check process ID handling", "[snort_process_id]")
 {
-    remove_oops_handler();
+    // Mock first process
+    snort::SnortConfig* sc = const_cast<snort::SnortConfig*>(snort::SnortConfig::get_conf());
+    snort::ThreadConfig::set_instance_max(4);
+    Snort::init_process_id();
+    sc->id_offset = 0;
+    unsigned pid1 = Snort::get_process_id();
+    CHECK(pid1 == 1);
+
+    // Mock second process
+    sc->id_offset = 5;
+    Snort::init_process_id();
+    unsigned pid2 = Snort::get_process_id();
+    CHECK(pid2 == 2);
+
+    // Mock third process
+    sc->id_offset = 9;
+    Snort::init_process_id();
+    unsigned pid3 = Snort::get_process_id();
+    CHECK(pid3 == 3);
+
+    // Mock fourth process
+    sc->id_offset = 13;
+    Snort::init_process_id();
+    unsigned pid4 = Snort::get_process_id();
+    CHECK(pid4 == 4);
+
+    // Restore prior configs
+    snort::ThreadConfig::set_instance_max(1);
+    sc->id_offset = 0;
+    Snort::init_process_id();
 }
 
-OopsHandlerSuspend::~OopsHandlerSuspend()
-{
-    install_oops_handler();
-}
+#endif
+

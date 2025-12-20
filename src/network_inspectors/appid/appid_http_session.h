@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2017-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2017-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -50,6 +50,7 @@ struct TunnelDest
     uint16_t port = 0;
     TunnelDest(const char* string_srcip, uint16_t tun_port)
     {
+        ip.clear();
         if ( ip.set(string_srcip) == SFIP_SUCCESS )
             port = tun_port;
     }
@@ -71,6 +72,7 @@ public:
         HttpPatternMatchers& http_matchers);
 
     void update_url(AppidChangeBits& change_bits);
+    void check_domain_fronting(HttpFieldIds id);
     void set_field(HttpFieldIds id, const std::string* str, AppidChangeBits& change_bits);
     void set_field(HttpFieldIds id, const uint8_t* str, int32_t len, AppidChangeBits& change_bits);
     void set_req_body_field(HttpFieldIds id, const uint8_t* str, int32_t len,
@@ -200,4 +202,3 @@ protected:
 };
 
 #endif
-

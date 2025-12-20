@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -49,8 +49,19 @@ void Field::set(const Field& input)
 }
 
 const Field Field::FIELD_NULL { STAT_NO_SOURCE };
-const Field& HttpMsgSection::get_classic_buffer(unsigned, uint64_t, uint64_t)
-{ return Field::FIELD_NULL; }
+const Field& HttpMsgSection::get_classic_buffer(unsigned buffer_type, uint64_t, uint64_t)
+{
+    mock().actualCall("get_classic_buffer").withParameter("buffer_type", buffer_type);
+    Field *out = (Field*)mock().getData("output").getObjectPointer();
+    return (*out);
+}
+
+bool HttpMsgHeader::has_supported_encoding() const
+{
+    mock().actualCall("has_supported_encoding");
+    return (bool) mock().getData("has_supported_encoding").getIntValue();
+}
+
 const Field& HttpMsgHeader::get_true_ip_addr()
 {
     Field *out = (Field*)mock().getData("output").getObjectPointer();
@@ -67,9 +78,28 @@ TEST_GROUP(pub_sub_http_event_test)
 
     void teardown() override
     {
+        mock().checkExpectations();
         mock().clear();
     }
 };
+
+TEST(pub_sub_http_event_test, has_supported_encoding_true)
+{
+    mock().expectOneCall("has_supported_encoding");
+    mock().setData("has_supported_encoding", (int)true);
+    HttpEvent event(nullptr, false, 0);
+
+    CHECK(event.has_supported_encoding());
+}
+
+TEST(pub_sub_http_event_test, has_supported_encoding_false)
+{
+    mock().expectOneCall("has_supported_encoding");
+    mock().setData("has_supported_encoding", (int)false);
+    HttpEvent event(nullptr, false, 0);
+
+    CHECK_FALSE(event.has_supported_encoding());
+}
 
 TEST(pub_sub_http_event_test, http_traffic)
 {
@@ -97,7 +127,6 @@ TEST(pub_sub_http_event_test, no_true_ip_addr)
     header_start = event.get_trueip_addr(header_length);
     CHECK(header_length == 0);
     CHECK(header_start == nullptr);
-    mock().checkExpectations();
 }
 
 TEST(pub_sub_http_event_test, true_ip_addr)
@@ -110,7 +139,52 @@ TEST(pub_sub_http_event_test, true_ip_addr)
     header_start = event.get_trueip_addr(header_length);
     CHECK(header_length == 7);
     CHECK(memcmp(header_start, "1.1.1.1", 7) == 0);
-    mock().checkExpectations();
+}
+
+TEST(pub_sub_http_event_test, get_method)
+{
+    const uint8_t* header_start;
+    int32_t header_length;
+
+    mock().expectOneCall("get_classic_buffer").withParameter("buffer_type", HttpEnums::HTTP_BUFFER_METHOD);
+    Field input(7, (const uint8_t*) "CONNECT");
+    mock().setDataObject("output", "Field", &input);
+    HttpEvent event(nullptr, false, 0);
+    header_start = event.get_method(header_length);
+    CHECK(7 == header_length);
+    CHECK(memcmp(header_start, "CONNECT", 7) == 0);
+}
+
+TEST(pub_sub_http_event_test, get_response_phrase)
+{
+    const uint8_t* header_start;
+    int32_t header_length;
+
+    mock().expectOneCall("get_classic_buffer").withParameter("buffer_type", HttpEnums::HTTP_BUFFER_STAT_MSG);
+
+    Field input(7, (const uint8_t*) "CONNECT");
+    mock().setDataObject("output", "Field", &input);
+    HttpEvent event(nullptr, false, 0);
+    header_start = event.get_response_phrase(header_length);
+    CHECK(7 == header_length);
+    CHECK(memcmp(header_start, "CONNECT", 7) == 0);
+}
+
+TEST(pub_sub_http_event_test, get_all_raw_headers)
+{
+    const char* headers = "Content-Type: application/pdf\n"
+        "Content-Length: 20000\n";
+    int32_t header_length = strlen(headers);
+    const uint8_t* header_start;
+    int32_t discovered_length;
+
+    mock().expectOneCall("get_classic_buffer").withParameter("buffer_type", HttpEnums::HTTP_BUFFER_RAW_HEADER);
+    Field input(header_length, (const uint8_t*) headers);
+    mock().setDataObject("output", "Field", &input);
+    HttpEvent event(nullptr, false, 0);
+    header_start = event.get_all_raw_headers(discovered_length);
+    CHECK(discovered_length == header_length);
+    CHECK(memcmp(header_start, headers, header_length) == 0);
 }
 
 int main(int argc, char** argv)

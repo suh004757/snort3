@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -20,6 +20,11 @@
 #ifndef FLOW_DATA_H
 #define FLOW_DATA_H
 
+#include <vector>
+
+// FlowData is how inspectors maintain flow state
+// use Flow::set/get_flow_data() to attach to a flow
+
 #include "main/snort_types.h"
 
 namespace snort
@@ -30,27 +35,28 @@ struct Packet;
 class SO_PUBLIC FlowData
 {
 public:
-    FlowData(unsigned u, Inspector* = nullptr);
     virtual ~FlowData();
 
-    unsigned get_id()
+    unsigned get_id() const
     { return id; }
 
     static unsigned create_flow_data_id()
     { return ++flow_data_id; }
 
-    Inspector* get_handler() { return handler; }
+    Inspector* get_handler() const
+    { return handler; }
 
-    // deprecated - do not implement
-    virtual size_t size_of() { return 0; }
+    void set_handler(Inspector*);
 
-    virtual void handle_expected(Packet*) { }
-    virtual void handle_retransmit(Packet*) { }
-    virtual void handle_eof(Packet*) { }
+    virtual void handle_expected(Packet*)
+    { }
+    virtual void handle_retransmit(Packet*)
+    { }
+    virtual void handle_eof(Packet*)
+    { }
 
-public:  // FIXIT-L privatize
-    FlowData* next;
-    FlowData* prev;
+protected:
+    FlowData(unsigned u, Inspector* = nullptr);
 
 private:
     static unsigned flow_data_id;
@@ -66,6 +72,35 @@ protected:
     RuleFlowData(unsigned u);
 public:
     ~RuleFlowData() override = default;
+};
+
+class SO_PUBLIC FlowDataStore
+{
+public:
+    FlowDataStore() = default;
+    ~FlowDataStore();
+
+    void set(FlowData*);
+    FlowData* get(unsigned) const;
+
+    void erase(unsigned);
+    void erase(FlowData*);
+    void clear();
+
+    bool empty() const;
+
+    enum FlowDataHandlerType
+    {
+        HANDLER_RETRANSMIT,
+        HANDLER_EOF,
+    };
+
+    void call_handlers(Packet*, FlowDataHandlerType) const;
+
+    static constexpr unsigned FLOW_DATA_INCREMENTS = 7;
+
+private:
+    std::vector<FlowData*> flow_data;
 };
 
 }

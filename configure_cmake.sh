@@ -68,6 +68,7 @@ Optional Features:
     --enable-jemalloc       enable using jemalloc for dynamic memory management
     --enable-jemalloc-static
                             same as --enable-jemalloc but linked statically
+    --disable-tenant-id     disable tenant ID in the FlowKey
     --enable-luajit-static  enable luajit linked statically
     --enable-appid-third-party
                             enable third party appid
@@ -90,10 +91,10 @@ Optional Packages:
                             luajit include directory
     --with-luajit-libraries=DIR
                             luajit library directory
-    --with-pcre-includes=DIR
-                            libpcre include directory
-    --with-pcre-libraries=DIR
-                            libpcre library directory
+    --with-pcre2-includes=DIR
+                            libpcre2 include directory
+    --with-pcre2-libraries=DIR
+                            libpcre2 library directory
     --with-dnet-includes=DIR
                             libdnet include directory
     --with-dnet-libraries=DIR
@@ -120,6 +121,15 @@ Optional Packages:
                             libuuid include directory
     --with-uuid-libraries=DIR
                             libuuid library directory
+    --with-libml-includes=DIR
+                            libml include directory
+    --with-libml-libraries=DIR
+                            libml library directory
+    --without-libml         build Snort ML with mock of LibML
+    --with-libnuma-includes=DIR
+                            libnuma include directory
+    --with-libnuma-libraries=DIR
+                            libnuma library directory
 
 Some influential variable definitions:
     SIGNAL_SNORT_RELOAD=<int>
@@ -343,6 +353,9 @@ while [ $# -ne 0 ]; do
         --disable-jemalloc-static)
             append_cache_entry ENABLE_JEMALLOC          BOOL false
             ;;
+        --disable-tenant-id)
+            append_cache_entry DISABLE_TENANT_ID        BOOL true
+            ;;
         --enable-appid-third-party)
             ;;
         --enable-unit-tests)
@@ -412,17 +425,23 @@ while [ $# -ne 0 ]; do
         --with-luajit-libraries=*)
             append_cache_entry LUAJIT_LIBRARIES_DIR_HINT PATH $optarg
             ;;
-        --with-pcre-includes=*)
-            append_cache_entry PCRE_INCLUDE_DIR_HINT PATH $optarg
+        --with-pcre2-includes=*)
+            append_cache_entry PCRE2_INCLUDE_DIR_HINT PATH $optarg
             ;;
-        --with-pcre-libraries=*)
-            append_cache_entry PCRE_LIBRARIES_DIR_HINT PATH $optarg
+        --with-pcre2-libraries=*)
+            append_cache_entry PCRE2_LIBRARIES_DIR_HINT PATH $optarg
             ;;
         --with-dnet-includes=*)
             append_cache_entry DNET_INCLUDE_DIR_HINT PATH $optarg
             ;;
         --with-dnet-libraries=*)
             append_cache_entry DNET_LIBRARIES_DIR_HINT PATH $optarg
+            ;;
+        --with-jemalloc-includes=*)
+            append_cache_entry PC_JEMALLOC_INCLUDE_DIRS PATH $optarg
+            ;;
+        --with-jemalloc-libraries=*)
+            append_cache_entry PC_JEMALLOC_LIBRARY_DIRS PATH $optarg
             ;;
         --with-daq-includes=*)
             append_cache_entry DAQ_INCLUDE_DIR_HINT PATH $optarg
@@ -460,6 +479,24 @@ while [ $# -ne 0 ]; do
         --with-uuid-libraries=*)
             append_cache_entry UUID_LIBRARIES_DIR_HINT PATH $optarg
             ;;
+        --with-toolchain=*)
+            append_cache_entry CMAKE_TOOLCHAIN_FILE PATH $optarg
+            ;;
+        --with-libml-includes=*)
+            append_cache_entry ML_INCLUDE_DIR_HINT PATH $optarg
+            ;;
+        --with-libml-libraries=*)
+            append_cache_entry ML_LIBRARIES_DIR_HINT PATH $optarg
+            ;;
+        --without-libml)
+            append_cache_entry USE_LIBML_MOCK BOOL true
+            ;;
+        --with-libnuma-includes=*)
+            append_cache_entry NUMA_INCLUDE_DIR_HINT PATH $optarg
+            ;;
+        --with-libnuma-libraries=*)
+            append_cache_entry NUMA_LIBRARIES_DIR_HINT PATH $optarg
+            ;;
         SIGNAL_SNORT_RELOAD=*)
             append_cache_entry SIGNAL_SNORT_RELOAD STRING $optarg
             ;;
@@ -483,10 +520,10 @@ while [ $# -ne 0 ]; do
     shift
 done
 
-if [ "$tcm" -eq 1 -a "$jem" -eq 1 ] ; then
+if ((tcm == 1)) ; then if ((jem == 1)) ; then
     echo "--enable-jemalloc and --enable-tcmalloc are mutually exclusive; enable at most one"
     exit 2
-fi
+fi fi
 
 if [ -d $builddir ]; then
     # If build directory exists, check if it has a CMake cache

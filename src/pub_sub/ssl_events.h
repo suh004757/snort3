@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2022-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2022-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,9 +25,19 @@
 
 #include "framework/data_bus.h"
 
-struct  SslEventIds { enum : unsigned { CHELLO_SERVER_NAME, num_ids }; };
+struct SslEventIds
+{
+    enum : unsigned
+    {
+        CHELLO_SERVER_NAME,
+        SERVER_COMMON_NAME,
+        SSL_TLS_METADATA_EVENT,
 
-const snort::PubKey ssl_chello_pub_key { "ssl_chello", SslEventIds::num_ids };
+        num_ids
+    };
+};
+
+const snort::PubKey ssl_pub_key { "ssl", SslEventIds::num_ids };
 
 class SslClientHelloEvent : public snort::DataEvent
 {
@@ -45,6 +55,41 @@ public:
 private:
     const std::string ch_server_name;
     const snort::Packet* packet;
+};
+
+class SslServerCommonNameEvent : public snort::DataEvent
+{
+public:
+    SslServerCommonNameEvent(const std::string& server_common_name, const snort::Packet* packet) :
+        server_common_name(server_common_name), packet(packet)
+        { }
+
+    const snort::Packet* get_packet() const override
+    { return packet; }
+
+    const std::string& get_common_name() const
+    { return server_common_name; }
+
+private:
+    const std::string server_common_name;
+    const snort::Packet* packet;
+};
+
+class SslTlsMetadataBaseEvent : public snort::DataEvent
+{
+public:
+    SslTlsMetadataBaseEvent() = default;
+    virtual ~SslTlsMetadataBaseEvent() override = default;
+
+    /* Values expected to be in host machine byte order */
+    virtual uint16_t get_version() const = 0;
+    virtual uint16_t get_curve() const = 0;
+    virtual uint16_t get_cipher() const = 0;
+    virtual const std::string& get_server_name_identifier() const = 0;
+    virtual const std::string& get_subject() const = 0;
+    virtual const std::string& get_issuer() const = 0;
+    virtual const std::string& get_validation_status() const = 0;
+    virtual const std::string& get_module_identifier() const = 0;
 };
 
 #endif

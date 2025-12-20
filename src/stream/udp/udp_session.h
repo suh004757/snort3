@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -23,9 +23,9 @@
 #include <sys/time.h>
 
 #include "flow/session.h"
-#include "main/snort_types.h"
 
 class SO_PUBLIC UdpSession : public Session
+
 {
 public:
     UdpSession(snort::Flow*);
@@ -35,13 +35,16 @@ public:
     void update_direction(char dir, const snort::SfIp*, uint16_t port) override;
     int process(snort::Packet*) override;
     void clear() override;
+    void count_stale_packet() override;
 
-public:
-    struct timeval ssn_time;
+    public:
+    struct timeval ssn_time = {};
+    uint64_t payload_bytes_seen_client = 0;
+    uint64_t payload_bytes_seen_server = 0;
+
+private:
+    int process_udp(snort::Flow*, snort::Packet*);
 };
-
-void udp_stats();
-void udp_reset();
 
 #endif
 

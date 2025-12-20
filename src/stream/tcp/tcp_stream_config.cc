@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -51,9 +51,11 @@ void TcpStreamConfig::show() const
     str += std::to_string(max_queued_segs);
     str += " }";
     ConfigLogger::log_value("queue_limit", str.c_str());
-
-    ConfigLogger::log_flag("reassemble_async", !(flags & STREAM_CONFIG_NO_ASYNC_REASSEMBLY));
-    ConfigLogger::log_limit("require_3whs", hs_timeout, -1, hs_timeout < 0 ? hs_timeout : -1);
+    str = "{ flush threshold = ";
+    str += std::to_string(asymmetric_ids_flush_threshold);
+    str += " }";
+    ConfigLogger::log_value("asymmetric_ids", str.c_str());
+    ConfigLogger::log_value("reassemble_async", "deprecated, has no effect");
     ConfigLogger::log_value("session_timeout", session_timeout);
 
     str = "{ count = ";

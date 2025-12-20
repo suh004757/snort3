@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2022-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2022-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -54,11 +54,14 @@ struct IntrinsicEventIds
     FLOW_STATE_SETUP,
     FLOW_STATE_RELOADED,
     FLOW_ASSISTANT_GADGET,
+    FLOW_END,
 
     EXPECT_HANDLE_FLOWS,
     EXPECT_EARLY_SESSION,
     AUXILIARY_IP,
     FILE_VERDICT,
+
+    DNS_PAYLOAD,
 
     num_ids
 }; };

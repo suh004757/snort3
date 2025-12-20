@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,6 +25,7 @@
 
 #include <cstring>
 
+#include "ftpp_si.h"
 #include "protocols/ssl.h"
 #include "protocols/packet.h"
 #include "utils/util.h"
@@ -40,6 +41,17 @@ StreamSplitter::Status TelnetSplitter::scan(
     Packet* p, const uint8_t* data, uint32_t len,
     uint32_t, uint32_t* fp)
 {
+    if (p->flow)
+    {
+        FTP_TELNET_SESSION* ft_ssn = nullptr;
+        
+        FtpFlowData* fd = (FtpFlowData*)p->flow->get_flow_data(FtpFlowData::inspector_id);
+        ft_ssn = fd ? &fd->session.ft_ssn : nullptr;
+
+        if (ft_ssn && ft_ssn->fallback)
+            return ABORT;
+    }
+    
     if ( IsSSL(data, len, p->packet_flags) )
     {
         *fp = len;
@@ -65,13 +77,14 @@ StreamSplitter::Status TelnetSplitter::scan(
                     ptr = lf;
                 else if ( cr && lf )
                     ptr = ( cr > lf ) ? cr : lf;
-                if ( ptr )
+
+                const uint8_t* iac_ptr = static_cast<const uint8_t*>(memchr( read_ptr, TNC_IAC, end - read_ptr));
+                if ( (ptr && iac_ptr && ptr < iac_ptr) || (ptr && !iac_ptr) )
                 {
                     fp_ptr = ptr;
                     read_ptr = fp_ptr;
                 }
 
-                const uint8_t* iac_ptr = static_cast<const uint8_t*>(memchr( read_ptr, TNC_IAC, end - read_ptr));
                 if ( iac_ptr )
                 {
                     state = TELNET_IAC;
@@ -83,6 +96,11 @@ StreamSplitter::Status TelnetSplitter::scan(
             {
                 if ( *read_ptr == (unsigned char)TNC_SB )
                     state = TELNET_IAC_SB;
+                else if ( *read_ptr == (unsigned char)TNC_AYT )
+                {
+                    state = TELNET_NONE;
+                    fp_ptr = read_ptr;
+                }
                 else if ( *read_ptr != (unsigned char)TNC_IAC )
                     state = TELNET_NONE;
                 break;

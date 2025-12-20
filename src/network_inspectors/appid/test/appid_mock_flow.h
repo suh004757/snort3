@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,7 +23,6 @@
 
 FlowData::FlowData(unsigned, Inspector*)
 {
-    next = prev = nullptr;
     handler = nullptr;
     id = 222;
 }
@@ -33,25 +32,30 @@ FlowData::~FlowData() = default;
 FlowData* mock_flow_data = nullptr;
 
 typedef int32_t AppId;
-Flow::Flow() = default;
 Flow::~Flow() = default;
+FlowDataStore::~FlowDataStore() = default;
 
 class FakeFlow : public Flow
 {
 };
 
-FlowData* Flow::get_flow_data(unsigned) const
+FlowData* FlowDataStore::get(unsigned) const
 {
     return mock_flow_data;
 }
 
-int Flow::set_flow_data(FlowData* fd)
+void FlowDataStore::set(FlowData* fd)
 {
     mock_flow_data = fd;
-    return 0;
 }
 
-FlowStash::~FlowStash() = default;
+void FlowDataStore::erase(unsigned)
+{
+    mock_flow_data = nullptr;
+}
+
+bool FlowStash::get(const std::string &, StashGenericObject*&) const
+{ return false; }
 
 #endif
 

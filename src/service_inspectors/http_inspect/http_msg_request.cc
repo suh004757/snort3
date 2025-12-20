@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,6 +23,7 @@
 
 #include "http_msg_request.h"
 
+#include "main/snort_config.h"
 #include "pub_sub/intrinsic_event_ids.h"
 
 #include "http_api.h"
@@ -51,8 +52,18 @@ HttpMsgRequest::~HttpMsgRequest()
     delete body_params;
 }
 
+bool HttpMsgRequest::detection_required() const
+{
+    if (params->partial_depth_header != 0)
+        return true;
+    return version_id == HttpEnums::VERS_0_9;
+}
+
 void HttpMsgRequest::parse_start_line()
 {
+    if (session_data->partial_flush[source_id])
+        return;
+
     // Version field
     if ((start_line.length() < 10) || !is_sp_tab[start_line.start()[start_line.length()-9]] ||
         memcmp(start_line.start() + start_line.length() - 8, "HTTP/", 5))
@@ -210,8 +221,17 @@ ParameterMap& HttpMsgRequest::get_body_params()
     return *body_params;
 }
 
+void HttpMsgRequest::clear_body_params()
+{
+    if (body_params != nullptr)
+        body_params->clear();
+}
+
 void HttpMsgRequest::gen_events()
 {
+    if (session_data->partial_flush[source_id])
+        return;
+
     if (*transaction->get_infractions(source_id) & INF_BAD_REQ_LINE)
         return;
 
@@ -344,6 +364,9 @@ void HttpMsgRequest::update_flow()
 
 void HttpMsgRequest::publish(unsigned)
 {
+    if (session_data->partial_flush[source_id])
+        return;
+
     if (!session_data->ssl_search_abandoned && trans_num > 1 &&
         !flow->flags.data_decrypted && get_method_id() != METH_CONNECT)
     {
@@ -359,7 +382,7 @@ void HttpMsgRequest::publish(unsigned)
         {
             SfIp aux_ip;
             if (parse_ip_from_uri(aux_ip_str, aux_ip))
-                flow->stash->store(aux_ip);
+                flow->set_attr(aux_ip);
         }
     }
 }
@@ -391,6 +414,17 @@ string HttpMsgRequest::get_aux_ip()
     }
 
     return ip_str;
+}
+
+std::string HttpMsgRequest::get_host_string()
+{
+    if (!uri)
+        return "";
+
+    const Field& host = uri->get_host();
+    if (host.length() > STAT_EMPTY_STRING)
+        return string((const char*)host.start(), (size_t)host.length());
+    return "";
 }
 
 #ifdef REG_TEST

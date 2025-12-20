@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -29,18 +29,23 @@
 #include <unordered_map>
 
 #include <daq_common.h>
+#include "flow/flow_data.h"
 #include "pub_sub/appid_events.h"
 
 #include "app_info_table.h"
 #include "appid_api.h"
 #include "appid_app_descriptor.h"
 #include "appid_config.h"
+#include "appid_flow_data.h"
 #include "appid_http_session.h"
 #include "appid_types.h"
 #include "application_ids.h"
 #include "detector_plugins/http_url_patterns.h"
 #include "length_app_cache.h"
+#include "pub_sub/shadowtraffic_aggregator.h"
 #include "service_state.h"
+
+#define STASH_APPID_DATA "appid_data"
 
 namespace snort
 {
@@ -52,8 +57,6 @@ class ServiceDetector;
 class AppIdDnsSession;
 class AppIdHttpSession;
 class ThirdPartyAppIdSession;
-
-using AppIdFreeFCN = void (*)(void*);
 
 const uint8_t* service_strstr(const uint8_t* haystack, unsigned haystack_len,
     const uint8_t* needle, unsigned needle_len);
@@ -74,29 +77,10 @@ enum APPID_DISCOVERY_STATE
     APPID_DISCO_STATE_FINISHED
 };
 
-class AppIdFlowData
-{
-public:
-    AppIdFlowData(void* data, unsigned id, AppIdFreeFCN fcn) :
-        fd_data(data), fd_id(id), fd_free(fcn)
-    { }
-
-    ~AppIdFlowData()
-    {
-        if (fd_data && fd_free)
-            fd_free(fd_data);
-    }
-
-    void* fd_data;
-    unsigned fd_id;
-    AppIdFreeFCN fd_free;
-};
-typedef std::unordered_map<unsigned, AppIdFlowData*>::const_iterator AppIdFlowDataIter;
-
 enum MatchedTlsType
 {
     MATCHED_TLS_NONE = 0,
-    MATCHED_TLS_HOST,
+    MATCHED_TLS_SNI,
     MATCHED_TLS_FIRST_SAN,
     MATCHED_TLS_CNAME,
     MATCHED_TLS_ORG_UNIT,
@@ -110,8 +94,8 @@ public:
 
     ~TlsSession()
     {
-        if (tls_host)
-            snort_free(tls_host);
+        if (tls_sni)
+            snort_free(tls_sni);
         if (tls_first_alt_name)
             snort_free(tls_first_alt_name);
         if (tls_cname)
@@ -124,22 +108,36 @@ public:
     {
         switch (matched_tls_type)
         {
-            case MATCHED_TLS_HOST:
-                return tls_host;
+            case MATCHED_TLS_SNI:
+                return tls_sni;
             case MATCHED_TLS_FIRST_SAN:
                 return tls_first_alt_name;
             case MATCHED_TLS_CNAME:
                 return tls_cname;
+            case MATCHED_TLS_ORG_UNIT:
             default:
-                if (tls_host)
-                    return tls_host;
-                else if (tls_first_alt_name)
-                    return tls_first_alt_name;
+                if (tls_sni and !tls_host_mismatch)
+                    return tls_sni;
                 else if (tls_cname)
                     return tls_cname;
+                else if (tls_first_alt_name)
+                    return tls_first_alt_name;
+                
+                return nullptr;
         }
-        return nullptr;
     }
+
+    const char* get_tls_sni() const
+    {
+        return tls_sni;
+    }
+
+    void process_sni_mismatch()
+    {
+        tls_host_mismatch = true;
+    }
+
+    bool is_tls_host_mismatched() const { return tls_host_mismatch; }
 
     const char* get_tls_first_alt_name() const { return tls_first_alt_name; }
 
@@ -149,30 +147,22 @@ public:
 
     bool get_tls_handshake_done() const { return tls_handshake_done; }
 
-    // Duplicate only if len > 0, otherwise simply set (i.e., own the argument)
-    void set_tls_host(const char* new_tls_host, uint32_t len, bool published=false)
+    uint16_t get_tls_version() const { return tls_version; }
+
+    void set_tls_sni(const char* new_tls_sni, uint32_t len)
     {
-        if (tls_host)
-            snort_free(tls_host);
-        if (!new_tls_host or *new_tls_host == '\0')
+        if (tls_sni)
+            snort_free(tls_sni);
+        if (!new_tls_sni or *new_tls_sni == '\0')
         {
-            tls_host = nullptr;
+            tls_sni = nullptr;
             return;
         }
-        tls_host = len? snort::snort_strndup(new_tls_host,len) : const_cast<char*>(new_tls_host);
-
-        if (!published)
-            tls_host_unpublished = true;
+        tls_sni = len ? snort::snort_strndup(new_tls_sni, len) :
+            const_cast<char*>(new_tls_sni);
     }
 
-    void set_tls_host(const char* new_tls_host, uint32_t len, AppidChangeBits& change_bits)
-    {
-        set_tls_host(new_tls_host, len, true);
-        if (new_tls_host and *new_tls_host != '\0')
-            change_bits.set(APPID_TLSHOST_BIT);
-    }
-
-    void set_tls_first_alt_name(const char* new_tls_first_alt_name, uint32_t len, AppidChangeBits& change_bits)
+    void set_tls_first_alt_name(const char* new_tls_first_alt_name, uint32_t len)
     {
         if (tls_first_alt_name)
             snort_free(tls_first_alt_name);
@@ -183,11 +173,9 @@ public:
         }
         tls_first_alt_name = len? snort::snort_strndup(new_tls_first_alt_name, len) :
             const_cast<char*>(new_tls_first_alt_name);
-        if (!tls_host)
-            change_bits.set(APPID_TLSHOST_BIT);
     }
 
-    void set_tls_cname(const char* new_tls_cname, uint32_t len, AppidChangeBits& change_bits)
+    void set_tls_cname(const char* new_tls_cname, uint32_t len)
     {
         if (tls_cname)
             snort_free(tls_cname);
@@ -198,8 +186,6 @@ public:
         }
         tls_cname = len? snort::snort_strndup(new_tls_cname,len) :
             const_cast<char*>(new_tls_cname);
-        if (tls_host == nullptr)
-            change_bits.set(APPID_TLSHOST_BIT);
     }
 
     void set_tls_org_unit(const char* new_tls_org_unit, uint32_t len)
@@ -217,22 +203,42 @@ public:
 
     void set_tls_handshake_done() { tls_handshake_done = true; }
 
-    void set_matched_tls_type(MatchedTlsType type)
+    MatchedTlsType get_matched_tls_type() const
     {
-        matched_tls_type = type;
+        return matched_tls_type;
     }
 
-    void set_tls_host_unpublished(bool val) { tls_host_unpublished = val; }
+    void set_matched_tls_type(MatchedTlsType type, bool is_tls_data_finished = true)
+    {
+        matched_tls_type = type;
+        tls_data_finished = is_tls_data_finished;
+    }
 
-    bool is_tls_host_unpublished() const { return tls_host_unpublished; }
+    void set_tls_host_published(bool val) { tls_host_published = val; }
+
+    bool is_tls_host_published() const { return tls_host_published; }
+
+    void set_tls_version(const char* value, uint32_t length, AppidChangeBits& change_bits)
+    {
+        if (value and length == sizeof(uint16_t))
+        {
+            tls_version = *reinterpret_cast<const uint16_t*>(value);
+            change_bits.set(AppidChangeBit::APPID_TLS_VERSION_BIT);
+        }
+    }
+
+    bool is_tls_data_finished() const { return tls_data_finished; }
 
 private:
-    char* tls_host = nullptr;
+    char* tls_sni = nullptr;
     char* tls_first_alt_name = nullptr;
     char* tls_cname = nullptr;
     char* tls_org_unit = nullptr;
     bool tls_handshake_done = false;
-    bool tls_host_unpublished = false;
+    bool tls_host_published = false;
+    bool tls_host_mismatch = false;
+    bool tls_data_finished = false;
+    uint16_t tls_version = 0;
     MatchedTlsType matched_tls_type = MATCHED_TLS_NONE;
 };
 
@@ -240,7 +246,11 @@ class AppIdSession : public snort::FlowData
 {
 public:
     AppIdSession(IpProtocol, const snort::SfIp*, uint16_t port, AppIdInspector&,
-        OdpContext&, uint32_t asid = 0);
+        OdpContext&, uint32_t asid
+#ifndef DISABLE_TENANT_ID
+        ,uint32_t tenant_id
+#endif
+        );
     ~AppIdSession() override;
 
     static AppIdSession* allocate_session(const snort::Packet*, IpProtocol,
@@ -255,11 +265,19 @@ public:
     std::unordered_map<unsigned, AppIdFlowData*> flow_data;
     uint64_t flags = 0;
     uint16_t initiator_port = 0;
+#ifndef DISABLE_TENANT_ID
+    uint32_t tenant_id = 0;
+#endif
     uint32_t asid = 0;
 
     uint16_t session_packet_count = 0;
     uint16_t init_pkts_without_reply = 0;
     uint64_t init_bytes_without_reply = 0;
+    AppId first_pkt_service_id = 0;
+    AppId first_pkt_payload_id = 0;
+    AppId first_pkt_client_id = 0;
+    FirstPktAppIdDiscovered first_pkt_appid_prefix = NO_APPID_FOUND;
+
 
     IpProtocol protocol = IpProtocol::PROTO_NOT_SET;
     uint8_t previous_tcp_flags = 0;
@@ -273,6 +291,9 @@ public:
     // Following field is used only for non-http sessions. For HTTP traffic,
     // this field is maintained inside AppIdHttpSession.
     AppId misc_app_id = APP_ID_NONE;
+
+    // Following field stores AppID detection of which is delegated to external module.
+    AppId expected_external_app_id = APP_ID_NONE;
 
     // AppId matching client side
     APPID_DISCOVERY_STATE client_disco_state = APPID_DISCO_STATE_NONE;
@@ -298,7 +319,11 @@ public:
         uint32_t last_packet_second;
         uint64_t initiator_bytes;
         uint64_t responder_bytes;
-    } stats = { 0, 0, 0, 0 };
+        uint32_t cpu_profiler_pkt_count;
+        uint32_t prev_payload_processing_packets;
+        uint64_t processing_time;
+        uint64_t prev_payload_processing_time;
+    } stats = { 0, 0, 0, 0, 0, 0, 0, 0};
 
     //appIds picked from encrypted session.
     struct
@@ -314,7 +339,7 @@ public:
     static unsigned inspector_id;
     static std::mutex inferred_svcs_lock;
 
-    static void init() { inspector_id = FlowData::create_flow_data_id(); }
+    static void init() { inspector_id = snort::FlowData::create_flow_data_id(); }
 
     void set_session_flags(uint64_t set_flags) { flags |= set_flags; }
     void clear_session_flags(uint64_t clear_flags) { flags &= ~clear_flags; }
@@ -328,8 +353,8 @@ public:
     bool is_decrypted() const { return ((flags & APPID_SESSION_DECRYPTED) == 0) ? false : true; }
     bool is_svc_taking_too_much_time() const;
 
-    void* get_flow_data(unsigned id) const;
-    int add_flow_data(void* data, unsigned id, AppIdFreeFCN);
+    AppIdFlowData* get_flow_data(unsigned id) const;
+    int add_flow_data(AppIdFlowData* data, unsigned id);
     int add_flow_data_id(uint16_t port, ServiceDetector*);
     void free_flow_data_by_id(unsigned id);
     void free_flow_data_by_mask(unsigned mask);
@@ -352,7 +377,7 @@ public:
     void set_ss_application_ids_payload(AppId payload, AppidChangeBits& change_bits);
     void set_application_ids_service(AppId service_id, AppidChangeBits& change_bits);
 
-    void examine_ssl_metadata(AppidChangeBits& change_bits);
+    void examine_ssl_metadata(AppidChangeBits& change_bits, bool partial_inspect = false);
     void set_client_appid_data(AppId, AppidChangeBits& change_bits, char* version = nullptr);
     void set_client_appid_data(AppId, char* version = nullptr, bool published=false);
     void set_service_appid_data(AppId, AppidChangeBits& change_bits, char* version = nullptr);
@@ -364,7 +389,7 @@ public:
     void check_tunnel_detection_restart();
     void update_encrypted_app_id(AppId);
     void examine_rtmp_metadata(AppidChangeBits& change_bits);
-    void sync_with_snort_protocol_id(AppId, snort::Packet*);
+    void sync_with_snort_protocol_id(AppId, snort::Packet*, AppidChangeBits&);
     void stop_service_inspection(snort::Packet*,  AppidSessionDirection);
 
     void clear_http_flags();
@@ -389,6 +414,11 @@ public:
         AppidChangeBits& change_bits);
     void publish_appid_event(AppidChangeBits&, const snort::Packet&, bool is_httpx = false,
         uint32_t httpx_stream_index = 0);
+    void publish_shadow_traffic_event(const uint32_t& shadow_traffic_bits,snort::Flow*);
+    void process_shadow_traffic_appids();
+    void check_shadow_traffic_bits(AppId id, uint32_t& shadow_bits, AppId &publishing_appid, bool& is_publishing_set);
+    void check_domain_fronting_status(const std::string& host);
+
 
     bool need_to_delete_tp_conn(ThirdPartyAppIdContext*) const;
 
@@ -593,23 +623,6 @@ public:
         api.service.set_service_port(port);
     }
 
-    void set_tls_host(const AppidChangeBits& change_bits)
-    {
-        if (tsession and change_bits[APPID_TLSHOST_BIT])
-            api.set_tls_host(tsession->get_tls_host());
-    }
-
-    void set_tls_host(const char* tls_host)
-    {
-        api.set_tls_host(tls_host);
-    }
-
-    void set_tls_host()
-    {
-        if (tsession and tsession->is_tls_host_unpublished())
-            api.set_tls_host(tsession->get_tls_host());
-    }
-
     void set_netbios_name(AppidChangeBits& change_bits, const char *name)
     {
         api.set_netbios_name(change_bits, name);
@@ -618,6 +631,11 @@ public:
     void set_netbios_domain(AppidChangeBits& change_bits, const char *domain)
     {
         api.set_netbios_domain(change_bits, domain);
+    }
+
+    void consume_ha_tls_host(const char* tls_host)
+    {
+        api.set_tls_host(tls_host);
     }
 
     OdpContext& get_odp_ctxt() const
@@ -702,6 +720,80 @@ public:
     {
         return client_info_unpublished;
     }
+
+    inline bool is_encrypted_oportunistic_tls_session()
+    {
+        return get_session_flags(APPID_SESSION_OPPORTUNISTIC_TLS) and !flow->flags.data_decrypted;
+    }
+
+    void set_shadow_traffic_bits(uint32_t lv_bits)
+    {
+        appid_shadow_traffic_bits = lv_bits;
+    }
+
+    void reset_shadow_traffic_bits()
+    {
+        appid_shadow_traffic_bits = 0;
+    }
+
+    uint32_t get_shadow_traffic_bits()
+    {
+        return appid_shadow_traffic_bits;
+    }
+
+    void set_shadow_traffic_publishing_appid(AppId id)
+    {
+       shadow_traffic_appid = id;
+    }
+
+    AppId get_shadow_traffic_publishing_appid() const
+    {
+        return shadow_traffic_appid;
+    }
+
+    inline void change_shadow_traffic_bits_to_string (const uint32_t& st_bits,std::string& str) const
+    {
+        std::string tempStr;
+
+        if (st_bits & ShadowTraffic_Type_Encrypted_DNS) {
+            tempStr.append("Encrypted_DNS ");
+        }
+        if (st_bits & ShadowTraffic_Type_Evasive_VPN) {
+            tempStr.append("Evasive_VPN ");
+        }
+        if (st_bits & ShadowTraffic_Type_Multihop_Proxy) {
+            tempStr.append("Multihop_Proxy ");
+        }
+        if (st_bits & ShadowTraffic_Type_Domain_Fronting) {
+            tempStr.append("Domain_Fronting ");
+        }
+        if (!tempStr.empty()) {
+            tempStr.pop_back();
+        }
+
+        str.append(tempStr);
+    }
+
+    void set_cert_key (const std::string& key)
+    {
+        ssl_cert_key = key;
+    }
+
+    const std::string& get_cert_key() const
+    {
+        return ssl_cert_key;
+    }
+
+    void set_previous_shadow_traffic_bits(uint32_t lv_bits)
+    {
+       appid_previous_shadow_traffic_bits = lv_bits;
+    }
+
+    uint32_t get_previous_shadow_traffic_bits()
+    {
+        return appid_previous_shadow_traffic_bits;
+    }
+
 private:
     uint16_t prev_httpx_raw_packet = 0;
 
@@ -725,6 +817,10 @@ private:
     bool no_service_candidate = false;
     bool no_service_inspector = false;
     bool client_info_unpublished = false;
+    string ssl_cert_key;
+    uint32_t appid_shadow_traffic_bits = 0;
+    uint32_t appid_previous_shadow_traffic_bits = 0;
+    AppId shadow_traffic_appid = APP_ID_NONE;
 };
 
 #endif

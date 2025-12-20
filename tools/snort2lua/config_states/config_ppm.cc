@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -114,6 +114,7 @@ bool Ppm::convert(std::istringstream& data_stream)
             {
                 table_api.add_diff_option_comment("suspend-timeout", "max_suspend_time");
                 table_api.add_comment("seconds changed to milliseconds");
+                // coverity[tainted_scalar]
                 tmpval = table_api.add_option("max_suspend_time", opt * 1000);
             }
 

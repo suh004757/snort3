@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -26,6 +26,7 @@
 
 #include "helpers/discovery_filter.h"
 #include "host_tracker/host_cache.h"
+#include "host_tracker/host_cache_segmented.h"
 #include "protocols/packet.h"
 
 #ifdef UNIT_TEST
@@ -102,14 +103,14 @@ RnaTracker RNAFlow::get_tracker(const Packet* p, DiscoveryFilter& filter)
     return rt;
 }
 
-void RNAFlow::set_server(RnaTracker& ht)
+void RNAFlow::set_server(const RnaTracker& ht)
 {
     rna_mutex.lock();
     serverht = ht;
     rna_mutex.unlock();
 }
 
-void RNAFlow::set_client(RnaTracker& ht)
+void RNAFlow::set_client(const RnaTracker& ht)
 {
     rna_mutex.lock();
     clientht = ht;
@@ -123,8 +124,8 @@ TEST_CASE("RNA Flow", "[get_tracker]")
 {
     timeval curr_time;
     Packet p;
-    Flow flow;
-    p.flow=&flow;
+    Flow* flow = new Flow();
+    p.flow=flow;
 
     DiscoveryFilter filter("");
     RnaTracker ht(new HostTracker);
@@ -135,6 +136,11 @@ TEST_CASE("RNA Flow", "[get_tracker]")
 
     RnaTracker rt;
     uint32_t last_seen;
+
+    InspectionPolicy ins;
+    set_inspection_policy(&ins);
+    NetworkPolicy net;
+    set_network_policy(&net);
 
     // test the server path
     curr_time.tv_sec = 12345678;
@@ -156,7 +162,9 @@ TEST_CASE("RNA Flow", "[get_tracker]")
     last_seen = ht->get_last_seen();
     CHECK(last_seen == curr_time.tv_sec);
 
-    flow.free_flow_data();
+    flow->free_flow_data();
+
+    delete flow;
 }
 
 #endif

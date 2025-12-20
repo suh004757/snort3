@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -148,8 +148,6 @@ bool HttpQueryParser::parse_key(Parameter& p)
 
 bool HttpQueryParser::parse_value(Parameter& p)
 {
-    const uint8_t* amp;
-    const uint8_t* semi;
     const uint8_t* term;
 
     if ( index >= buffer_len )
@@ -160,15 +158,7 @@ bool HttpQueryParser::parse_value(Parameter& p)
     unsigned remaining = buffer_len - index;
 
     // locate delimiter
-    amp = (const uint8_t*)memchr(p.value, '&', remaining);
-    semi = (const uint8_t*)memchr(p.value, ';', remaining);
-
-    if ( amp && !semi )
-        term = amp;
-    else if ( !amp && semi )
-        term = semi;
-    else
-        term = (amp < semi) ? amp : semi;
+    term = (const uint8_t*)memchr(p.value, '&', remaining);
 
     if ( !term )
     {

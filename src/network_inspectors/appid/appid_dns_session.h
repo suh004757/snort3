@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2017-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2017-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,6 +23,7 @@
 #define APPID_DNS_SESSION_H
 
 #include <string>
+
 #include "pub_sub/appid_events.h"
 
 #define DNS_GOT_QUERY    0x01
@@ -43,6 +44,8 @@ public:
         host_offset = 0;
         record_type = 0;
         ttl = 0;
+        options_offset = 0;
+        doh = false;
     }
 
     uint8_t get_state() const
@@ -78,10 +81,19 @@ public:
     const char* get_host() const
     { return host.c_str(); }
 
-    void set_host(char* host, AppidChangeBits& change_bits)
+    void set_host(const char* host, AppidChangeBits& change_bits, bool request)
     {
         this->host = host;
-        change_bits.set(APPID_DNS_HOST_BIT);
+        if (request)
+        {
+            change_bits.reset(APPID_DNS_RESPONSE_HOST_BIT);
+            change_bits.set(APPID_DNS_REQUEST_HOST_BIT);
+        }
+        else
+        {
+            change_bits.reset(APPID_DNS_REQUEST_HOST_BIT);
+            change_bits.set(APPID_DNS_RESPONSE_HOST_BIT);
+        }
     }
 
     uint32_t get_host_len() const
@@ -93,6 +105,18 @@ public:
     void set_host_offset(uint16_t hostOffset)
     { host_offset = hostOffset; }
 
+    uint16_t get_options_offset() const
+    { return options_offset; }
+
+    void set_options_offset(uint16_t optionsOffset)
+    { options_offset = optionsOffset; }
+
+    void set_doh(bool Doh)
+    { doh = Doh; }
+
+    bool is_doh() const
+    { return doh; }
+
 protected:
     uint8_t state = 0;
     uint8_t response_type = 0;
@@ -101,5 +125,7 @@ protected:
     uint32_t ttl = 0;
     std::string host;
     uint16_t host_offset = 0;
+    uint16_t options_offset = 0;
+    bool doh = false;
 };
 #endif

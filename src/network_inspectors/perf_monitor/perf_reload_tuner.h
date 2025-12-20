@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2019-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2019-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,6 +28,9 @@ class PerfMonReloadTuner : public snort::ReloadResourceTuner
 public:
     explicit PerfMonReloadTuner(size_t memcap) : memcap(memcap) { }
     ~PerfMonReloadTuner() override = default;
+
+    const char* name() const override
+        { return "PerfMonReloadTuner"; }
 
     bool tinit() override;
 

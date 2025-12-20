@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -48,7 +48,7 @@ public:
     virtual int process(snort::Packet*) { return 0; }
 
     virtual void restart(snort::Packet*) { }
-    virtual void precheck(snort::Packet*) { }
+    virtual bool precheck(snort::Packet*) { return false; }
     virtual void clear() = 0;
     virtual void cleanup(snort::Packet* = nullptr) { clear(); }
 
@@ -70,15 +70,16 @@ public:
 
     virtual void set_extra_data(snort::Packet*, uint32_t /*flag*/) { }
 
-    virtual bool is_sequenced(uint8_t /*dir*/) { return true; }
-    virtual bool are_packets_missing(uint8_t /*dir*/) { return false; }
-    virtual bool are_client_segments_queued() { return false; }
+    virtual bool is_sequenced(uint8_t /*dir*/) const { return true; }
+    virtual bool are_packets_missing(uint8_t /*dir*/) const { return false; }
+    virtual bool are_client_segments_queued() const { return false; }
 
     virtual void disable_reassembly(snort::Flow*) { }
-    virtual uint8_t get_reassembly_direction() { return SSN_DIR_NONE; }
-    virtual uint8_t missing_in_reassembled(uint8_t /*dir*/) { return SSN_MISSING_NONE; }
+    virtual uint8_t get_reassembly_direction() const { return SSN_DIR_NONE; }
+    virtual uint8_t missing_in_reassembled(uint8_t /*dir*/) const { return SSN_MISSING_NONE; }
 
     virtual bool set_packet_action_to_hold(snort::Packet*) { return false; }
+    virtual void count_stale_packet() { }
 
 protected:
     Session(snort::Flow* f) { flow = f; }
@@ -96,7 +97,8 @@ public:
     { CountType::SUM, "created", module " session trackers created" }, \
     { CountType::SUM, "released", module " session trackers released" }, \
     { CountType::SUM, "timeouts", module " session timeouts" }, \
-    { CountType::SUM, "prunes", module " session prunes" }
+    { CountType::SUM, "prunes", module " session prunes" }, \
+    { CountType::SUM, "stale_packets", module " stale packets" }
 
 // See above. Add to end of stats array.
 #define SESSION_STATS \
@@ -105,7 +107,8 @@ public:
     PegCount created; \
     PegCount released; \
     PegCount timeouts; \
-    PegCount prunes
+    PegCount prunes; \
+    PegCount stale_packets
 
 // Do not change the semantics of max. Max = the highest seen during the perf interval.
 // To obtain max over the entire run, determine the maximum of reported max pegs.

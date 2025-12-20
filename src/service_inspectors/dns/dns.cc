@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -27,19 +27,23 @@
 
 #include "dns.h"
 
+#include "appid/application_ids.h"
 #include "detection/detection_engine.h"
+#include "flow/stream_flow.h"
 #include "log/messages.h"
 #include "profiler/profiler.h"
-#include "protocols/packet.h"
+#include "pub_sub/dns_events.h"
+#include "pub_sub/intrinsic_event_ids.h"
 #include "stream/stream.h"
 
+#include "dns_config.h"
 #include "dns_module.h"
+#include "dns_payload_event_handler.h"
 #include "dns_splitter.h"
 
 using namespace snort;
 
 #define MAX_UDP_PAYLOAD 0x1FFF
-#define DNS_RR_PTR 0xC0
 
 THREAD_LOCAL ProfileStats dnsPerfStats;
 THREAD_LOCAL DnsStats dnsstats;
@@ -49,22 +53,24 @@ const PegInfo dns_peg_names[] =
     { CountType::SUM, "packets", "total packets processed" },
     { CountType::SUM, "requests", "total dns requests" },
     { CountType::SUM, "responses", "total dns responses" },
+    { CountType::SUM, "dns_over_udp", "total dns packets over udp" },
+    { CountType::SUM, "dns_over_tcp", "total dns packets over tcp" },
+    { CountType::SUM, "dns_over_http1", "total dns packets over http/1.1" },
+    { CountType::SUM, "dns_over_http2", "total dns packets over http/2" },
+    { CountType::SUM, "dns_over_http3", "total dns packets over http/3" },
+    { CountType::SUM, "dns_over_quic", "total dns packets over quic" },
     { CountType::NOW, "concurrent_sessions", "total concurrent dns sessions" },
     { CountType::MAX, "max_concurrent_sessions", "maximum concurrent dns sessions" },
+    { CountType::SUM, "aborted_sessions", "total dns sessions aborted" },
+
 
     { CountType::END, nullptr, nullptr }
 };
-
-/*
- * Function prototype(s)
- */
-static void snort_dns(Packet* p);
 
 unsigned DnsFlowData::inspector_id = 0;
 
 DnsFlowData::DnsFlowData() : FlowData(inspector_id)
 {
-    memset(&session, 0, sizeof(session));
     dnsstats.concurrent_sessions++;
     if(dnsstats.max_concurrent_sessions < dnsstats.concurrent_sessions)
         dnsstats.max_concurrent_sessions = dnsstats.concurrent_sessions;
@@ -76,24 +82,60 @@ DnsFlowData::~DnsFlowData()
     dnsstats.concurrent_sessions--;
 }
 
-static DNSData* SetNewDNSData(Packet* p)
+unsigned DnsUdpFlowData::inspector_id = 0;
+
+DnsUdpFlowData::DnsUdpFlowData() : FlowData(inspector_id) {}
+
+bool DNSData::publish_response() const
+{
+    return (dns_config->publish_response and state == DNS_RESP_STATE_ANS_RR);
+}
+
+bool DNSData::has_events() const
+{
+    return !dns_events.empty();
+}
+
+static DNSData* SetNewDNSData(Packet* p, bool udp)
 {
     DnsFlowData* fd;
 
-    if (p->is_udp())
+    if (udp)
         return nullptr;
 
     fd = new DnsFlowData;
-
+    fd->session.dns_events.set_packet(p);
     p->flow->set_flow_data(fd);
+
     return &fd->session;
 }
 
-static DNSData* get_dns_session_data(Packet* p, bool from_server, DNSData& udpSessionData)
+bool DNSData::valid_dns(const DNSHdr& dns_header) const
+{
+    // Check QR bit (Query/Response)
+    bool is_query = ((dns_header.flags & 0x8000) == 0);
+
+    // Check Opcode (should be 0 for standard queries)
+    uint16_t opcode = (dns_header.flags & 0x7800) >> 11;
+    if (opcode > 2) 
+        return false;
+
+    // Check for reserved bits and RCODE
+    if (dns_header.flags & 0x7800)
+        return false;
+
+    // Validate Recursion bits (RA should not be set in a query)
+    bool ra_bit = (dns_header.flags & 0x0080) != 0;
+    if (is_query && ra_bit) 
+        return false;
+
+    return true;
+}
+
+DNSData* get_dns_session_data(Packet* p, bool from_server, DNSData& udpSessionData, bool udp)
 {
     DnsFlowData* fd;
-
-    if (p->is_udp())
+    if (udp)
     {
         if(p->dsize > MAX_UDP_PAYLOAD)
             return nullptr;
@@ -108,13 +150,17 @@ static DNSData* get_dns_session_data(Packet* p, bool from_server, DNSData& udpSe
             if (p->dsize < (sizeof(DNSHdr)))
                 return nullptr;
         }
-
-        memset(&udpSessionData, 0, sizeof(udpSessionData));
+        udpSessionData.dns_events.set_packet(p);
         return &udpSessionData;
     }
 
-    fd = (DnsFlowData*)((p->flow)->get_flow_data(DnsFlowData::inspector_id));
-    return fd ? &fd->session : nullptr;
+    fd = static_cast<DnsFlowData*>((p->flow)->get_flow_data(DnsFlowData::inspector_id));
+    if (fd)
+    {
+        fd->session.dns_events.set_packet(p);
+        return &fd->session;
+    }
+    return nullptr;
 }
 
 static uint16_t ParseDNSHeader(
@@ -280,7 +326,7 @@ static uint16_t ParseDNSHeader(
 }
 
 static uint16_t ParseDNSName(
-    const unsigned char* data, uint16_t bytes_unused, DNSData* dnsSessionData)
+    const unsigned char* data, uint16_t bytes_unused, DNSData* dnsSessionData, bool parse_dns_name = false)
 {
     uint16_t bytes_required = dnsSessionData->curr_txt.txt_len -
         dnsSessionData->curr_txt.txt_bytes_seen;
@@ -338,7 +384,27 @@ static uint16_t ParseDNSName(
                 {
                     /* If this one is a relative offset, read that extra byte */
                     dnsSessionData->curr_txt.offset |= *data;
+                    if (dnsSessionData->length > 0)
+                        dnsSessionData->curr_txt.offset += 2; // first two bytes are length in TCP
+
+                    if (parse_dns_name && dnsSessionData->data.size() > dnsSessionData->curr_txt.offset)
+                    {
+                        // If the name field is a pointer, then parse the name field at that offset only if
+                        // the offset is within the bounds of the data buffer.
+                        dnsSessionData->curr_txt.name_state = DNS_RESP_STATE_NAME_SIZE;
+                        return ParseDNSName(&dnsSessionData->data[0] + dnsSessionData->curr_txt.offset,
+                            dnsSessionData->bytes_unused, dnsSessionData, parse_dns_name);
+                    }
                 }
+
+                if (parse_dns_name)
+                {
+                    if (!dnsSessionData->curr_txt.dns_name.empty())
+                        dnsSessionData->curr_txt.dns_name += ".";
+
+                    dnsSessionData->curr_txt.dns_name.append(reinterpret_cast<const char*>(data), bytes_required);
+                }
+
                 data += bytes_required;
                 dnsSessionData->bytes_seen_curr_rec += bytes_required;
                 dnsSessionData->curr_txt.txt_bytes_seen += bytes_required;
@@ -378,13 +444,14 @@ static uint16_t ParseDNSQuestion(
 
     if (dnsSessionData->curr_rec_state < DNS_RESP_STATE_Q_NAME_COMPLETE)
     {
-        uint16_t new_bytes_unused = ParseDNSName(data, bytes_unused, dnsSessionData);
+        uint16_t new_bytes_unused = ParseDNSName(data, bytes_unused, dnsSessionData, true);
         uint16_t bytes_used = bytes_unused - new_bytes_unused;
 
         if (dnsSessionData->curr_txt.name_state == DNS_RESP_STATE_NAME_COMPLETE)
         {
+            dnsSessionData->resp_query = dnsSessionData->curr_txt.dns_name;
             dnsSessionData->curr_rec_state = DNS_RESP_STATE_Q_TYPE;
-            memset(&dnsSessionData->curr_txt, 0, sizeof(DNSNameState));
+            dnsSessionData->curr_txt = DNSNameState();
             data = data + bytes_used;
             bytes_unused = new_bytes_unused;
 
@@ -444,20 +511,24 @@ static uint16_t ParseDNSQuestion(
 }
 
 static uint16_t ParseDNSAnswer(
-    const unsigned char* data, uint16_t bytes_unused, DNSData* dnsSessionData)
+    const unsigned char* data, uint16_t bytes_unused, DNSData* dnsSessionData,
+    const Packet* p, std::vector<uint16_t>& tabs)
 {
     if ( !bytes_unused )
         return 0;
 
     if (dnsSessionData->curr_rec_state < DNS_RESP_STATE_RR_NAME_COMPLETE)
     {
+        if (dnsSessionData->publish_response())
+            dnsSessionData->cur_fqdn_event = DnsResponseFqdn(data, bytes_unused, dnsSessionData);
+
         uint16_t new_bytes_unused = ParseDNSName(data, bytes_unused, dnsSessionData);
         uint16_t bytes_used = bytes_unused - new_bytes_unused;
 
         if (dnsSessionData->curr_txt.name_state == DNS_RESP_STATE_NAME_COMPLETE)
         {
             dnsSessionData->curr_rec_state = DNS_RESP_STATE_RR_TYPE;
-            memset(&dnsSessionData->curr_txt, 0, sizeof(DNSNameState));
+            dnsSessionData->curr_txt = DNSNameState();
             data = data + bytes_used;
         }
         bytes_unused = new_bytes_unused;
@@ -469,6 +540,7 @@ static uint16_t ParseDNSAnswer(
     switch (dnsSessionData->curr_rec_state)
     {
     case DNS_RESP_STATE_RR_TYPE:
+        tabs.emplace_back(data - p->data);
         dnsSessionData->curr_rr.type = (uint8_t)*data << 8;
         data++;
 
@@ -533,7 +605,6 @@ static uint16_t ParseDNSAnswer(
             if ( !--bytes_unused )
                 return 0;
         }
-        dnsSessionData->curr_rec_state = DNS_RESP_STATE_RR_RDLENGTH;
         // Fall through
 
     case DNS_RESP_STATE_RR_RDLENGTH:
@@ -555,6 +626,53 @@ static uint16_t ParseDNSAnswer(
     }
 
     return bytes_unused;
+}
+
+// Get the DNS transaction ID from a UDP packet's data field
+static inline uint16_t get_udp_trans_id(Packet* p)
+{
+    // The length of packet's data field should have already been validated
+    return (static_cast<uint16_t>(p->data[0]) << 8) | static_cast<uint16_t>(p->data[1]);
+}
+
+// Check if the DNS transaction ID is found in the UDP packet's flow data object
+static bool is_in_udp_flow(Packet* p, uint16_t trans_id)
+{
+    bool found = false;
+    DnsUdpFlowData* udp_flow_data = static_cast<DnsUdpFlowData*>((p->flow)->get_flow_data(DnsUdpFlowData::inspector_id));
+    if (udp_flow_data)
+        found = udp_flow_data->trans_ids.find(trans_id) != udp_flow_data->trans_ids.end();
+    return found;
+}
+
+// Add DNS transaction ID to the UDP packet's flow data object
+static void add_to_udp_flow(Packet* p, uint16_t trans_id)
+{
+    DnsUdpFlowData* udp_flow_data = static_cast<DnsUdpFlowData*>((p->flow)->get_flow_data(DnsUdpFlowData::inspector_id));
+    if (!udp_flow_data)
+    {
+        udp_flow_data = new DnsUdpFlowData();
+        p->flow->set_flow_data(udp_flow_data);
+    }
+    udp_flow_data->trans_ids.emplace(trans_id);
+}
+
+// Remove DNS transaction ID from the UDP packet's flow data object
+static void rm_from_udp_flow(Packet* p, uint16_t trans_id, bool is_payload)
+{
+    DnsUdpFlowData* udp_flow_data = static_cast<DnsUdpFlowData*>((p->flow)->get_flow_data(DnsUdpFlowData::inspector_id));
+    bool should_close = true;
+    if (udp_flow_data)
+    {
+        udp_flow_data->trans_ids.erase(trans_id);
+        should_close = udp_flow_data->trans_ids.empty();
+    }
+    if (should_close && !is_payload)
+    {
+        // Mark the UDP flow as "closed" only when all trans_ids are matched
+        // and removed by DNS-reply packets, or if the flow data object is not found
+        p->flow->session_state |= STREAM_STATE_CLOSED;
+    }
 }
 
 /* The following check is to look for an attempt to exploit
@@ -717,30 +835,53 @@ static uint16_t ParseDNSRData(
         bytes_unused = SkipDNSRData(data, bytes_unused, dnsSessionData);
         break;
     case DNS_RR_TYPE_A:
-    case DNS_RR_TYPE_NS:
+    case DNS_RR_TYPE_AAAA:
+        if (dnsSessionData->publish_response())
+        {
+            dnsSessionData->dns_events.add_fqdn(dnsSessionData->cur_fqdn_event, dnsSessionData->curr_rr.ttl);
+            dnsSessionData->dns_events.add_ip(DnsResponseIp(data, dnsSessionData->curr_rr.type));
+        }
+
+        bytes_unused = SkipDNSRData(data, bytes_unused, dnsSessionData);
+        break;
     case DNS_RR_TYPE_CNAME:
-    case DNS_RR_TYPE_SOA:
-    case DNS_RR_TYPE_WKS:
-    case DNS_RR_TYPE_PTR:
-    case DNS_RR_TYPE_HINFO:
-    case DNS_RR_TYPE_MX:
+        if (dnsSessionData->publish_response())
+            dnsSessionData->dns_events.add_fqdn(dnsSessionData->cur_fqdn_event, dnsSessionData->curr_rr.ttl);
+
         bytes_unused = SkipDNSRData(data, bytes_unused, dnsSessionData);
         break;
     default:
-        /* Not one of the known types.  Stop looking at this session
-         * as DNS. */
-        dnsSessionData->flags |= DNS_FLAG_NOT_DNS;
+        /* An unknown RR type or one w/o special handling, skip */
+        bytes_unused = SkipDNSRData(data, bytes_unused, dnsSessionData);
         break;
     }
 
     return bytes_unused;
 }
 
-static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
+static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData, bool& needNextPacket, bool udp)
 {
     uint16_t bytes_unused = p->dsize;
     int i;
     const unsigned char* data = p->data;
+
+    // For DNS over TCP, it's possible that multiple DNS transactions may be processed in a single TCP connection.
+    // When a new transaction's DNS response message arrives, the reused DNS session's data field may not be empty,
+    // so we must use the field "state" to determine if we are processing a new DNS response message.
+    // For DNS over UDP, a new session data object is created for each DNS response message, so the following condition
+    // is always met as the data field is always empty.
+    if (dnsSessionData->dns_config->publish_response and (dnsSessionData->data.empty() or
+        dnsSessionData->state == DNS_RESP_STATE_LENGTH))
+    {
+        // We are at the beginning of a new DNS response message, so we need to clear the data field
+        // and the event object, which are reused by multiple DNS transactions in a single TCP connection.
+        dnsSessionData->data.resize(bytes_unused);
+        memcpy((void*)&dnsSessionData->data[0], data, bytes_unused);
+        dnsSessionData->bytes_unused = bytes_unused;
+        // For DNS over TCP, the reused event object may hold domain names and IP addresses extracted
+        // from previous DNS response message which must be cleared before processing a new DNS message.
+        dnsSessionData->dns_events.clear_data();
+    }
 
     while (bytes_unused)
     {
@@ -751,7 +892,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
              * if at beginning of a UDP Response.
              */
             if ((dnsSessionData->state == DNS_RESP_STATE_LENGTH) &&
-                p->is_udp())
+                udp)
             {
                 dnsSessionData->state = DNS_RESP_STATE_HDR_ID;
             }
@@ -767,7 +908,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
             }
             else
             {
-                /* No more data */
+                needNextPacket = true;
                 return;
             }
 
@@ -800,7 +941,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
                 }
                 else
                 {
-                    /* No more data */
+                    needNextPacket = true;
                     return;
                 }
             }
@@ -813,13 +954,14 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
         switch (dnsSessionData->state)
         {
         case DNS_RESP_STATE_ANS_RR: /* ANSWERS section */
+            dnsSessionData->answer_tabs.emplace_back(data - p->data);
             for (i=dnsSessionData->curr_rec; i<dnsSessionData->hdr.answers; i++)
             {
-                bytes_unused = ParseDNSAnswer(data, bytes_unused, dnsSessionData);
+                bytes_unused = ParseDNSAnswer(data, bytes_unused, dnsSessionData, p, dnsSessionData->answer_tabs);
 
                 if (bytes_unused == 0)
                 {
-                    /* No more data */
+                    needNextPacket = true;
                     return;
                 }
 
@@ -835,7 +977,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
                     bytes_unused = ParseDNSRData(data, bytes_unused, dnsSessionData);
                     if (dnsSessionData->curr_rec_state != DNS_RESP_STATE_RR_COMPLETE)
                     {
-                        /* Out of data, pick up on the next packet */
+                        needNextPacket = true;
                         return;
                     }
                     else
@@ -847,7 +989,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
                         if (dnsSessionData->curr_rr.type == DNS_RR_TYPE_TXT)
                         {
                             /* Reset the state tracking for this record */
-                            memset(&dnsSessionData->curr_txt, 0, sizeof(DNSNameState));
+                            dnsSessionData->curr_txt = DNSNameState();
                         }
                         data = p->data + (p->dsize - bytes_unused);
                     }
@@ -858,9 +1000,10 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
             dnsSessionData->curr_rec = 0;
         /* Fall through */
         case DNS_RESP_STATE_AUTH_RR: /* AUTHORITIES section */
+            dnsSessionData->auth_tabs.emplace_back(data - p->data);
             for (i=dnsSessionData->curr_rec; i<dnsSessionData->hdr.authorities; i++)
             {
-                bytes_unused = ParseDNSAnswer(data, bytes_unused, dnsSessionData);
+                bytes_unused = ParseDNSAnswer(data, bytes_unused, dnsSessionData, p, dnsSessionData->auth_tabs);
 
                 if (bytes_unused == 0)
                 {
@@ -892,7 +1035,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
                         if (dnsSessionData->curr_rr.type == DNS_RR_TYPE_TXT)
                         {
                             /* Reset the state tracking for this record */
-                            memset(&dnsSessionData->curr_txt, 0, sizeof(DNSNameState));
+                            dnsSessionData->curr_txt = DNSNameState();
                         }
                         data = p->data + (p->dsize - bytes_unused);
                     }
@@ -903,9 +1046,10 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
             dnsSessionData->curr_rec = 0;
         /* Fall through */
         case DNS_RESP_STATE_ADD_RR: /* ADDITIONALS section */
-            for (i=dnsSessionData->curr_rec; i<dnsSessionData->hdr.authorities; i++)
+            dnsSessionData->addl_tabs.emplace_back(data - p->data);
+            for (i=dnsSessionData->curr_rec; i<dnsSessionData->hdr.additionals; i++)
             {
-                bytes_unused = ParseDNSAnswer(data, bytes_unused, dnsSessionData);
+                bytes_unused = ParseDNSAnswer(data, bytes_unused, dnsSessionData, p, dnsSessionData->addl_tabs);
 
                 if (bytes_unused == 0)
                 {
@@ -937,7 +1081,7 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
                         if (dnsSessionData->curr_rr.type == DNS_RR_TYPE_TXT)
                         {
                             /* Reset the state tracking for this record */
-                            memset(&dnsSessionData->curr_txt, 0, sizeof(DNSNameState));
+                            dnsSessionData->curr_txt = DNSNameState();
                         }
                         data = p->data + (p->dsize - bytes_unused);
                     }
@@ -951,12 +1095,72 @@ static void ParseDNSResponseMessage(Packet* p, DNSData* dnsSessionData)
     }
 }
 
-static void snort_dns(Packet* p)
+SfIp DnsResponseIp::get_ip()
 {
+    SfIp ip = {};
+    int family = 0;
+    switch (type)
+    {
+        case DNS_RR_TYPE_A:
+            family = AF_INET;
+            break;
+        case DNS_RR_TYPE_AAAA:
+            family = AF_INET6;
+            break;
+    }
+
+    if (family and strlen((const char*)data))
+        ip.set(data, family);
+
+    return ip;
+}
+
+FqdnTtl DnsResponseFqdn::get_fqdn()
+{
+    std::string dns_name;
+    ParseDNSName(data, bytes_unused, dnsSessionData.get(), true);
+
+    if (dnsSessionData->curr_txt.name_state == DNS_RESP_STATE_NAME_COMPLETE)
+        dnsSessionData->curr_txt.get_dns_name(dns_name);
+
+    return FqdnTtl(dns_name, dnsSessionData->curr_rr.ttl);
+}
+
+void DnsResponseFqdn::update_ttl(uint32_t ttl)
+{
+    dnsSessionData->curr_rr.ttl = ttl;
+}
+
+//-------------------------------------------------------------------------
+// class stuff
+//-------------------------------------------------------------------------
+
+unsigned Dns::pub_id = 0;
+
+Dns::Dns(DnsModule* m)
+{
+    config = m->get_config();
+    assert(config);
+}
+
+Dns::~Dns()
+{
+    delete config;
+}
+
+void Dns::show(const SnortConfig*) const
+{
+    config->show();
+}
+
+void Dns::snort_dns(Packet* p, bool udp, bool is_payload)
+{
+    // cppcheck-suppress unreadVariable
     Profile profile(dnsPerfStats);
 
+    ++dnsstats.packets;
     // For TCP, do a few extra checks...
-    if ( p->has_tcp_data() )
+    if (!udp)
     {
         // If session picked up mid-stream, do not process further.
         // Would be almost impossible to tell where we are in the
@@ -973,13 +1177,13 @@ static void snort_dns(Packet* p)
 
     DNSData udp_session_data;
     // Attempt to get a previously allocated DNS block.
-    DNSData* dnsSessionData = get_dns_session_data(p, from_server, udp_session_data);
+    DNSData* dnsSessionData = get_dns_session_data(p, from_server, udp_session_data, udp);
 
     if (dnsSessionData == nullptr)
     {
         // Check the stream session. If it does not currently
         // have our DNS data-block attached, create one.
-        dnsSessionData = SetNewDNSData(p);
+        dnsSessionData = SetNewDNSData(p, udp);
 
         if ( !dnsSessionData )
             // Could not get/create the session data for this packet.
@@ -989,40 +1193,99 @@ static void snort_dns(Packet* p)
     if (dnsSessionData->flags & DNS_FLAG_NOT_DNS)
         return;
 
+    if (is_payload)
+    {
+        if (p->flow->stream_intf)
+        {
+            AppId appid = p->flow->stream_intf->get_appid_from_stream(p->flow);
+            switch (appid)
+            {
+            case APP_ID_QUIC:
+                dnsstats.dns_over_quic++;
+                break;
+            case APP_ID_HTTP3:
+                dnsstats.dns_over_http3++;
+                break;
+            case APP_ID_HTTP2:
+                dnsstats.dns_over_http2++;
+                break;
+            default:
+                break;
+            }
+        }
+        else
+            dnsstats.dns_over_http1++;
+    }
+    else
+    {
+        if (udp)
+            dnsstats.dns_over_udp++;
+        else
+            dnsstats.dns_over_tcp++;
+    }
+
+    dnsSessionData->dns_config = config;
     if ( from_server )
     {
-        ParseDNSResponseMessage(p, dnsSessionData);
+        uint16_t trans_id = 0;
+        // Always parse the response packet for TCP flows
+        bool should_parse_response = true;
+        if (udp)
+        {
+            // If this is a DNS-over-UDP flow then parse the response packet and publish events
+            // only when the response packet's DNS transaction-ID is found in the flow data object
+            trans_id = get_udp_trans_id(p);
+            should_parse_response = is_in_udp_flow(p, trans_id);
+        }
+
+        if (should_parse_response)
+        {
+            bool needNextPacket = false;
+            ParseDNSResponseMessage(p, dnsSessionData, needNextPacket, udp);
+            trans_id = dnsSessionData->hdr.id;
+
+            if (!dnsSessionData->valid_dns(dnsSessionData->hdr))
+            {
+                dnsSessionData->flags |= DNS_FLAG_NOT_DNS;
+                return;
+            }
+
+            if (!needNextPacket and dnsSessionData->has_events())
+                DataBus::publish(Dns::get_pub_id(), DnsEventIds::DNS_RESPONSE_DATA, dnsSessionData->dns_events);
+
+            DnsResponseEvent dns_response_event(*dnsSessionData, p);
+            DataBus::publish(Dns::get_pub_id(), DnsEventIds::DNS_RESPONSE, dns_response_event, p->flow);
+        }
+
+        if (udp)
+            rm_from_udp_flow(p, trans_id, is_payload);
     }
     else
     {
         dnsstats.requests++;
+        if (udp)
+            add_to_udp_flow(p, get_udp_trans_id(p));
     }
 }
-
-//-------------------------------------------------------------------------
-// class stuff
-//-------------------------------------------------------------------------
-
-class Dns : public Inspector
-{
-public:
-    Dns(DnsModule*);
-
-    void eval(Packet*) override;
-    StreamSplitter* get_splitter(bool) override;
-};
-
-Dns::Dns(DnsModule*)
-{ }
 
 void Dns::eval(Packet* p)
 {
     // precondition - what we registered for
-    assert((p->is_udp() and p->dsize and p->data) or p->has_tcp_data());
+    assert((p->is_udp() and p->dsize and p->data) or p->has_tcp_data() or p->has_udp_quic_data());
     assert(p->flow);
+    if (p->has_udp_quic_data()) // DNS over QUIC follows DNS over TCP
+        snort_dns(p, false, true);
+    else
+        snort_dns(p, p->is_udp());
+}
 
-    ++dnsstats.packets;
-    snort_dns(p);
+bool Dns::configure(snort::SnortConfig*)
+{
+    if ( !pub_id )
+        pub_id = DataBus::get_id(dns_pub_key);
+
+    DataBus::subscribe(intrinsic_pub_key, IntrinsicEventIds::DNS_PAYLOAD, new DnsPayloadEventHandler(*this));
+    return true;
 }
 
 StreamSplitter* Dns::get_splitter(bool c2s)
@@ -1043,11 +1306,12 @@ static void mod_dtor(Module* m)
 static void dns_init()
 {
     DnsFlowData::init();
+    DnsUdpFlowData::init();
 }
 
 static Inspector* dns_ctor(Module* m)
 {
-    DnsModule* mod = (DnsModule*)m;
+    DnsModule* mod = static_cast<DnsModule*>(m);
     return new Dns(mod);
 }
 
@@ -1091,6 +1355,10 @@ SO_PUBLIC const BaseApi* snort_plugins[] =
     nullptr
 };
 #else
-const BaseApi* sin_dns = &dns_api.base;
+const BaseApi* sin_dns[] =
+{
+    &dns_api.base,
+    nullptr
+};
 #endif
 

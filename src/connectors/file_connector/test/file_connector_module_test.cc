@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -24,6 +24,7 @@
 #endif
 
 #include "connectors/file_connector/file_connector_module.h"
+#include "main/thread_config.h"
 #include "profiler/profiler.h"
 
 #include <CppUTest/CommandLineTestRunner.h>
@@ -31,16 +32,20 @@
 
 using namespace snort;
 
+
 THREAD_LOCAL SimpleStats file_connector_stats;
 THREAD_LOCAL ProfileStats file_connector_perfstats;
 
 void show_stats(PegCount*, const PegInfo*, unsigned, const char*) { }
-void show_stats(PegCount*, const PegInfo*, const IndexVec&, const char*, FILE*) { }
+void show_stats(PegCount*, const PegInfo*, const std::vector<unsigned>&, const char*, FILE*) { }
 
 namespace snort
 {
 char* snort_strdup(const char* s)
 { return strdup(s); }
+unsigned get_instance_id()
+{ return 0; }
+unsigned ThreadConfig::get_instance_max() { return 1; }
 }
 
 TEST_GROUP(file_connector_module)
@@ -51,12 +56,12 @@ TEST(file_connector_module, test)
 {
     Value connector_val("rx");
     Value name_val("rx");
-    Value format_val("binary");
+    Value format_val(true);
     Value direction_val("receive");
     Parameter direction_param =
         {"direction", Parameter::PT_ENUM, "receive | transmit | duplex", nullptr, "direction"};
     Parameter format_param =
-        {"format", Parameter::PT_ENUM, "binary | text", nullptr, "format"};
+        {"text_format", Parameter::PT_BOOL, nullptr, "false", "format"};
     Parameter connector_param =
         {"connector", Parameter::PT_STRING, nullptr, nullptr, "connector"};
     Parameter name_param =
@@ -74,27 +79,19 @@ TEST(file_connector_module, test)
     module.set("file_connector.name", name_val, nullptr);
     module.set("file_connector.direction", direction_val, nullptr);
     module.set("file_connector.connector", connector_val, nullptr);
-    module.set("file_connector.format", format_val, nullptr);
+    module.set("file_connector.text_format", format_val, nullptr);
     module.end("file_connector", 1, nullptr);
     module.end("file_connector", 0, nullptr);
 
-    FileConnectorConfig::FileConnectorConfigSet* config_set = module.get_and_clear_config();
+    ConnectorConfig::ConfigSet config_set = module.get_and_clear_config();
 
-    CHECK(config_set != nullptr);
+    CHECK(1 == config_set.size());
 
-    CHECK(config_set->size() == 1);
-
-    FileConnectorConfig config = *(config_set->front());
-    CHECK(config.name == "rx");
-    CHECK(config.connector_name == "rx");
-    CHECK(config.direction == Connector::CONN_RECEIVE);
-    CHECK(config.text_format == false);
-
-    for ( auto conf : *config_set )
-        delete conf;
-
-    config_set->clear();
-    delete config_set;
+    const FileConnectorConfig& config = static_cast<const FileConnectorConfig&>(*config_set.front());
+    CHECK("rx" == config.name);
+    CHECK("rx" == config.connector_name);
+    CHECK(Connector::CONN_RECEIVE == config.direction);
+    CHECK(true == config.text_format);
 }
 
 int main(int argc, char** argv)

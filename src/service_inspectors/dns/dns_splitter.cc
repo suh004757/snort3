@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,13 +25,27 @@
 
 #include <cassert>
 
+#include "log/messages.h"
+#include "protocols/packet.h"
+
+#include "dns.h"
+#include "dns_module.h"
+
 using namespace snort;
 
 StreamSplitter::Status DnsSplitter::scan(
-    Packet*, const uint8_t* data, uint32_t len,
+    Packet* p, const uint8_t* data, uint32_t len,
     uint32_t, uint32_t* fp)
 {
     assert(len > 0);
+
+    DnsFlowData* fd;
+    fd = (DnsFlowData*)((p->flow)->get_flow_data(DnsFlowData::inspector_id));
+    if (fd && (fd->session.flags & DNS_FLAG_NOT_DNS))
+    {
+        dnsstats.aborted_sessions++;
+        return ABORT;
+    }
 
     if ( partial )
     {

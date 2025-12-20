@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2012-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -38,12 +38,12 @@ const std::string VerdictName[] =
 {"Unknown", "Log", "Stop", "Block", "Reset", "Pending", "Stop Capture", "INVALID"};
 
 class FileConfig;
+class FileInspect;
 class FileSegments;
 
 namespace snort
 {
 class FileCapture;
-class FileInspect;
 class Flow;
 
 class SO_PUBLIC FileInfo
@@ -57,11 +57,21 @@ public:
     void set_file_type(uint64_t index);
     void set_file_name(const char* file_name, uint32_t name_size);
     void set_url(const char* url, uint32_t url_size);
-    std::string& get_file_name();
-    std::string& get_url();
+    void set_host(const char* host_name, uint32_t host_size);
+
+    void set_weak_url(const char* url_name, uint32_t url_size);
+    void set_weak_file_name(const char* file_name, uint32_t name_size);
+
+    const std::string& get_file_name() const;
+    const std::string& get_url() const;
+    const std::string& get_host_name() const;
+    
+    void unset_file_name();
+    void reset_sha();
     // Whether file name has been set (could be empty file name)
     bool is_file_name_set() const { return file_name_set; }
     bool is_url_set() const { return url_set; }
+    bool is_host_set() const { return host_set; }
 
     void set_file_size(uint64_t size);
     uint64_t get_file_size() const;
@@ -82,7 +92,10 @@ public:
     void set_policy_id(uint32_t id);
     uint32_t get_policy_id();
     void set_file_data(UserFileDataBase* fd);
-    UserFileDataBase* get_file_data();
+    UserFileDataBase* get_file_data() const;
+    void copy(const FileInfo& other, bool clear_data = true);
+    void reset();
+    void set_capture_file_data(const uint8_t* file_data, uint32_t size);
     // Preserve the file in memory until it is released
     // The file reserved will be returned and it will be detached from file context/session
     FileCaptureState reserve_file(FileCapture*& dest);
@@ -95,15 +108,28 @@ public:
     std::mutex user_file_data_mutex;
     struct timeval pending_expire_time = {0, 0};
 
+    void set_re_eval();
+    bool has_to_re_eval();
+    void unset_re_eval();
+
+    void set_partial_flag(bool partial);
+    bool is_partial_download() const;
+
+    void serialize(char* buffer, uint16_t buffer_len);
+    void deserialize(const char* buffer, uint16_t buffer_len);
+
 protected:
     std::string file_name;
     bool file_name_set = false;
     std::string url;
     bool url_set = false;
+    std::string host_name;
+    bool host_set = false;
     uint64_t file_size = 0;
     FileDirection direction = FILE_DOWNLOAD;
     uint32_t file_type_id = SNORT_FILE_TYPE_CONTINUE;
     uint8_t* sha256 = nullptr;
+    bool is_sha256_set = false;
     uint64_t file_id = 0;
     FileCapture* file_capture = nullptr;
     bool file_type_enabled = false;
@@ -113,14 +139,18 @@ protected:
     uint32_t policy_id = 0;
     UserFileDataBase* user_file_data = nullptr;
 
-private:
-    void copy(const FileInfo& other);
+    // Flag which indicates that the file requires re-eval even though it was fully processed before.
+    // If "true" and the policy was checked - has to be set to "false" again.
+    bool re_eval = false;
+    // Indicates that file transmission goes through 206 HTTP Partial Content
+    bool is_partial = false;
 };
 
 class SO_PUBLIC FileContext : public FileInfo
 {
 public:
     FileContext();
+    FileContext (FileInspect* ins);
     ~FileContext() override;
 
     void check_policy(Flow*, FileDirection, FilePolicyBase*);
@@ -154,6 +184,13 @@ public:
     bool is_cacheable() { return cacheable; }
     bool segments_queued() { return (file_segments != nullptr); }
 
+    // Configuration functions
+    void remove_segments();
+    void reset();
+    void set_config(FileConfig* fc) { config = fc; }
+    FileConfig* get_config() { return config; }
+    void set_inspector(FileInspect* ins) { inspector = ins; }
+    FileInspect* get_inspector() { return inspector; }
 private:
     uint64_t processed_bytes = 0;
     void* file_type_context;

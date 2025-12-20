@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,6 +28,8 @@
 
 #include "detection/detection_engine.h"
 #include "flow/flow.h"
+#include "main/snort_config.h"
+#include "main/thread_config.h"
 #include "packet_io/active.h"
 #include "protocols/packet.h"
 #include "utils/util.h"
@@ -52,14 +54,12 @@ uint32_t Active::send_data(snort::Packet*, EncodeFlags, unsigned char const*, un
     return 1;
 }
 
-void Active::block_session(snort::Packet*, bool) { }
-void DetectionEngine::disable_all(snort::Packet*) { }
-Flow::Flow()
+void Active::block_session(snort::Packet* p, bool force)
 {
-    gadget = nullptr;
-    flow_state = Flow::FlowState::SETUP;
+    if (force and p->flow)
+        p->flow->set_state(Flow::FlowState::BLOCK);
 }
-
+void DetectionEngine::disable_all(snort::Packet*) { }
 Flow::~Flow() = default;
 IpsContext::IpsContext(unsigned int) { }
 IpsContext::~IpsContext() = default;
@@ -67,6 +67,9 @@ DataBus::DataBus() = default;
 DataBus::~DataBus() = default;
 SnortConfig::SnortConfig(snort::SnortConfig const*, const char*) { }
 SnortConfig::~SnortConfig() = default;
+unsigned get_instance_id()
+{ return 0; }
+unsigned ThreadConfig::get_instance_max() { return 1; }
 
 IpsContext ips_context;
 SnortConfig conf;
@@ -86,6 +89,7 @@ Packet::~Packet() = default;
 int DetectionEngine::queue_event(unsigned int, unsigned int) { return 0; }
 FlowData::~FlowData() = default;
 FlowData::FlowData(unsigned int, snort::Inspector*) { }
+FlowDataStore::~FlowDataStore() = default;
 
 // Inspector mocks, used by MockInspector class
 InspectApi mock_api;
@@ -101,7 +105,7 @@ class StreamSplitter* Inspector::get_splitter(bool) { return nullptr; }
 }
 
 void show_stats(PegCount*, const PegInfo*, unsigned, const char*) { }
-void show_stats(PegCount*, const PegInfo*, const IndexVec&, const char*, FILE*) { }
+void show_stats(PegCount*, const PegInfo*, const std::vector<unsigned>&, const char*, FILE*) { }
 
 // MockInspector class
 
@@ -130,7 +134,7 @@ InjectionReturnStatus PayloadInjector::get_http2_payload(InjectionControl,
     return translation_status;
 }
 
-// Mocks for snort::Flow::get_flow_data
+// Mocks for snort::FlowDataStore::get
 
 unsigned Http2FlowData::inspector_id = 0;
 Http2Stream::~Http2Stream() = default;
@@ -152,7 +156,8 @@ Http2FlowData::~Http2FlowData() = default;
 Http2FlowData http2_flow_data(nullptr);
 void Http2FlowData::set_mid_frame(bool val) { continuation_expected[SRC_SERVER] = val; }
 bool Http2FlowData::is_mid_frame() const { return continuation_expected[SRC_SERVER]; }
-FlowData* snort::Flow::get_flow_data(unsigned int) const { return &http2_flow_data; }
+FlowData* FlowDataStore::get(unsigned) const
+{ return &http2_flow_data; }
 
 TEST_GROUP(payload_injector_test)
 {

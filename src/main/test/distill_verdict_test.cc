@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,6 +27,7 @@
 
 #include "framework/data_bus.h"
 #include "main/analyzer.h"
+#include "main/thread_config.h"
 #include "memory/memory_cap.h"
 #include "packet_io/sfdaq_instance.h"
 #include "packet_io/sfdaq.h"
@@ -51,8 +52,34 @@ void Flow::trust() { }
 
 SFDAQInstance* SFDAQ::get_local_instance() { return nullptr; }
 
+
+unsigned int get_random_seed()
+{ return 3193; }
 unsigned DataBus::get_id(const PubKey&)
 { return 0; }
+void ThreadConfig::update_thread_status(bool) {}
+void ThreadConfig::kick_watchdog() {}
+
+// Mock the log function to copy the log message
+char captured_log[64];
+void LogMessage(const char* format, va_list& args)
+{
+    vsnprintf(captured_log, sizeof(captured_log),format, args);
+}
+void LogMessage(const char* format,...)
+{
+    va_list args;
+    va_start(args, format);
+    LogMessage(format, args);
+    va_end(args);
+}
+}
+
+const FlowCacheConfig& FlowControl::get_flow_cache_config() const
+{
+    static FlowCacheConfig cfg;
+    cfg.allowlist_cache = true;
+    return cfg;
 }
 
 using namespace snort;
@@ -76,7 +103,7 @@ TEST_GROUP(distill_verdict_tests)
         pkt.action = &active_action;
         di = new SFDAQInstance(nullptr, 0, nullptr);
         pkt.daq_instance = di;
-        analyzer = new Analyzer(di, 0, nullptr);
+        analyzer = new Analyzer(di, 0, nullptr, 0, 40);
     }
 
     void teardown() override
@@ -172,6 +199,10 @@ TEST(distill_verdict_tests, deferred_trust_prevent_whitelist)
     mock().checkExpectations();
 }
 
+TEST(distill_verdict_tests, logmessage_verify)
+{
+   STRCMP_EQUAL(captured_log, "Retry queue interval is: 40 ms\n");
+}
 //-------------------------------------------------------------------------
 // main
 //-------------------------------------------------------------------------

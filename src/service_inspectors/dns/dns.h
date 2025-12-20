@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -22,7 +22,13 @@
 #ifndef DNS_H
 #define DNS_H
 
+#include <set>
+
 #include "flow/flow.h"
+#include "protocols/packet.h"
+#include "pub_sub/dns_events.h"
+
+#include "dns_module.h"
 
 // Implementation header with definitions, datatypes and flowdata class for
 // DNS service inspector.
@@ -33,12 +39,12 @@
 
 struct DNSHdr
 {
-    uint16_t id;
-    uint16_t flags;
-    uint16_t questions;
-    uint16_t answers;
-    uint16_t authorities;
-    uint16_t additionals;
+    uint16_t id = 0;
+    uint16_t flags = 0;
+    uint16_t questions = 0;
+    uint16_t answers = 0;
+    uint16_t authorities = 0;
+    uint16_t additionals = 0;
 };
 
 #define DNS_HDR_FLAG_REPLY_CODE_MASK        0x000F
@@ -52,34 +58,43 @@ struct DNSHdr
 #define DNS_HDR_FLAG_OPCODE_MASK            0x7800
 #define DNS_HDR_FLAG_RESPONSE               0x8000
 
+#define DNS_HDR_FLAG_Z (DNS_HDR_FLAG_NON_AUTHENTICATED_OK | DNS_HDR_FLAG_ANS_AUTHENTICATED | DNS_HDR_FLAG_RESERVED)
+#define DNS_HDR_FLAG_Z_SHIFT 4
+
 struct DNSQuestion
 {
-    uint16_t type;
-    uint16_t dns_class;
+    uint16_t type = 0;
+    uint16_t dns_class = 0;
 };
 
 struct DNSRR
 {
-    uint16_t type;
-    uint16_t dns_class;
-    uint32_t ttl;
-    uint16_t length;
+    uint16_t type = 0;
+    uint16_t dns_class = 0;
+    uint32_t ttl = 0;
+    uint16_t length = 0;
 };
 
 // FIXIT-L replace alerted/relative to bool?
 struct DNSNameState
 {
-    uint32_t txt_count;
-    uint32_t total_txt_len;
-    uint8_t txt_len;
-    uint8_t txt_bytes_seen;
-    uint8_t name_state;
-    uint8_t alerted;
-    uint16_t offset;
-    uint8_t relative;
+    uint32_t txt_count = 0;
+    uint32_t total_txt_len = 0;
+    uint8_t txt_len = 0;
+    uint8_t txt_bytes_seen = 0;
+    uint8_t name_state = 0;
+    uint8_t alerted = 0;
+    uint16_t offset = 0;
+    uint8_t relative = 0;
+    std::string dns_name;
+
+    void get_dns_name(std::string& name) const
+    {
+        if (dns_name.size())
+            name = dns_name;
+    }
 };
 
-// FIXIT-L  remove obsolete flags?
 #define DNS_RR_TYPE_A                       0x0001
 #define DNS_RR_TYPE_NS                      0x0002
 #define DNS_RR_TYPE_MD                      0x0003 // obsolete
@@ -96,6 +111,26 @@ struct DNSNameState
 #define DNS_RR_TYPE_MINFO                   0x000e // experimental
 #define DNS_RR_TYPE_MX                      0x000f
 #define DNS_RR_TYPE_TXT                     0x0010
+#define DNS_RR_TYPE_AAAA                    0x001c
+#define DNS_RR_TYPE_LOC                     0x001d
+#define DNS_RR_TYPE_SRV                     0x0021
+#define DNS_RR_TYPE_OPT                     0x0029
+#define DNS_RR_TYPE_RRSIG                   0x002e
+#define DNS_RR_TYPE_NSEC                    0x002f
+#define DNS_RR_TYPE_DS                      0x002b
+#define DNS_RR_TYPE_SSHFP                   0x002c
+#define DNS_RR_TYPE_DNSKEY                  0x0030
+#define DNS_RR_TYPE_NSEC3                   0x0032
+#define DNS_RR_TYPE_NSEC3PARAM              0x0033
+#define DNS_RR_TYPE_SVCB                    0x0040
+#define DNS_RR_TYPE_HTTPS                   0x0041
+#define DNS_RR_TYPE_SPF                     0x0063
+#define DNS_RR_TYPE_TKEY                    0x00f9
+#define DNS_RR_TYPE_TSIG                    0x00fa
+#define DNS_RR_TYPE_CAA                     0x0101
+#define DNS_RR_TYPE_BIND9_SIGNING           0xfffe
+
+#define DNS_RR_PTR 0xC0
 
 #define DNS_FLAG_NOT_DNS                0x01
 
@@ -149,23 +184,90 @@ struct DNSNameState
 #define DNS_RESP_STATE_AUTH_RR          0x50
 #define DNS_RESP_STATE_ADD_RR           0x60
 
+
+class DnsConfig;
+struct DNSData;
+
+DNSData* get_dns_session_data(snort::Packet* p, bool from_server, DNSData& udpSessionData, bool udp);
+
+class DnsResponseFqdn
+{
+public:
+    DnsResponseFqdn()
+    {}
+
+    DnsResponseFqdn(const unsigned char* data, uint16_t bytes_unused, DNSData* dnsSessionData) :
+        data(data), bytes_unused(bytes_unused), dnsSessionData(std::make_shared<DNSData>(*dnsSessionData))
+    {}
+
+    FqdnTtl get_fqdn();
+    void update_ttl(uint32_t ttl);
+
+private:
+    const unsigned char* data = nullptr;
+    uint16_t bytes_unused = 0;
+    std::shared_ptr<DNSData> dnsSessionData;
+};
+
 // Per-session data block containing current state
 // of the DNS inspector for the session.
 struct DNSData
 {
-    uint32_t state;               // The current state of the session.
-    uint16_t curr_rec;            // Record number for the current record
-    uint16_t curr_rec_length;
-    uint16_t bytes_seen_curr_rec;
-    uint16_t length;
-    uint8_t curr_rec_state;
+    uint32_t state = 0;               // The current state of the session.
+    uint16_t curr_rec = 0;            // Record number for the current record
+    uint16_t curr_rec_length = 0;
+    uint16_t bytes_seen_curr_rec = 0;
+    uint16_t length = 0;
+    uint16_t bytes_unused = 0;
+    uint8_t curr_rec_state = 0;
     DNSHdr hdr;                   // Copy of the data from the DNS Header
     DNSQuestion curr_q;
     DNSRR curr_rr;
     DNSNameState curr_txt;
-    uint8_t flags;
+    uint8_t flags = 0;
+    std::vector<unsigned char> data;
+    const DnsConfig* dns_config = nullptr;
+    snort::DnsResponseDataEvents dns_events;
+    DnsResponseFqdn cur_fqdn_event;
+    std::string resp_query;
+    std::vector<uint16_t> answer_tabs;
+    std::vector<uint16_t> auth_tabs;
+    std::vector<uint16_t> addl_tabs;
+
+    bool publish_response() const;
+    bool has_events() const;
+    bool valid_dns(const DNSHdr&) const;
+
+    void decode_rdata(const snort::Packet* p, const uint8_t* rr, const uint8_t* rdata, uint16_t rdlength,
+        uint16_t type, std::string& rdata_str) const;
+    void get_rr_data(const snort::Packet *p, const std::vector<uint16_t>& tabs,
+        std::string& rrs, std::string* ttls = nullptr) const;
+    void get_answers(const snort::Packet *p, std::string& answers, std::string& ttls) const
+    { get_rr_data(p, answer_tabs, answers, &ttls); }
+    void get_auth(const snort::Packet *p, std::string& auth) const { get_rr_data(p, auth_tabs, auth); }
+    void get_addl(const snort::Packet *p, std::string& addl) const { get_rr_data(p, addl_tabs, addl); }
+
+    static const std::string& qtype_name(uint16_t query_type, bool* is_unknown = nullptr);
 };
 
+class DnsResponseIp
+{
+public:
+    DnsResponseIp()
+    {}
+
+    DnsResponseIp(const unsigned char* data, uint16_t type) :
+        data(data), type(type)
+    {}
+
+    snort::SfIp get_ip();
+
+private:
+    const unsigned char* data = nullptr;
+    uint16_t type = 0;
+};
+
+// Flow data class for DNS over TCP
 class DnsFlowData : public snort::FlowData
 {
 public:
@@ -178,6 +280,46 @@ public:
 public:
     static unsigned inspector_id;
     DNSData session;
+};
+
+// Flow data class for DNS over UDP
+class DnsUdpFlowData : public snort::FlowData
+{
+public:
+    DnsUdpFlowData();
+
+    static void init()
+    { inspector_id = snort::FlowData::create_flow_data_id(); }
+
+public:
+    static unsigned inspector_id;
+    std::set<uint16_t> trans_ids;
+};
+
+class Dns : public snort::Inspector
+{
+public:
+    Dns(DnsModule*);
+    ~Dns() override;
+
+    void eval(snort::Packet*) override;
+    snort::StreamSplitter* get_splitter(bool) override;
+    bool configure(snort::SnortConfig*) override;
+    void show(const snort::SnortConfig*) const override;
+    static unsigned get_pub_id()
+    { return pub_id; }
+
+    bool supports_no_ips() const override
+    { return true; }
+
+    void snort_dns(snort::Packet* p, bool udp, bool is_payload = false);
+
+    const DnsConfig* get_config() const
+    { return config; }
+
+private:
+    const DnsConfig* config = nullptr;
+    static unsigned pub_id;
 };
 
 #endif

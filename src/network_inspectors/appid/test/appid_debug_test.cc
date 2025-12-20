@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2018-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2018-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -34,18 +34,43 @@
 
 #include <CppUTest/CommandLineTestRunner.h>
 #include <CppUTest/TestHarness.h>
+THREAD_LOCAL bool TimeProfilerStats::enabled = false;
 
 // Mocks
 
 namespace snort
 {
 unsigned get_instance_id() { return 3; }
+unsigned get_relative_instance_number() { return 3; }
 
+Packet::Packet(bool) {}
+Packet::~Packet() = default;
 FlowData::FlowData(unsigned, Inspector*) { }
 FlowData::~FlowData() = default;
-AppIdSessionApi::AppIdSessionApi(const AppIdSession* asd, const SfIp& ip) :
-    StashGenericObject(STASH_GENERIC_OBJECT_APPID), asd(asd), initiator_ip(ip) {}
+AppIdSessionApi::AppIdSessionApi(const AppIdSession* asd, const SfIp& ip) : asd(asd), initiator_ip(ip) { }
+// Stubs for logs
+char test_log[512] = {0};
+void FatalError(const char*,...) { exit(-1); }
+void ErrorMessage(const char* format, va_list& args)
+{
+    vsnprintf(test_log, sizeof(test_log), format, args);
 }
+void WarningMessage(const char* format, va_list& args)
+{
+    vsnprintf(test_log, sizeof(test_log), format, args);
+}
+void LogMessage(const char* format, va_list& args)
+{
+    vsnprintf(test_log, sizeof(test_log), format, args);
+}
+void TraceApi::filter(snort::Packet const&) { }
+void trace_vprintf(const char*, unsigned char, const char*, const Packet*, const char*, va_list) { }
+uint8_t TraceApi::get_constraints_generation() { return 0; }
+std::string int_vector_to_str(const std::vector<uint32_t>&, char) { return ""; }
+}
+
+
+THREAD_LOCAL const snort::Trace* appid_trace;
 
 void ApplicationDescriptor::set_id(const Packet&, AppIdSession&, AppidSessionDirection, AppId, AppidChangeBits&) { }
 class AppIdInspector
@@ -61,7 +86,11 @@ AppIdConfig stub_config;
 AppIdContext stub_ctxt(stub_config);
 OdpContext stub_odp_ctxt(stub_config, nullptr);
 AppIdSession::AppIdSession(IpProtocol, const SfIp* ip, uint16_t, AppIdInspector&,
-    OdpContext&, uint32_t) : FlowData(0), config(stub_config),
+    OdpContext&, uint32_t
+#ifndef DISABLE_TENANT_ID
+    ,uint32_t
+#endif
+    ) : FlowData(0), config(stub_config),
     api(*(new AppIdSessionApi(this, *ip))), odp_ctxt(stub_odp_ctxt) { }
 AppIdSession::~AppIdSession() = default;
 
@@ -107,6 +136,7 @@ TEST_GROUP(appid_debug)
 // This matches the basic pcap/expect regression test that we have for this command.
 TEST(appid_debug, basic_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 0, "10.9.8.7", 80, constraints);
@@ -117,7 +147,11 @@ TEST(appid_debug, basic_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -128,7 +162,7 @@ TEST(appid_debug, basic_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -141,6 +175,7 @@ TEST(appid_debug, basic_test)
 // Test matching a packet in reverse direction (from constraints).
 TEST(appid_debug, reverse_direction_activate_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 0, "10.9.8.7", 80, constraints);
@@ -151,7 +186,11 @@ TEST(appid_debug, reverse_direction_activate_test)
     SfIp dip;
     dip.set("10.1.2.3");
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &dip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &dip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     sip.set("10.9.8.7");    // this would be a reply back
     uint16_t sport = 80;
@@ -162,7 +201,7 @@ TEST(appid_debug, reverse_direction_activate_test)
     session.initiator_port = dport;    // session initiator is now dst
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -175,6 +214,7 @@ TEST(appid_debug, reverse_direction_activate_test)
 // Test IPv6 matches.
 TEST(appid_debug, ipv6_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     SfIp::test_features = true;
     AppIdDebugSessionConstraints constraints = { };
@@ -187,7 +227,11 @@ TEST(appid_debug, ipv6_test)
     sip.set("2001:db8:85a3::8a2e:370:7334");    // IPv6
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("2001:db8:85a3::8a2e:370:7335");
     uint16_t sport = 1234;
@@ -198,7 +242,7 @@ TEST(appid_debug, ipv6_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 6, address_space_id, &session, false);
+        protocol, 6, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -213,6 +257,7 @@ TEST(appid_debug, ipv6_test)
 // Test matching on session initiator IP (rather than port).
 TEST(appid_debug, no_initiator_port_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 0, "10.9.8.7", 80, constraints);
@@ -223,7 +268,11 @@ TEST(appid_debug, no_initiator_port_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -234,7 +283,7 @@ TEST(appid_debug, no_initiator_port_test)
     session.initiator_port = 0;    // no initiator port yet (uses IPs)
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -247,6 +296,7 @@ TEST(appid_debug, no_initiator_port_test)
 // Test matching on session initiator IP (reverse direction packet).
 TEST(appid_debug, no_initiator_port_reversed_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 0, "10.9.8.7", 80, constraints);
@@ -257,7 +307,11 @@ TEST(appid_debug, no_initiator_port_reversed_test)
     SfIp dip;
     dip.set("10.1.2.3");
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &dip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &dip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     sip.set("10.9.8.7");
     uint16_t sport = 80;
@@ -268,7 +322,7 @@ TEST(appid_debug, no_initiator_port_reversed_test)
     session.initiator_port = 0;    // no initiator port yet (uses IPs)... and reversed packet dir from above
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -281,6 +335,7 @@ TEST(appid_debug, no_initiator_port_reversed_test)
 // Check for null session pointer (won't activate).
 TEST(appid_debug, null_session_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 0, "10.9.8.7", 80, constraints);
@@ -295,13 +350,14 @@ TEST(appid_debug, null_session_test)
     uint32_t address_space_id = 0;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, nullptr, false);    // null session
+        protocol, 4, address_space_id, nullptr, false, 0);    // null session
     CHECK_EQUAL(appidDebug->is_active(), false);    // not active
 }
 
 // Check for null flow pointer (won't activate).
 TEST(appid_debug, null_flow_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 0, "10.9.8.7", 80, constraints);
@@ -316,6 +372,7 @@ TEST(appid_debug, null_flow_test)
 // Check a packet that doesn't get a match to constraints (won't activate).
 TEST(appid_debug, no_match_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, nullptr, 0, nullptr, 0, constraints);    // just TCP
@@ -326,7 +383,11 @@ TEST(appid_debug, no_match_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -337,7 +398,7 @@ TEST(appid_debug, no_match_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), false);    // not active (no match)
 
     delete &session.get_api();
@@ -346,6 +407,7 @@ TEST(appid_debug, no_match_test)
 // Set all constraints (must match all).
 TEST(appid_debug, all_constraints_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, "10.1.2.3", 48620, "10.9.8.7", 80, constraints);    // must match all constraints
@@ -356,7 +418,11 @@ TEST(appid_debug, all_constraints_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -367,7 +433,7 @@ TEST(appid_debug, all_constraints_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -380,6 +446,7 @@ TEST(appid_debug, all_constraints_test)
 // Only set protocol in constraints.
 TEST(appid_debug, just_proto_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::TCP, nullptr, 0, nullptr, 0, constraints);    // only need to match proto
@@ -390,7 +457,11 @@ TEST(appid_debug, just_proto_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -401,7 +472,7 @@ TEST(appid_debug, just_proto_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -414,6 +485,7 @@ TEST(appid_debug, just_proto_test)
 // Only set IP in constraints.
 TEST(appid_debug, just_ip_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::PROTO_NOT_SET, nullptr, 0, "10.9.8.7", 0, constraints);    // only need to match (dst) IP
@@ -424,7 +496,11 @@ TEST(appid_debug, just_ip_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -435,7 +511,7 @@ TEST(appid_debug, just_ip_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -448,6 +524,7 @@ TEST(appid_debug, just_ip_test)
 // Only set port in constraints.
 TEST(appid_debug, just_port_test)
 {
+    memset(test_log, 0, sizeof(test_log));
     // set_constraints()
     AppIdDebugSessionConstraints constraints = { };
     SetConstraints(IpProtocol::PROTO_NOT_SET, nullptr, 0, nullptr, 80, constraints);    // just need to match (dst) port
@@ -458,7 +535,11 @@ TEST(appid_debug, just_port_test)
     sip.set("10.1.2.3");
     SfIp dip;
     AppIdInspector inspector;
-    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt);
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &sip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
     // This packet...
     dip.set("10.9.8.7");
     uint16_t sport = 48620;
@@ -469,7 +550,7 @@ TEST(appid_debug, just_port_test)
     session.initiator_port = sport;
     // activate()
     appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
-        protocol, 4, address_space_id, &session, false);
+        protocol, 4, address_space_id, &session, false, 0);
     CHECK_EQUAL(appidDebug->is_active(), true);
 
     // get_debug_session()
@@ -483,4 +564,71 @@ int main(int argc, char** argv)
 {
     int rc = CommandLineTestRunner::RunAllTests(argc, argv);
     return rc;
+}
+
+TEST(appid_debug, no_appidDebug_logging)
+{
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "TRACE_ERROR_LEVEL log message");
+    STRCMP_EQUAL(test_log, "TRACE_ERROR_LEVEL log message");
+
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(nullptr, TRACE_WARNING_LEVEL, "TRACE_WARNING_LEVEL log message");
+    STRCMP_EQUAL(test_log, "TRACE_WARNING_LEVEL log message");
+
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(nullptr, TRACE_INFO_LEVEL, "TRACE_INFO_LEVEL log message");
+    STRCMP_EQUAL(test_log, "TRACE_INFO_LEVEL log message");
+
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(nullptr, TRACE_DEBUG_LEVEL, "TRACE_DEBUG_LEVEL log message");
+    STRCMP_EQUAL(test_log, "");
+}
+
+TEST(appid_debug, appidDebug_logging)
+{
+    // Activating appidDebug for debug messages
+    SfIp sip;
+    SfIp dip;
+    dip.set("10.1.2.3");
+    AppIdInspector inspector;
+    AppIdSession session(IpProtocol::PROTO_NOT_SET, &dip, 0, inspector, stub_odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
+    // This packet...
+    sip.set("10.9.8.7");    // this would be a reply back
+    uint16_t sport = 80;
+    uint16_t dport = 48620;
+    IpProtocol protocol = IpProtocol::TCP;
+    uint32_t address_space_id = 0;
+    // The session...
+    session.initiator_port = dport;    // session initiator is now dst
+    // activate()
+    appidDebug->activate(sip.get_ip6_ptr(), dip.get_ip6_ptr(), sport, dport,
+        protocol, 4, address_space_id, &session, true, 0);
+
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(nullptr , TRACE_DEBUG_LEVEL, "TRACE_DEBUG_LEVEL log message");
+    STRCMP_EQUAL(test_log, "TRACE_DEBUG_LEVEL log message");
+
+    Packet packet(true);
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(&packet , TRACE_DEBUG_LEVEL, "TRACE_DEBUG_LEVEL log message");
+    STRCMP_EQUAL(test_log, (string("AppIdDbg ") + appidDebug->get_debug_session() + 
+        " TRACE_DEBUG_LEVEL log message").c_str());
+
+    delete &session.get_api();
+}
+
+TEST(appid_debug, trace_on_logging)
+{
+    appid_trace_enabled = true; // Enable appid_trace for debug messages
+
+    memset(test_log, 0, sizeof(test_log));
+    APPID_LOG(nullptr , TRACE_DEBUG_LEVEL, "TRACE_DEBUG_LEVEL log message");
+    STRCMP_EQUAL(test_log, "TRACE_DEBUG_LEVEL log message");
+
+    appid_trace_enabled = false; // Disable appid_trace
 }

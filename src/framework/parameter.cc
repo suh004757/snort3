@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,6 +27,7 @@
 
 #include <iomanip>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
 #include "utils/dnet_header.h"
@@ -86,25 +87,80 @@ static size_t split(const string& s, vector<string>& strs)
     return strs.size();
 }
 
+template <bool RV, typename T>
+static bool str2num(const char* r, T& t)
+{
+    const int n = 5;
+
+    if ( *r != 'm' )
+        return false;
+
+    if ( !strncmp(r, "maxSZ", n) )
+        r = (sizeof(size_t) == 4) ? "max32" : "max53";
+
+    bool res = true;
+
+    if ( !strncmp(r, "max31", n) )
+        t = 2147483647;
+
+    else if ( !strncmp(r, "max32", n) )
+        t = 4294967295;
+
+    // Lua represents numbers in a 64-bit double. The max representable value is 9007199254740992
+    // and the min is -9007199254740992
+    else if ( !strncmp(r, "max53", n) )
+        t = 9007199254740992;
+
+    else if ( !strncmp(r, "max63", n) )
+        t = 9223372036854775807;
+
+    else if ( !strncmp(r, "max64", n) )
+        t = std::is_same_v<T, int64_t> ? -1 : 18446744073709551615ULL;
+
+    else
+        res = false;
+
+    return res and (r[n] == '\0' or (RV and r[n] == ':'));
+}
+
 int64_t Parameter::get_int(const char* r)
 {
-    if ( *r == 'm' )
-    {
-        if ( !strncmp(r, "maxSZ", 5) )
-            r = (sizeof(size_t) == 4) ? "max32" : "max53";
-
-        if ( !strncmp(r, "max31", 5) )
-            return 2147483647;
-
-        if ( !strncmp(r, "max32", 5) )
-            return 4294967295;
-
-        if ( !strncmp(r, "max53", 5) )
-            return 9007199254740992;
-    }
     char* end = nullptr;
     int64_t i = (int64_t)strtoll(r, &end, 0);
-    assert(!*end or *end == ':');
+
+    if (!str2num<true>(r, i))
+        assert(!*end or *end == ':');
+
+    return i;
+}
+
+uint64_t Parameter::get_uint(const char* r)
+{
+    char* end = nullptr;
+    uint64_t i = (uint64_t)strtoull(r, &end, 0);
+
+    if (!str2num<true>(r, i))
+        assert(!*end or *end == ':');
+
+    return i;
+}
+
+int64_t Parameter::get_int(const char* r, bool& is_correct)
+{
+    char* end = nullptr;
+    int64_t i = (int64_t)strtoll(r, &end, 0);
+
+    is_correct = str2num<false>(r, i) or !*end;
+
+    return i;
+}
+
+uint64_t Parameter::get_uint(const char* r, bool& is_correct)
+{
+    char* end = nullptr;
+    uint64_t i = (uint64_t)strtoull(r, &end, 0);
+
+    is_correct = str2num<false>(r, i) or !*end;
 
     return i;
 }
@@ -119,43 +175,99 @@ static bool valid_bool(const Value& v, const char*)
 }
 
 // FIXIT-L allow multiple , separated ranges
-static bool valid_int(const Value& v, const char* r)
+static bool valid_int(Value& v, const char* r)
 {
-    if ( v.get_type() != Value::VT_NUM )
+    bool signed_values;
+    bool is_correct = true;
+    uint64_t num;
+
+    switch (v.get_type())
+    {
+    case Value::VT_STR:
+    {
+        const char* str = v.get_string();
+        const char f = str[0];
+
+        if (f == '\0' or isspace(f))
+            return false;
+
+        signed_values = ('-' == f);
+        num = signed_values ? Parameter::get_int(str, is_correct) : Parameter::get_uint(str, is_correct);
+        break;
+    }
+
+    case Value::VT_REAL:
+    {
+        double d = v.get_real();
+        signed_values = (0.0 > d);
+        num = (uint64_t)(int64_t)d;
+        break;
+    }
+
+    default:
+        return false;
+    }
+
+    if (is_correct)
+        signed_values ? v.set((int64_t)num) : v.set((uint64_t)num);
+    else
         return false;
 
-    if ( v.get_real() != v.get_int64() )
-        return false;
-
-    if ( !r )
+    if (!r || !r[0])
         return true;
-
-    int64_t d = v.get_int64();
 
     // require no leading or trailing whitespace
     // and either # | #: | :# | #:#
     // where # is a valid pos or neg dec, hex, or octal number
 
     const char* t = strchr(r, ':');
-
-    if ( *r != ':' )
+    if (!signed_values)
     {
-        int64_t low = Parameter::get_int(r);
-
-        if ( d < low )
-            return false;
-
-        if ( !t )
-            return d == low;
+        if ('-' == r[0])
+            signed_values = true;
+        if (t && '-' == t[1])
+            signed_values = true;
     }
 
-    if ( t and *++t )
+    if (signed_values)
     {
-        int64_t hi = Parameter::get_int(t);
+        int64_t d = (int64_t)num;
 
-        if ( d > hi )
-            return false;
+        if (':' != *r)
+        {
+            int64_t low = Parameter::get_int(r);
+            if (d < low)
+                return false;
+            if (!t)
+                return d == low;
+        }
+        if (t && *++t)
+        {
+            int64_t hi = Parameter::get_int(t);
+            if (d > hi)
+                return false;
+        }
     }
+    else
+    {
+        uint64_t d = (uint64_t)num;
+
+        if (':' != *r)
+        {
+            uint64_t low = Parameter::get_uint(r);
+            if (d < low)
+                return false;
+            if (!t)
+                return d == low;
+        }
+        if (t && *++t)
+        {
+            uint64_t hi = Parameter::get_uint(t);
+            if (d > hi)
+                return false;
+        }
+    }
+
     return true;
 }
 
@@ -174,9 +286,18 @@ static bool valid_interval(const Value&, const char*)
 { return true; }
 
 // FIXIT-L allow multiple , separated ranges
-static bool valid_real(const Value& v, const char* r)
+static bool valid_real(Value& v, const char* r)
 {
-    if ( v.get_type() != Value::VT_NUM )
+    if (Value::VT_STR == v.get_type())
+    {
+        const char* str = v.get_string();
+        if (!str[0])
+            return false;
+
+        double d = strtod(str, nullptr);
+        v.set(d);
+    }
+    else if (Value::VT_REAL != v.get_type())
         return false;
 
     if ( !r )
@@ -323,7 +444,7 @@ static bool valid_ip4(Value& v, const char*)
     if ( ip4 == INADDR_NONE )
         return false;
 
-    v.set((double)ip4);
+    v.set((uint64_t)ip4);
     return true;
 }
 
@@ -412,6 +533,26 @@ static bool valid_int_list(Value& v, const char* r)
     return true;
 }
 
+
+
+static bool valid_str_list(Value& v, const char* r)
+{
+    if ( v.get_type() != Value::VT_STR )
+        return false;
+
+    string pl = v.get_string();
+    vector<string> list;
+    split(pl, list);
+
+    for (const auto& p : list)
+    {
+        Value val(p.c_str());
+        if (!valid_string(val, r)) // valid_str
+            return false;
+    }
+    return true;
+}
+
 //--------------------------------------------------------------------------
 // Parameter methods
 //--------------------------------------------------------------------------
@@ -470,6 +611,9 @@ bool Parameter::validate(Value& v) const
     case PT_IMPLIED:
         return true;
 
+    case PT_STR_LIST:
+        return valid_str_list(v, (const char*)range);
+
     default:
         break;
     }
@@ -482,7 +626,8 @@ static const char* const pt2str[Parameter::PT_MAX] =
     "bool", "int", "interval", "real", "port",
     "string", "select", "multi", "enum",
     "mac", "ip4", "addr",
-    "bit_list", "int_list", "addr_list", "implied"
+    "bit_list", "int_list", "addr_list", "implied",
+    "str_list"
 };
 
 const char* Parameter::get_type() const
@@ -567,13 +712,14 @@ int Parameter::index(const char* r, const char* s)
 TEST_CASE("bool", "[Parameter]")
 {
     Value v(true);
-    CHECK(valid_bool(v, nullptr));
+    CHECK(true == valid_bool(v, nullptr));
+    CHECK(true == valid_interval(v, nullptr));
 }
 
 struct
 {
     bool expected;
-    bool (*validate)(const Value&, const char*);
+    bool (*validate)(Value&, const char*);
     double value;
     const char* range;
 }
@@ -592,14 +738,18 @@ num_tests[] =
     { false, valid_int, 1, "0" },
     { true, valid_int, 1, "0:" },
     { false, valid_int, 1, ":0" },
+    { true, valid_int, -1, "-1" },
+    { false, valid_int, 2, "-1" },
 
     { false, valid_int, 1.5, ":0" },
 
     { true, valid_int, -10, "-11:-9" },
     { true, valid_int, 10, "9:11" },
     { true, valid_int, 10, "0xA:11" },
-
-    { true, valid_interval, 0, nullptr },
+    { true, valid_int, -11, ":-11" },
+    { true, valid_int, -30, ":-11" },
+    { false, valid_int, -10, ":-11" },
+    { false, valid_int, 10, ":-11" },
 
     { true, valid_real, 0.0, nullptr },
     { true, valid_real, 0.0, "" },
@@ -627,6 +777,117 @@ num_tests[] =
 TEST_CASE("num", "[Parameter]")
 {
     auto test = num_tests;
+
+    while ( test->validate )
+    {
+        Value v(test->value);
+        bool result = test->validate(v, test->range);
+        CHECK(result == test->expected);
+        ++test;
+    }
+}
+
+struct
+{
+    bool expected;
+    bool (*validate)(Value&, const char*);
+    const char* value;
+    const char* range;
+}
+str_num_tests[] =
+{
+// __STRDUMP_DISABLE__
+    { true, valid_int, "5", "-53:53" },
+    { true, valid_int, "-9223372036854775808", "-9223372036854775808:9223372036854775807" },
+    { true, valid_int, "0x7fffffffffffffff", "-9223372036854775808:9223372036854775807" },
+    { true, valid_int, "9223372036854775806", "-9223372036854775808:9223372036854775807" },
+    { true, valid_int, "0", "-9223372036854775808:9223372036854775807" },
+    { false, valid_int, "9223372036854775807", "-9223372036854775808:9223372036854775806" },
+    { false, valid_int, "-9223372036854775808", "-9223372036854775807:9223372036854775806" },
+    { true, valid_int, "0", "0:18446744073709551615" },
+    { true, valid_int, "0", "0:18446744073709551614" },
+    { true, valid_int, "1024", "0:18446744073709551614" },
+    { true, valid_int, "18446744073709551614", "0:18446744073709551614" },
+    { false, valid_int, "18446744073709551615", "0:18446744073709551614" },
+    { true, valid_int, "18446744073709551615", "18446744073709551615" },
+    { true, valid_int, "18446744073709551615", "max64" },
+    { true, valid_int, "4294967295", "max32" },
+    { false, valid_int, "4294967296", "max32" },
+    { true, valid_int, "2147483647", "max31" },
+    { false, valid_int, "2147483648", "max31" },
+    { true, valid_int, "50", "50:50" },
+    { false, valid_int, "51", "50:50" },
+    { true, valid_int, "-50", "-50:-50" },
+    { false, valid_int, "51", "-50:-50" },
+    { false, valid_int, "-51", "-50:-50" },
+    { true, valid_int, "-53", ":-53" },
+    { true, valid_int, "-54", ":-53" },
+    { true, valid_int, "-9223372036854775808", ":-53" },
+    { false, valid_int, "-52", ":-53" },
+    { false, valid_int, "2", ":-53" },
+
+    { false, valid_int, "", "" },
+    { false, valid_int, "foo", "" },
+    { false, valid_int, "1a", "" },
+    { false, valid_int, "a1", "" },
+    { false, valid_int, " 1", "" },
+    { false, valid_int, "1 ", "" },
+    { false, valid_int, "\t\t2", "" },
+    { false, valid_int, "2\t\t", "" },
+    { false, valid_int, " -3", "" },
+    { false, valid_int, "-3 ", "" },
+    { false, valid_int, "4 5", "" },
+    { true, valid_int, "+10", "" },
+    { false, valid_int, "", "0:1" },
+    { false, valid_int, "foo", "0:1" },
+    { false, valid_int, "1a", "0:1" },
+    { false, valid_int, "a1", "0:1" },
+    { false, valid_int, " 1", "0:1" },
+    { false, valid_int, "1 ", "0:1" },
+    { false, valid_int, "\t\t2", "2:3" },
+    { false, valid_int, "2\t\t", "2:3" },
+    { false, valid_int, " -3", "-5:5" },
+    { false, valid_int, "-3 ", "-5:5" },
+    { false, valid_int, "4 5", "-5:5" },
+    { true, valid_int, "+10", "0:20" },
+
+    { true, valid_int, "max31", "" },
+    { true, valid_int, "max32", "" },
+    { true, valid_int, "max53", "" },
+    { true, valid_int, "max63", "" },
+    { true, valid_int, "max64", "" },
+    { true, valid_int, "max31", "max31" },
+    { false, valid_int, "max32", "max31" },
+
+    { false, valid_int, " max32", "" },
+    { false, valid_int, "max32 ", "" },
+    { false, valid_int, "maxN", "" },
+    { false, valid_int, "max31:max32", "" },
+
+    { true, valid_real, "0.0", "0.0" },
+    { true, valid_real, "0.0", ":0" },
+
+    { true, valid_real, "0.1", "0:" },
+    { true, valid_real, "0.1", ":0.9" },
+    { true, valid_real, "0.1", "-0.9:0.9" },
+    { true, valid_real, "0.1", "-0.9:" },
+
+    { false, valid_real, "1", "0.9" },
+    { true, valid_real, "1", "0.9:" },
+    { false, valid_real, "1", ":0.9" },
+
+    { true, valid_real, "-10", "-11.1:-9.9" },
+    { true, valid_real, "10", "9.9:11.1" },
+    { false, valid_real, "10", "011:11" },
+    { true, valid_real, "10", "0xA:11" },
+
+    { false, nullptr, 0, nullptr }
+// __STRDUMP_ENABLE__
+};
+
+TEST_CASE("str_num", "[Parameter]")
+{
+    auto test = str_num_tests;
 
     while ( test->validate )
     {
@@ -714,6 +975,11 @@ string_tests[] =
     { false, valid_int_list, "1", "0" },
     { true, valid_int_list, "0", "0" },
 
+    { true, valid_str_list, "/tmp/file_path1", nullptr },
+    { true, valid_str_list, "/tmp/file_path1 /tmp/file_path2", "100" },
+    { false, valid_str_list, "green", "4" },
+    { false, valid_str_list, "/file_path3", "1" },
+
     { false, nullptr, nullptr, nullptr }
 // __STRDUMP_ENABLE__
 };
@@ -744,11 +1010,24 @@ TEST_CASE("max", "[Parameter]")
     CHECK(Parameter::get_int("max31") == 2147483647);
     CHECK(Parameter::get_int("max32") == 4294967295);
     CHECK(Parameter::get_int("max53") == 9007199254740992);
+    CHECK(Parameter::get_int("max63") == 9223372036854775807);
+    CHECK(Parameter::get_int("max64") == -1);
 
     if ( sizeof(size_t) == 4 )
         CHECK(Parameter::get_int("maxSZ") == 4294967295);
     else
         CHECK(Parameter::get_int("maxSZ") == 9007199254740992);
+
+    CHECK(Parameter::get_uint("max31") == 2147483647);
+    CHECK(Parameter::get_uint("max32") == 4294967295);
+    CHECK(Parameter::get_uint("max53") == 9007199254740992);
+    CHECK(Parameter::get_uint("max63") == 9223372036854775807);
+    CHECK(Parameter::get_uint("max64") == 18446744073709551615ULL);
+
+    if ( sizeof(size_t) == 4 )
+        CHECK(Parameter::get_uint("maxSZ") == 4294967295);
+    else
+        CHECK(Parameter::get_uint("maxSZ") == 9007199254740992);
 }
 
 #endif

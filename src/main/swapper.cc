@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -52,8 +52,14 @@ Swapper::Swapper()
 Swapper::~Swapper()
 {
     if ( new_conf and old_conf )
+    {
         // don't do this to startup configs
         InspectorManager::clear_removed_inspectors(new_conf);
+
+        //transfer ownership of mp_dbus to new config
+        if ( new_conf->mp_dbus == old_conf->mp_dbus )
+            const_cast<SnortConfig*>(old_conf)->mp_dbus = nullptr;
+    }
 
     if ( old_conf )
         delete old_conf;
@@ -63,7 +69,8 @@ void Swapper::apply(Analyzer& analyzer)
 {
     if ( new_conf )
     {
-        const bool reload = (SnortConfig::get_conf() != nullptr);
+        const auto cur_conf = SnortConfig::get_conf();
+        const bool reload = cur_conf and cur_conf != new_conf;
         SnortConfig::set_conf(new_conf);
         // FIXIT-M Determine whether we really want to do this before or after the set_conf
         if ( reload )

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -24,6 +24,7 @@
 #endif
 
 #include "connectors/tcp_connector/tcp_connector_module.h"
+#include "main/thread_config.h"
 #include "profiler/profiler.h"
 
 #include <CppUTest/CommandLineTestRunner.h>
@@ -31,16 +32,26 @@
 
 using namespace snort;
 
+
 THREAD_LOCAL SimpleStats tcp_connector_stats;
 THREAD_LOCAL ProfileStats tcp_connector_perfstats;
 
 void show_stats(PegCount*, const PegInfo*, unsigned, const char*) { }
-void show_stats(PegCount*, const PegInfo*, const IndexVec&, const char*, FILE*) { }
+void show_stats(PegCount*, const PegInfo*, const std::vector<unsigned>&, const char*, FILE*) { }
 
+unsigned instance_max = 1;
 namespace snort
 {
 char* snort_strdup(const char* s)
 { return strdup(s); }
+
+unsigned get_instance_id()
+{ return 0; }
+
+unsigned ThreadConfig::get_instance_max()
+{ return instance_max; }
+
+void ParseError(const char*, ...) { }
 }
 
 TEST_GROUP(tcp_connector_module)
@@ -51,103 +62,125 @@ TEST(tcp_connector_module, test_call)
 {
     Value connector_val("tcp-c");
     Value address_val("127.0.0.1");
-    Value base_port_val((double)10000);
+    Value base_port_val("10000 20000");
     Value setup_val("call");
     Parameter address_param =
         {"address", Parameter::PT_STRING, nullptr, nullptr, "address"};
     Parameter connector_param =
         {"connector", Parameter::PT_STRING, nullptr, nullptr, "connector"};
     Parameter base_port_param =
-        {"base_port", Parameter::PT_PORT, nullptr, nullptr, "base_port"};
+        {"ports", Parameter::PT_INT_LIST, "65535", nullptr, "list of ports"};
     Parameter setup_param =
         {"setup", Parameter::PT_ENUM, "call | answer", nullptr, "establishment"};
 
     TcpConnectorModule module;
 
     address_val.set(&address_param);
+    CHECK(true == address_param.validate(address_val));
     base_port_val.set(&base_port_param);
+    CHECK(true == base_port_param.validate(base_port_val));
     setup_val.set(&setup_param);
+    CHECK(true == setup_param.validate(setup_val));
     connector_val.set(&connector_param);
+    CHECK(true == connector_param.validate(connector_val));
 
-    module.begin("tcp_connector", 0, nullptr);
-    module.begin("tcp_connector", 1, nullptr);
-    module.set("tcp_connector.base_port", base_port_val, nullptr);
-    module.set("tcp_connector.address", address_val, nullptr);
-    module.set("tcp_connector.connector", connector_val, nullptr);
-    module.set("tcp_connector.setup", setup_val, nullptr);
-    module.end("tcp_connector", 1, nullptr);
-    module.end("tcp_connector", 0, nullptr);
+    instance_max = 2;
 
-    TcpConnectorConfig::TcpConnectorConfigSet* config_set = module.get_and_clear_config();
+    CHECK(module.begin("tcp_connector", 0, nullptr));
+    CHECK(module.begin("tcp_connector", 1, nullptr));
+    CHECK(module.set("tcp_connector.ports", base_port_val, nullptr));
+    CHECK(module.set("tcp_connector.address", address_val, nullptr));
+    CHECK(module.set("tcp_connector.connector", connector_val, nullptr));
+    CHECK(module.set("tcp_connector.setup", setup_val, nullptr));
+    CHECK(module.end("tcp_connector", 1, nullptr));
+    CHECK(module.end("tcp_connector", 0, nullptr));
 
-    CHECK(config_set != nullptr);
+    ConnectorConfig::ConfigSet config_set = module.get_and_clear_config();
 
-    CHECK(config_set->size() == 1);
+    CHECK(1 == config_set.size());
 
-    TcpConnectorConfig config = *(config_set->front());
-    CHECK(config.base_port == 10000);
-    CHECK(config.address == "127.0.0.1");
-    CHECK(config.setup == TcpConnectorConfig::Setup::CALL);
-    CHECK(config.connector_name == "tcp-c");
-    CHECK(config.direction == Connector::CONN_DUPLEX);
+    const TcpConnectorConfig& config  = static_cast<const TcpConnectorConfig&>(*config_set.front());
+    CHECK(10000 == std::stoi(config.ports[0]));
+    CHECK(20000 == std::stoi(config.ports[1]));
+    CHECK("127.0.0.1" == config.address);
+    CHECK(TcpConnectorConfig::Setup::CALL == config.setup);
+    CHECK("tcp-c" == config.connector_name);
+    CHECK(Connector::CONN_DUPLEX == config.direction);
 
-    CHECK(module.get_pegs() != nullptr );
-    CHECK(module.get_counts() != nullptr );
-    CHECK(module.get_profile() != nullptr );
-
-    for ( auto conf : *config_set )
-        delete conf;
-
-    config_set->clear();
-    delete config_set;
+    CHECK(nullptr != module.get_pegs());
+    CHECK(nullptr != module.get_counts());
+    CHECK(nullptr != module.get_profile());
 }
 
-TEST(tcp_connector_module, test_answer)
+TEST(tcp_connector_module, test_ports_count_failure)
 {
     Value connector_val("tcp-a");
-    Value base_port_val((double)20000);
+    Value base_port_val("20000");
     Value setup_val("answer");
     Parameter connector_param =
         {"connector", Parameter::PT_STRING, nullptr, nullptr, "connector"};
     Parameter base_port_param =
-        {"base_port", Parameter::PT_PORT, nullptr, nullptr, "base_port"};
+        {"ports", Parameter::PT_INT_LIST, "65535", nullptr, "list of ports"};
     Parameter setup_param =
         {"setup", Parameter::PT_ENUM, "call | answer", nullptr, "establishment"};
 
     TcpConnectorModule module;
 
     base_port_val.set(&base_port_param);
-    CHECK( base_port_param.validate(base_port_val) == true );
+    CHECK(true == base_port_param.validate(base_port_val));
     setup_val.set(&setup_param);
-    CHECK( setup_param.validate(setup_val) == true );
+    CHECK(true == setup_param.validate(setup_val));
     connector_val.set(&connector_param);
-    CHECK( connector_param.validate(connector_val) == true );
+    CHECK(true == connector_param.validate(connector_val));
 
-    module.begin("tcp_connector", 0, nullptr);
-    module.begin("tcp_connector", 1, nullptr);
-    module.set("tcp_connector.base_port", base_port_val, nullptr);
-    module.set("tcp_connector.connector", connector_val, nullptr);
-    module.set("tcp_connector.setup", setup_val, nullptr);
-    module.end("tcp_connector", 1, nullptr);
-    module.end("tcp_connector", 0, nullptr);
+    CHECK(module.begin("tcp_connector", 0, nullptr));
+    CHECK(module.begin("tcp_connector", 1, nullptr));
+    CHECK(module.set("tcp_connector.ports", base_port_val, nullptr));
+    CHECK(module.set("tcp_connector.connector", connector_val, nullptr));
+    CHECK(module.set("tcp_connector.setup", setup_val, nullptr));
+    CHECK(module.end("tcp_connector", 1, nullptr));
+    CHECK(module.end("tcp_connector", 0, nullptr));
 
-    TcpConnectorConfig::TcpConnectorConfigSet* config_set = module.get_and_clear_config();
+    ConnectorConfig::ConfigSet config_set = module.get_and_clear_config();
 
-    CHECK(config_set != nullptr);
+    CHECK(1 == config_set.size());
 
-    CHECK(config_set->size() == 1);
+    const TcpConnectorConfig& config  = static_cast<const TcpConnectorConfig&>(*config_set.front());
+    CHECK(20000 == stoi(config.ports[0]));
+    CHECK(config.setup == TcpConnectorConfig::Setup::ANSWER);
+    CHECK("tcp-a" == config.connector_name);
+    CHECK(Connector::CONN_DUPLEX == config.direction);
+}
 
-    TcpConnectorConfig config = *(config_set->front());
-    CHECK(config.base_port == 20000);
-//    CHECK(config.setup == TcpConnectorConfig::Setup::ANSWER);
-    CHECK(config.connector_name == "tcp-a");
-    CHECK(config.direction == Connector::CONN_DUPLEX);
+TEST(tcp_connector_module, test_answer)
+{
+    Value connector_val("tcp-a");
+    Value base_port_val("20000 30000");
+    Value setup_val("answer");
+    Parameter connector_param =
+        {"connector", Parameter::PT_STRING, nullptr, nullptr, "connector"};
+    Parameter base_port_param =
+        {"ports", Parameter::PT_INT_LIST, "65535", nullptr, "list of ports"};
+    Parameter setup_param =
+        {"setup", Parameter::PT_ENUM, "call | answer", nullptr, "establishment"};
 
-    for ( auto conf : *config_set )
-        delete conf;
+    TcpConnectorModule module;
 
-    config_set->clear();
-    delete config_set;
+    base_port_val.set(&base_port_param);
+    CHECK(true == base_port_param.validate(base_port_val));
+    setup_val.set(&setup_param);
+    CHECK(true == setup_param.validate(setup_val));
+    connector_val.set(&connector_param);
+    CHECK(true == connector_param.validate(connector_val));
+
+    instance_max = 3;
+    CHECK(module.begin("tcp_connector", 0, nullptr));
+    CHECK(module.begin("tcp_connector", 1, nullptr));
+    CHECK(module.set("tcp_connector.ports", base_port_val, nullptr));
+    CHECK(module.set("tcp_connector.connector", connector_val, nullptr));
+    CHECK(module.set("tcp_connector.setup", setup_val, nullptr));
+    CHECK(module.end("tcp_connector", 1, nullptr) == false);
+    CHECK(module.end("tcp_connector", 0, nullptr));
 }
 
 int main(int argc, char** argv)

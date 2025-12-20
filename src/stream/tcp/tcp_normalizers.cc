@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -25,9 +25,11 @@
 
 #include "tcp_normalizers.h"
 
+#include "packet_io/packet_tracer.h"
+
 #include "tcp_module.h"
 #include "tcp_segment_descriptor.h"
-#include "tcp_stream_session.h"
+#include "tcp_session.h"
 #include "tcp_stream_tracker.h"
 
 using namespace snort;
@@ -35,7 +37,8 @@ using namespace snort;
 class TcpNormalizerFirst : public TcpNormalizer
 {
 public:
-    TcpNormalizerFirst() = default;
+    TcpNormalizerFirst()
+    { my_name = "First"; }
 
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -43,7 +46,8 @@ public:
 class TcpNormalizerLast : public TcpNormalizer
 {
 public:
-    TcpNormalizerLast() = default;
+    TcpNormalizerLast()
+    { my_name = "Last"; }
 
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -51,7 +55,8 @@ public:
 class TcpNormalizerLinux : public TcpNormalizer
 {
 public:
-    TcpNormalizerLinux() = default;
+    TcpNormalizerLinux()
+    { my_name = "OS_Linux"; }
 
     void init(TcpNormalizerState& tns) override
     {
@@ -59,7 +64,6 @@ public:
         tns.paws_ts_fudge = 1;
     }
 
-    bool validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     bool is_paws_ts_checked_required(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -67,12 +71,17 @@ public:
 class TcpNormalizerOldLinux : public TcpNormalizer
 {
 public:
-    TcpNormalizerOldLinux() = default;
+    TcpNormalizerOldLinux()
+    { my_name = "OS_OldLinux"; }
 
     void init(TcpNormalizerState& tns) override
     { tns.paws_drop_zero_ts = false; }
 
-    bool validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+    RstStatus validate_rst(TcpNormalizerState& tns, TcpSegmentDescriptor& tsd) override
+    {
+        return is_rst_seq_valid_rfc793(tns, tsd);
+    }
+
     bool is_paws_ts_checked_required(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -80,16 +89,17 @@ public:
 class TcpNormalizerBSD : public TcpNormalizer
 {
 public:
-    TcpNormalizerBSD() = default;
+    TcpNormalizerBSD()
+    { my_name = "OS_BSD"; }
 
-    bool validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
 
 class TcpNormalizerMacOS : public TcpNormalizer
 {
 public:
-    TcpNormalizerMacOS() = default;
+    TcpNormalizerMacOS()
+    { my_name = "OS_MacOS"; }
 
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -97,19 +107,30 @@ public:
 class TcpNormalizerSolaris : public TcpNormalizer
 {
 public:
-    TcpNormalizerSolaris() = default;
+    TcpNormalizerSolaris()
+    { my_name = "OS_Solaris"; }
 
     void init(TcpNormalizerState& tns) override
     { tns.paws_drop_zero_ts = false; }
 
-    bool validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+    RstStatus validate_rst(TcpNormalizerState& tns, TcpSegmentDescriptor& tsd) override
+    {
+        return is_rst_seq_valid_rfc793(tns, tsd);
+    }
+
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
 
 class TcpNormalizerIrix : public TcpNormalizer
 {
 public:
-    TcpNormalizerIrix() = default;
+    TcpNormalizerIrix()
+    { my_name = "OS_Irix"; }
+
+    RstStatus validate_rst(TcpNormalizerState& tns, TcpSegmentDescriptor& tsd) override
+    {
+        return is_rst_seq_valid_rfc793(tns, tsd);
+    }
 
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -117,9 +138,10 @@ public:
 class TcpNormalizerHpux11 : public TcpNormalizer
 {
 public:
-    TcpNormalizerHpux11() = default;
+    TcpNormalizerHpux11()
+    { my_name = "OS_Hpux11"; }
 
-    bool validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+    TcpNormalizer::RstStatus validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     bool is_paws_ts_checked_required(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -127,7 +149,13 @@ public:
 class TcpNormalizerHpux10 : public TcpNormalizer
 {
 public:
-    TcpNormalizerHpux10() = default;
+    TcpNormalizerHpux10()
+    { my_name = "OS_Hpux10"; }
+
+    RstStatus validate_rst(TcpNormalizerState& tns, TcpSegmentDescriptor& tsd) override
+    {
+        return is_rst_seq_valid_rfc793(tns, tsd);
+    }
 
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
@@ -135,7 +163,8 @@ public:
 class TcpNormalizerWindows : public TcpNormalizer
 {
 public:
-    TcpNormalizerWindows() = default;
+    TcpNormalizerWindows()
+    { my_name = "OS_Windows"; }
 
     void init(TcpNormalizerState& tns) override
     { tns.paws_drop_zero_ts = false; }
@@ -147,10 +176,16 @@ public:
 class TcpNormalizerWindows2K3 : public TcpNormalizer
 {
 public:
-    TcpNormalizerWindows2K3() = default;
+    TcpNormalizerWindows2K3()
+    { my_name = "OS_Windows2K3"; }
 
     void init(TcpNormalizerState& tns) override
     { tns.paws_drop_zero_ts = false; }
+
+    RstStatus validate_rst(TcpNormalizerState& tns, TcpSegmentDescriptor& tsd) override
+    {
+        return is_rst_seq_valid_rfc793(tns, tsd);
+    }
 
     bool is_paws_ts_checked_required(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
@@ -159,10 +194,16 @@ public:
 class TcpNormalizerVista : public TcpNormalizer
 {
 public:
-    TcpNormalizerVista() = default;
+    TcpNormalizerVista()
+    { my_name = "OS_Vista"; }
 
     void init(TcpNormalizerState& tns) override
     { tns.paws_drop_zero_ts = false; }
+
+    RstStatus validate_rst(TcpNormalizerState& tns, TcpSegmentDescriptor& tsd) override
+    {
+        return is_rst_seq_valid_rfc793(tns, tsd);
+    }
 
     bool is_paws_ts_checked_required(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
@@ -171,17 +212,33 @@ public:
 class TcpNormalizerProxy : public TcpNormalizer
 {
 public:
-    TcpNormalizerProxy() = default;
+    TcpNormalizerProxy()
+    { my_name = "OS_Proxy"; }
 
-    bool validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+    TcpNormalizer::NormStatus apply_normalizations(
+        TcpNormalizerState&, TcpSegmentDescriptor&, uint32_t seq, bool stream_is_inorder) override;
+    TcpNormalizer::RstStatus validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_paws(TcpNormalizerState&, TcpSegmentDescriptor&) override;
     int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
 };
 
+// Normalizations applied or excluded for midstream and one-way asymmetric flows are common
+class TcpNormalizerMissed3whs : public TcpNormalizer
+{
+public:
+    TcpNormalizerMissed3whs()
+    { my_name = "Missed3whs"; }
+
+    TcpNormalizer::NormStatus apply_normalizations(
+        TcpNormalizerState&, TcpSegmentDescriptor&, uint32_t seq, bool stream_is_inorder) override;
+    TcpNormalizer::RstStatus validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+    int handle_paws(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+    int handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&) override;
+};
 
 static inline int handle_repeated_syn_mswin(
-    TcpStreamTracker* talker, TcpStreamTracker* listener,
-    const TcpSegmentDescriptor& tsd, TcpStreamSession* session)
+    TcpStreamTracker* talker, const TcpStreamTracker* listener,
+    const TcpSegmentDescriptor& tsd, TcpSession* session)
 {
     /* Windows has some strange behavior here.  If the sequence of the reset is the
      * next expected sequence, it Resets.  Otherwise it ignores the 2nd SYN.
@@ -197,7 +254,7 @@ static inline int handle_repeated_syn_mswin(
 }
 
 static inline int handle_repeated_syn_bsd(
-    TcpStreamTracker* talker, const TcpSegmentDescriptor& tsd, TcpStreamSession* session)
+    TcpStreamTracker* talker, const TcpSegmentDescriptor& tsd, TcpSession* session)
 {
     /* If its not a retransmission of the actual SYN... RESET */
     if ( !SEQ_EQ(tsd.get_seq(), talker->get_iss()) )
@@ -228,7 +285,7 @@ static inline bool paws_3whs_zero_ts_not_supported(
 
 // Older Linux ( <= 2.2 kernel ), Win32 (non 2K3) allow the 3whs to use a 0 timestamp.
 static inline bool paws_3whs_zero_ts_supported(
-    TcpStreamTracker* talker, TcpStreamTracker* listener, const TcpSegmentDescriptor& tsd)
+    TcpStreamTracker* talker, const TcpStreamTracker* listener, const TcpSegmentDescriptor& tsd)
 {
     bool check_ts = true;
 
@@ -279,12 +336,6 @@ int TcpNormalizerLast::handle_repeated_syn(
     return handle_repeated_syn_bsd(tns.peer_tracker, tsd, tns.session);
 }
 
-bool TcpNormalizerLinux::validate_rst(
-    TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
-{
-    return validate_rst_end_seq_geq(tns, tsd);
-}
-
 bool TcpNormalizerLinux::is_paws_ts_checked_required(
     TcpNormalizerState& tns, TcpSegmentDescriptor&)
 {
@@ -297,12 +348,6 @@ int TcpNormalizerLinux::handle_repeated_syn(
     return handle_repeated_syn_bsd(tns.peer_tracker, tsd, tns.session);
 }
 
-bool TcpNormalizerOldLinux::validate_rst(
-    TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
-{
-    return validate_rst_end_seq_geq(tns, tsd);
-}
-
 bool TcpNormalizerOldLinux::is_paws_ts_checked_required(
     TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
@@ -313,12 +358,6 @@ int TcpNormalizerOldLinux::handle_repeated_syn(
     TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
     return handle_repeated_syn_bsd(tns.peer_tracker, tsd, tns.session);
-}
-
-bool TcpNormalizerBSD::validate_rst(
-    TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
-{
-    return validate_rst_end_seq_geq(tns, tsd);
 }
 
 int TcpNormalizerBSD::handle_repeated_syn(
@@ -334,12 +373,6 @@ int TcpNormalizerMacOS::handle_repeated_syn(
     return ACTION_NOTHING;
 }
 
-bool TcpNormalizerSolaris::validate_rst(
-    TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
-{
-    return validate_rst_end_seq_geq(tns, tsd);
-}
-
 int TcpNormalizerSolaris::handle_repeated_syn(
     TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
@@ -352,18 +385,18 @@ int TcpNormalizerIrix::handle_repeated_syn(
     return handle_repeated_syn_bsd(tns.peer_tracker, tsd, tns.session);
 }
 
-bool TcpNormalizerHpux11::validate_rst(
+ TcpNormalizer::RstStatus TcpNormalizerHpux11::validate_rst(
     TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
-    return validate_rst_seq_geq(tns, tsd);
+    return validate_rst_seq_os_hpux11(tns, tsd);
 }
 
 bool TcpNormalizerHpux11::is_paws_ts_checked_required(
     TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
     /* HPUX 11 ignores timestamps for out of order segments */
-    if ( (tns.tracker->get_tf_flags() & TF_MISSING_PKT) || !SEQ_EQ(tns.tracker->rcv_nxt,
-        tsd.get_seq()) )
+    if ( (tns.tracker->get_tf_flags() & TF_MISSING_PKT)
+        || !SEQ_EQ(tns.tracker->rcv_nxt, tsd.get_seq()) )
         return false;
     else
         return true;
@@ -417,28 +450,62 @@ int TcpNormalizerVista::handle_repeated_syn(
     return handle_repeated_syn_mswin(tns.peer_tracker, tns.tracker, tsd, tns.session);
 }
 
-bool TcpNormalizerProxy::validate_rst(
-    TcpNormalizerState&, TcpSegmentDescriptor&)
-
+TcpNormalizer::NormStatus TcpNormalizerProxy::apply_normalizations(
+    TcpNormalizerState&, TcpSegmentDescriptor&, uint32_t, bool)
 {
-    return false;
+    // when Proxy policy is active packet normalizations are skipped
+    return NORM_OK;
 }
 
-int TcpNormalizerProxy::handle_paws(
-    TcpNormalizerState&, TcpSegmentDescriptor&)
+ TcpNormalizer::RstStatus TcpNormalizerProxy::validate_rst(TcpNormalizerState&, TcpSegmentDescriptor&)
+{ return TcpNormalizer::RST_OK; }
+
+int TcpNormalizerProxy::handle_paws(TcpNormalizerState&, TcpSegmentDescriptor&)
+{ return ACTION_NOTHING; }
+
+int TcpNormalizerProxy::handle_repeated_syn(TcpNormalizerState&, TcpSegmentDescriptor&)
+{ return ACTION_NOTHING; }
+
+TcpNormalizer::NormStatus TcpNormalizerMissed3whs::apply_normalizations(
+    TcpNormalizerState&, TcpSegmentDescriptor&, uint32_t, bool)
 {
-    return ACTION_NOTHING;
+    // when a flow is Midstream/Asymmetric, not all packet normalizations are possible
+    return NORM_OK;
 }
 
-int TcpNormalizerProxy::handle_repeated_syn(
-    TcpNormalizerState&, TcpSegmentDescriptor&)
+ TcpNormalizer::RstStatus TcpNormalizerMissed3whs::validate_rst(
+    TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
-    return ACTION_NOTHING;
+    if ( tns.session->flow->two_way_traffic() )
+        return tns.prev_norm->validate_rst(tns, tsd);
+
+    if ( !tns.prev_norm->get_name().compare("OS_Hpux11") )
+        return validate_rst_seq_os_hpux11(tns, tsd);
+
+    return TcpNormalizer::RST_OK;
 }
 
-void TcpNormalizerPolicy::init(StreamPolicy os, TcpStreamSession* ssn, TcpStreamTracker* trk, TcpStreamTracker* peer)
+int TcpNormalizerMissed3whs::handle_paws(TcpNormalizerState&, TcpSegmentDescriptor&)
+{ return ACTION_NOTHING; }
+
+int TcpNormalizerMissed3whs::handle_repeated_syn(
+		TcpNormalizerState& tns, TcpSegmentDescriptor& tsd)
 {
-    tns.os_policy = os;
+    return tns.prev_norm->handle_repeated_syn(tns, tsd);
+}
+
+void TcpNormalizerPolicy::init(Normalizer::Policy os, TcpSession* ssn, TcpStreamTracker* trk, TcpStreamTracker* peer)
+{
+    if ( os == Normalizer::Policy::MISSED_3WHS )
+    {
+        // missed 3whs may have been set earlier
+        if ( os == tns.norm_policy )
+            return;
+
+        tns.prev_norm = norm;
+    }
+
+    tns.norm_policy = os;
     tns.session = ssn;
     tns.tracker = trk;
     tns.peer_tracker = peer;
@@ -458,37 +525,51 @@ void TcpNormalizerPolicy::init(StreamPolicy os, TcpStreamSession* ssn, TcpStream
 
     norm = TcpNormalizerFactory::get_instance(os);
     norm->init(tns);
+
+    if ( PacketTracer::is_active() )
+    {
+        if ( os == Normalizer::Policy::MISSED_3WHS )
+            PacketTracer::log("stream_tcp: %s tracker normalization policy set to %s. Some normalizations are disabled.\n",
+                trk->client_tracker ? "client" : "server", norm->get_name().c_str());
+        else if ( os == Normalizer::Policy::PROXY )
+            PacketTracer::log("stream_tcp: %s tracker normalization policy set to %s. Normalizations are disabled.\n",
+                trk->client_tracker ? "client" : "server", norm->get_name().c_str());
+        else
+            PacketTracer::log("stream_tcp: %s tracker normalization policy set to %s\n",
+                trk->client_tracker ? "client" : "server", norm->get_name().c_str());
+    }
+
 }
 
-TcpNormalizer* TcpNormalizerFactory::normalizers[StreamPolicy::OS_END_OF_LIST];
+TcpNormalizer* TcpNormalizerFactory::normalizers[Normalizer::Policy::MAX_NORM_POLICY];
 
 void TcpNormalizerFactory::initialize()
 {
-    normalizers[StreamPolicy::OS_FIRST] = new TcpNormalizerFirst;
-    normalizers[StreamPolicy::OS_LAST] = new TcpNormalizerLast;
-    normalizers[StreamPolicy::OS_LINUX] = new TcpNormalizerLinux;
-    normalizers[StreamPolicy::OS_OLD_LINUX] = new TcpNormalizerOldLinux;
-    normalizers[StreamPolicy::OS_BSD] = new TcpNormalizerBSD;
-    normalizers[StreamPolicy::OS_MACOS] = new TcpNormalizerMacOS;
-    normalizers[StreamPolicy::OS_SOLARIS] = new TcpNormalizerSolaris;
-    normalizers[StreamPolicy::OS_IRIX] = new TcpNormalizerIrix;
-    normalizers[StreamPolicy::OS_HPUX11] = new TcpNormalizerHpux11;
-    normalizers[StreamPolicy::OS_HPUX10] = new TcpNormalizerHpux10;
-    normalizers[StreamPolicy::OS_WINDOWS] = new TcpNormalizerWindows;
-    normalizers[StreamPolicy::OS_WINDOWS2K3] = new TcpNormalizerWindows2K3;
-    normalizers[StreamPolicy::OS_VISTA] = new TcpNormalizerVista;
-    normalizers[StreamPolicy::OS_PROXY] = new TcpNormalizerProxy;
+    normalizers[Normalizer::Policy::FIRST] = new TcpNormalizerFirst;
+    normalizers[Normalizer::Policy::LAST] = new TcpNormalizerLast;
+    normalizers[Normalizer::Policy::OS_LINUX] = new TcpNormalizerLinux;
+    normalizers[Normalizer::Policy::OS_OLD_LINUX] = new TcpNormalizerOldLinux;
+    normalizers[Normalizer::Policy::OS_BSD] = new TcpNormalizerBSD;
+    normalizers[Normalizer::Policy::OS_MACOS] = new TcpNormalizerMacOS;
+    normalizers[Normalizer::Policy::OS_SOLARIS] = new TcpNormalizerSolaris;
+    normalizers[Normalizer::Policy::OS_IRIX] = new TcpNormalizerIrix;
+    normalizers[Normalizer::Policy::OS_HPUX11] = new TcpNormalizerHpux11;
+    normalizers[Normalizer::Policy::OS_HPUX10] = new TcpNormalizerHpux10;
+    normalizers[Normalizer::Policy::OS_WINDOWS] = new TcpNormalizerWindows;
+    normalizers[Normalizer::Policy::OS_WINDOWS2K3] = new TcpNormalizerWindows2K3;
+    normalizers[Normalizer::Policy::OS_VISTA] = new TcpNormalizerVista;
+    normalizers[Normalizer::Policy::PROXY] = new TcpNormalizerProxy;
+    normalizers[Normalizer::Policy::MISSED_3WHS] = new TcpNormalizerMissed3whs;
 }
 
 void TcpNormalizerFactory::term()
 {
-    for ( auto sp = StreamPolicy::OS_FIRST; sp <= StreamPolicy::OS_PROXY; sp++ )
+    for ( auto sp = Normalizer::Policy::FIRST; sp < Normalizer::Policy::MAX_NORM_POLICY; sp++ )
         delete normalizers[sp];
 }
 
-TcpNormalizer* TcpNormalizerFactory::get_instance(StreamPolicy sp)
+TcpNormalizer* TcpNormalizerFactory::get_instance(Normalizer::Policy sp)
 {
-    assert( sp <= StreamPolicy::OS_PROXY );
+    assert( sp < Normalizer::Policy::MAX_NORM_POLICY );
     return normalizers[sp];
 }
-

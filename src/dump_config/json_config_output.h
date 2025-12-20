@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -20,6 +20,8 @@
 #ifndef JSON_CONFIG_OUTPUT_H
 #define JSON_CONFIG_OUTPUT_H
 
+#include <fstream>
+
 #include "config_output.h"
 #include "helpers/json_stream.h"
 
@@ -28,14 +30,15 @@ class BaseConfigNode;
 class JsonAllConfigOutput : public ConfigOutput
 {
 public:
-    JsonAllConfigOutput();
+    JsonAllConfigOutput(const char *file_name = nullptr);
     ~JsonAllConfigOutput() override;
 
 private:
     void dump(const ConfigData&) override;
 
 private:
-    snort::JsonStream json;
+    std::fstream *file;
+    snort::JsonStream *json;
 };
 
 class JsonTopConfigOutput : public ConfigOutput

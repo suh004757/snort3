@@ -76,6 +76,9 @@
 /* enable memory profiler */
 #cmakedefine ENABLE_MEMORY_PROFILER 1
 
+/* disable tenant_id */
+#cmakedefine DISABLE_TENANT_ID 1
+
 /* enable rule profiler */
 #cmakedefine ENABLE_RULE_PROFILER 1
 
@@ -147,6 +150,14 @@
 /* tirpc should be used for RPC database lookups */
 #cmakedefine USE_TIRPC 1
 
+/* numa available */
+#cmakedefine HAVE_NUMA 1
+
+/* libml available */
+#cmakedefine HAVE_LIBML 1
+
+/* don't worry about libml and mock the inspector */
+#cmakedefine USE_LIBML_MOCK 1
 
 /*  Availability of specific library functions */
 

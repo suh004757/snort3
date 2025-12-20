@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2018-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2018-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -45,7 +45,11 @@ enum StreamState { STREAM_EXPECT_HEADERS, STREAM_EXPECT_BODY, STREAM_BODY, STREA
 
 // Message buffers available to clients
 // This enum must remain synchronized with Http2Api::classic_buffer_names[]
-enum HTTP2_BUFFER { HTTP2_BUFFER_FRAME_HEADER = 1, HTTP2_BUFFER_DECODED_HEADER, HTTP2_BUFFER__MAX };
+enum HTTP2_BUFFER { HTTP2_BUFFER_FRAME_HEADER = 1, HTTP2_BUFFER_FRAME_DATA,
+#ifdef REG_TEST
+    HTTP2_BUFFER_DECODED_HEADER,
+#endif
+    HTTP2_BUFFER__MAX };
 
 // Peg counts
 // This enum must remain synchronized with Http2Module::peg_names[] in http2_tables.cc
@@ -97,6 +101,9 @@ enum EventSid
     EVENT_LOSS_OF_SYNC = 39,
     EVENT_INVALID_PRIORITY_FRAME = 40,
     EVENT_INVALID_GOAWAY_FRAME = 41,
+    EVENT_SETTINGS_QUEUE_OVERFLOW = 42,
+    EVENT_SETTINGS_QUEUE_UNDERFLOW = 43,
+    EVENT_ABOVE_SETTINGS_MAX_FRAME_SIZE = 44,
     EVENT__MAX_VALUE
 };
 
@@ -159,6 +166,9 @@ enum Infraction
     INF_BAD_GOAWAY_FRAME_STREAM_ID = 52,
     INF_BAD_GOAWAY_FRAME_LENGTH = 53,
     INF_BAD_GOAWAY_FRAME_R_BIT = 54,
+    INF_SETTINGS_QUEUE_OVERFLOW = 55,
+    INF_SETTINGS_QUEUE_UNDERFLOW = 56,
+    INF_ABOVE_SETTINGS_MAX_FRAME_SIZE = 57,
     INF__MAX_VALUE
 };
 

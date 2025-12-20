@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -29,7 +29,6 @@
 #include <hs_runtime.h>
 
 #include "detection/pattern_match_data.h"
-#include "detection/treenodes.h"
 #include "framework/cursor.h"
 #include "framework/ips_option.h"
 #include "framework/module.h"
@@ -84,12 +83,8 @@ struct SdPatternConfig
     bool forced_boundary = false;
     int (* validate)(const uint8_t* buf, unsigned long long buflen) = nullptr;
 
-    inline bool operator==(const SdPatternConfig& rhs) const
-    {
-        if ( pii == rhs.pii and threshold == rhs.threshold )
-            return true;
-        return false;
-    }
+    bool operator==(const SdPatternConfig& rhs) const
+    { return pii == rhs.pii and threshold == rhs.threshold; }
 
     SdPatternConfig()
     { reset(); }
@@ -101,6 +96,7 @@ struct SdPatternConfig
         can_be_obfuscated = false;
         validate = nullptr;
         db = nullptr;
+        pmd = { };
     }
 };
 
@@ -223,7 +219,7 @@ bool SdPatternOption::operator==(const IpsOption& ips) const
 
     const SdPatternOption& rhs = static_cast<const SdPatternOption&>(ips);
 
-    if ( config == rhs.config )  // FIXIT-H seems incorrect
+    if ( config == rhs.config )
         return true;
 
     return false;
@@ -340,6 +336,7 @@ unsigned SdPatternOption::SdSearch(const Cursor& c, Packet* p)
 
 IpsOption::EvalStatus SdPatternOption::eval(Cursor& c, Packet* p)
 {
+    // cppcheck-suppress unreadVariable
     RuleProfile profile(sd_pattern_perf_stats);
 
     unsigned matches = SdSearch(c, p);
@@ -350,7 +347,7 @@ IpsOption::EvalStatus SdPatternOption::eval(Cursor& c, Packet* p)
     else if ( matches == 0 )
         ++s_stats.nomatch_notfound;
 
-    else if ( matches > 0 && matches < config.threshold )
+    else
         ++s_stats.nomatch_threshold;
 
     return NO_MATCH;
@@ -411,7 +408,7 @@ bool SdPatternModule::begin(const char*, int, SnortConfig*)
         return false;
     }
 
-    config = SdPatternConfig();
+    config.reset();
     return true;
 }
 
@@ -487,7 +484,7 @@ static void mod_dtor(Module* p)
     delete p;
 }
 
-static IpsOption* sd_pattern_ctor(Module* m, OptTreeNode*)
+static IpsOption* sd_pattern_ctor(Module* m, IpsInfo&)
 {
     SdPatternModule* mod = (SdPatternModule*)m;
     SdPatternConfig c;

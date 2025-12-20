@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -47,7 +47,10 @@ class HostTrackerMac
 {
 public:
     HostTrackerMac()
-    { last_seen = (uint32_t) snort::packet_time(); }
+    {
+        //coverity[y2k38_safety]
+        last_seen = (uint32_t) snort::packet_time(); 
+    }
 
     bool add_network_proto(const uint16_t type);
     void update_last_seen(uint32_t p_last_seen);

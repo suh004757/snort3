@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,12 +27,8 @@
 #include "detector_plugins/detector_sip.cc"
 #include "detector_plugins/sip_patterns.cc"
 
-#include "framework/data_bus.h"
-#include "framework/module.cc"
 #include "framework/mpse_batch.h"
-#include "network_inspectors/appid/appid_utils/sf_mlmp.cc"
-#include "protocols/protocol_ids.h"
-#include "utils/util_cstring.cc"
+#include "service_inspectors/sip/sip_parser.h"
 
 #include "appid_inspector.h"
 #include "detector_plugins_mock.h"
@@ -41,8 +37,8 @@
 #include <CppUTest/TestHarness.h>
 #include <CppUTestExt/MockSupport.h>
 
-static AppIdConfig config;
-static AppIdContext context(config);
+static AppIdConfig s_config;
+static AppIdContext context(s_config);
 OdpContext* AppIdContext::odp_ctxt = nullptr;
 static AppIdModule appid_mod;
 static AppIdInspector appid_inspector(appid_mod);
@@ -56,51 +52,37 @@ ClientSIPData* sip_data = nullptr;
 MpseGroup mpse_group;
 static bool prep_patterns = true;
 
+// Stubs for AppIdInspector
+AppIdConfig test_app_config;
+AppIdInspector::AppIdInspector(AppIdModule&) : config(&test_app_config), ctxt(test_app_config) { }
+
 namespace snort
 {
 AppIdApi appid_api;
-AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&) :
-    StashGenericObject(STASH_GENERIC_OBJECT_APPID) { }
-Flow::Flow() = default;
 Flow::~Flow() = default;
 AppIdSession* AppIdApi::get_appid_session(snort::Flow const&) { return nullptr; }
 
 MpseGroup::~MpseGroup() = default;
-SearchTool::SearchTool(bool)
+SearchTool::SearchTool(bool, const char*)
 {
     mpsegrp = &mpse_group;
 }
 void SearchTool::reload() { }  // LCOV_EXCL_LINE
-int SearchTool::find_all(const char*, unsigned, MpseMatch, bool, void*)
+int SearchTool::find_all(const char*, unsigned, MpseMatch, bool, void*, const SnortConfig*)
 {
     // Seg-fault will be observed if this is called without initializing pattern matchers
     assert(mpsegrp);
     return 0;
 }
+unsigned get_instance_id()
+{ return 0; }
+unsigned ThreadConfig::get_instance_max() { return 1; }
 }
 
-AppIdInspector::AppIdInspector(AppIdModule&) { }
-
-bool AppIdInspector::configure(snort::SnortConfig*)
-{
-    ctxt = &context;
-    return true;
-}
-
-// LCOV_EXCL_START
-void AppIdInspector::eval(Packet*) { }
-void AppIdInspector::show(const SnortConfig*) const { }
-void AppIdInspector::tinit() { }
-void AppIdInspector::tterm() { }
-void AppIdInspector::tear_down(SnortConfig*) { }
-AppIdContext& AppIdInspector::get_ctxt() const { return *ctxt; }
-// LCOV_EXCL_STOP
-
-AppIdInspector::~AppIdInspector() = default;
 
 void AppIdContext::create_odp_ctxt()
 {
-    odp_ctxt = new OdpContext(config, nullptr);
+    odp_ctxt = new OdpContext(s_config, nullptr);
 }
 
 void AppIdContext::pterm() { delete odp_ctxt; }
@@ -109,6 +91,8 @@ void OdpContext::initialize(AppIdInspector&)
 {
     sip_matchers.finalize_patterns(*this);
 }
+
+SipUdpClientDetector* OdpContext::get_sip_client_detector() { return &cd; }
 
 void SipPatternMatchers::finalize_patterns(OdpContext&)
 {
@@ -125,72 +109,47 @@ void SipPatternMatchers::finalize_patterns(OdpContext&)
 AppIdSession* AppIdSession::allocate_session(snort::Packet const*, IpProtocol,
     AppidSessionDirection, AppIdInspector&, OdpContext& odp_ctxt)
 {
-    session = new AppIdSession(IpProtocol::IP, &sfip, 0, appid_inspector, odp_ctxt);
+    session = new AppIdSession(IpProtocol::IP, &sfip, 0, appid_inspector, odp_ctxt, 0
+#ifndef DISABLE_TENANT_ID
+            ,0 // tenant_id
+#endif
+    );
     return session;
 }
 
 void AppIdSession::publish_appid_event(AppidChangeBits&, const Packet&, bool, uint32_t) { }
-AppIdDiscovery::~AppIdDiscovery() = default;
 
 // LCOV_EXCL_START
-void ApplicationDescriptor::set_id(const Packet&, AppIdSession&, AppidSessionDirection,
-    AppId, AppidChangeBits&) { }
-void ClientDiscovery::initialize(AppIdInspector&) { }
-void ClientDiscovery::reload() { }
-// LCOV_EXCL_STOP
-
-void AppIdDiscovery::register_detector(const string&, AppIdDetector*, IpProtocol) { }
-
-// LCOV_EXCL_START
-void AppIdDiscovery::add_pattern_data(AppIdDetector*, snort::SearchTool&, int,
-    unsigned char const*, unsigned int, unsigned int) { }
-void AppIdDiscovery::register_tcp_pattern(AppIdDetector*, unsigned char const*, unsigned int,
-    int, unsigned int) { }
-void AppIdDiscovery::register_udp_pattern(AppIdDetector*, unsigned char const*, unsigned int,
-    int, unsigned int) { }
-int AppIdDiscovery::add_service_port(AppIdDetector*, ServiceDetectorPort const&) { return 0; }
-void AppIdModule::reset_stats() { }
-// LCOV_EXCL_STOP
-
-DnsPatternMatchers::~DnsPatternMatchers() = default;
-EveCaPatternMatchers::~EveCaPatternMatchers() = default;
-SslPatternMatchers::~SslPatternMatchers() = default;
-HttpPatternMatchers::~HttpPatternMatchers() = default;
-AlpnPatternMatchers::~AlpnPatternMatchers() = default;
-CipPatternMatchers::~CipPatternMatchers() = default;
-
-ClientDetector::ClientDetector() { }
-
-// LCOV_EXCL_START
-void ClientDetector::register_appid(int, unsigned int, OdpContext&) { }
 int AppIdDetector::initialize(AppIdInspector&) { return 1; }
-void AppIdDetector::reload() { }
-int AppIdDetector::data_add(AppIdSession&, void*, void (*)(void*)) { return 1; }
+int AppIdDetector::data_add(AppIdSession&, AppIdFlowData*) { return 1; }
 void AppIdDetector::add_user(AppIdSession&, char const*, int, bool, AppidChangeBits&) { }
 void AppIdDetector::add_payload(AppIdSession&, int) { }
 void AppIdDetector::add_app(snort::Packet const&, AppIdSession&, AppidSessionDirection, int,
     int, char const*, AppidChangeBits&) { }
 // LCOV_EXCL_STOP
 
-SipEvent::SipEvent(snort::Packet const* p, SIPMsg const*, SIP_DialogData const*) { this->p = p; }
+SipEvent::SipEvent(const snort::Packet* p, const SIPMsg& msg, const SIP_DialogData*) : p(p), msg(msg)
+{ }
 SipEvent::~SipEvent() = default;
 bool SipEvent::is_invite() const { return false; }
 bool SipEvent::is_dialog_established() const { return false; }
 int SipPatternMatchers::get_client_from_ua(char const*, unsigned int, int&, char*&) { return 0; }  // LCOV_EXCL_LINE
 void SipEventHandler::service_handler(SipEvent&, AppIdSession&, AppidChangeBits&) { }
-SipUdpClientDetector* SipEventHandler::client = &cd;
 
-void* AppIdDetector::data_get(AppIdSession&)
+AppIdFlowData* AppIdDetector::data_get(const AppIdSession&)
 {
-    sip_data = new ClientSIPData();
+    sip_data = new ClientSIPData(nullptr);
     sip_data->from = "<sip:1001@51.1.1.130:11810>";
-    return (void*)sip_data;
+    return sip_data;
 }
 
 TEST_GROUP(detector_sip_tests)
 {
+    SIPMsg sip_msg;
+
     void setup() override
     {
+        sip_msg = {};
         appid_inspector.configure(nullptr);
     }
     void teardown() override
@@ -207,9 +166,9 @@ TEST(detector_sip_tests, sip_event_handler)
     OdpContext* odpctxt = pkt_thread_odp_ctxt = &context.get_odp_ctxt();
 
     odpctxt->initialize(appid_inspector);
-    SipEvent event(&pkt, nullptr, nullptr);
+    SipEvent event(&pkt, sip_msg, nullptr);
     SipEventHandler event_handler(appid_inspector);
-    Flow* flow = new Flow();
+    Flow* flow = new Flow;
     event_handler.handle(event, flow);
     delete sip_data;
     delete session;

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,14 +21,19 @@
 #include "config.h"
 #endif
 
+#include <daq_common.h>
+
 #include "packet.h"
 
 #include "detection/ips_context.h"
-#include "flow/expect_cache.h"
+#include "flow/expect_flow.h"
+#include "flow/flow_key.h"
 #include "framework/endianness.h"
 #include "log/obfuscator.h"
+#include "main/snort_config.h"
 #include "packet_io/active.h"
-#include "managers/codec_manager.h"
+#include "packet_io/packet_tracer.h"
+#include "packet_io/sfdaq_instance.h"
 
 #include "packet_manager.h"
 #include "vlan.h"
@@ -38,7 +43,7 @@ namespace snort
 {
 Packet::Packet(bool packet_data)
 {
-    layers = new Layer[CodecManager::get_max_layers()];
+    layers = new Layer[PacketManager::get_max_layers()];
     allocated = packet_data;
 
     if (!packet_data)
@@ -52,10 +57,7 @@ Packet::Packet(bool packet_data)
         pkt = new uint8_t[Codec::PKT_MAX];
     }
 
-    obfuscator = nullptr;
-    endianness = nullptr;
     active_inst = new Active();
-    action_inst = nullptr;
     reset();
 }
 
@@ -94,6 +96,7 @@ void Packet::reset()
     vlan_idx = 0;
     filtering_state.clear();
     sect = PS_NONE;
+    inspection_started_timestamp = 0;
 }
 
 void Packet::release_helpers()
@@ -271,9 +274,40 @@ uint32_t Packet::get_flow_geneve_vni() const
     uint32_t vni = 0;
 
     if (proto_bits & PROTO_BIT__GENEVE)
-        vni = layer::get_geneve_layer(this)->vni();
+        vni = layer::get_geneve_layer(this, true)->hdr.vni();
 
     return vni;
+}
+
+std::vector<snort::geneve::GeneveOptData> Packet::get_geneve_options(bool inner) const
+{
+    const snort::geneve::GeneveLyr* lyr = layer::get_geneve_layer(this, inner);
+    if (lyr)
+        return lyr->get_opt_data();
+    else
+        return {};
+}
+
+uint16_t Packet::get_inner_pkt_offset() const
+{
+    uint16_t offset = 0;
+    if (num_layers > 0 && proto_bits & PROTO_BIT__GENEVE)
+    {
+        for (int i = num_layers-1; i >= 0; i--)
+        {
+            if (layers[i].prot_id == ProtocolId::GENEVE)
+            {
+                offset = layers[i].start - layers[0].start + layers[i].length;
+                break;
+            }
+        }
+    }
+    // TODO: Add support for other encapsulation types
+
+    if (offset >= pktlen)
+        return 0;
+
+    return offset;
 }
 
 bool Packet::is_from_application_client() const
@@ -290,6 +324,18 @@ bool Packet::is_from_application_server() const
         return flow->flags.app_direction_swapped ? is_from_client() : is_from_server();
     else
         return is_from_server();
+}
+
+int Packet::inject()
+{
+    set_pkt_injected();
+    if ( daq_instance->can_invoke_inject_drop() )
+    {
+        int ret = daq_instance->ioctl((DAQ_IoctlCmd)DIOCTL_SET_INJECT_DROP, (void*)daq_msg, sizeof(*daq_msg));
+        if ( ret != DAQ_SUCCESS )
+            PacketTracer::log("DIOCTL_SET_INJECT_DROP failed: %d\n", ret);
+    }
+    return daq_instance->inject(daq_msg, 0, pkt, pktlen);
 }
 
 } // namespace snort

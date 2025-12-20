@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -23,10 +23,13 @@
 
 #include "snort_config.h"
 
+#include <atomic>
 #include <grp.h>
 #include <mutex>
 #include <pwd.h>
 #include <syslog.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <unordered_map>
 
 #include "actions/ips_actions.h"
@@ -34,8 +37,10 @@
 #include "detection/detection_engine.h"
 #include "detection/fp_config.h"
 #include "detection/fp_create.h"
+#include "dump_config/config_data.h"
 #include "dump_config/json_config_output.h"
 #include "dump_config/text_config_output.h"
+#include "events/event_queue.h"
 #include "file_api/file_service.h"
 #include "filters/detection_filter.h"
 #include "filters/rate_filter.h"
@@ -44,10 +49,13 @@
 #include "flow/ha_module.h"
 #include "framework/policy_selector.h"
 #include "hash/xhash.h"
-#include "helpers/process.h"
+#include "host_tracker/host_cache_segmented.h"
 #include "latency/latency_config.h"
 #include "log/messages.h"
+#include "main/policy.h"
+#include "main/process.h"
 #include "managers/action_manager.h"
+#include "managers/connector_manager.h"
 #include "managers/event_manager.h"
 #include "managers/inspector_manager.h"
 #include "managers/ips_manager.h"
@@ -55,6 +63,7 @@
 #include "managers/mpse_manager.h"
 #include "managers/plugin_manager.h"
 #include "managers/so_manager.h"
+#include "managers/mp_transport_manager.h"
 #include "memory/memory_config.h"
 #include "packet_io/sfdaq.h"
 #include "packet_io/sfdaq_config.h"
@@ -203,6 +212,33 @@ void SnortConfig::init(const SnortConfig* const other_conf, ProtocolReference* p
     }
 }
 
+static const int threads_max = 16;
+static std::atomic<int> threads_cnt = 0;
+
+static void generate_config_dump(std::list<ConfigData*> *config_data, time_t timestamp,
+    unsigned int reload_id, std::string file_name)
+{
+    ++threads_cnt;
+
+    file_name += "_";
+    file_name += std::to_string(getpid());
+    file_name += "_";
+    file_name += std::to_string(timestamp);
+    file_name += "_";
+    file_name += std::to_string(reload_id);
+
+    ConfigOutput* o = new JsonAllConfigOutput(file_name.c_str());
+    for (auto i : *config_data)
+    {
+        o->dump_config(*i);
+        delete i;
+    }
+    delete o;
+    delete config_data;
+
+    --threads_cnt;
+}
+
 //-------------------------------------------------------------------------
 // public methods
 //-------------------------------------------------------------------------
@@ -227,15 +263,17 @@ SnortConfig::~SnortConfig()
     if ( cloned )
     {
         delete global_dbus;
+        if (mp_dbus)
+            delete mp_dbus;
         policy_map->set_cloned(true);
         delete policy_map;
         return;
     }
 
-    for ( auto ct : classifications )
+    for ( const auto & ct : classifications )
         delete ct.second;
 
-    for ( auto rs : references )
+    for ( const auto & rs : references )
         delete rs.second;
 
     for ( auto* s : scratchers )
@@ -264,20 +302,30 @@ SnortConfig::~SnortConfig()
         (fast_pattern_config->get_search_api() !=
         get_conf()->fast_pattern_config->get_search_api())) )
     {
-        MpseManager::stop_search_engine(fast_pattern_config->get_search_api());
+        if ( fast_pattern_config->get_search_api() )
+            MpseManager::stop_search_engine(fast_pattern_config->get_search_api());
     }
     delete fast_pattern_config;
 
     delete policy_map;
+    policy_map = nullptr;
     InspectorManager::delete_config(this);
     ActionManager::delete_config(this);
+
+    if (config_dumper)
+    {
+        config_dumper->join();
+        delete config_dumper;
+    }
 
     delete[] state;
     delete thread_config;
     delete trace_config;
     delete overlay_trace_config;
     delete ha_config;
-        delete global_dbus;
+    delete global_dbus;
+    if (mp_dbus)
+        delete mp_dbus;
 
     delete profiler;
     delete latency;
@@ -306,7 +354,7 @@ void SnortConfig::setup()
     ParseRules(this);
 
     // Allocate evalOrder before calling the OrderRuleLists
-    evalOrder = new int[Actions::get_max_types()]();
+    evalOrder = new int[IpsAction::get_max_types()]();
 
     OrderRuleLists(this);
 
@@ -334,22 +382,22 @@ void SnortConfig::post_setup()
     for ( unsigned i = 0; i < num_slots; ++i )
         state[i].resize(handler_count);
 
-    for ( auto* s : scratch_handlers )
-    {
-        if ( s and s->setup(this) )
-            scratchers.push_back(s);
-    }
+    std::copy_if(scratch_handlers.begin(), scratch_handlers.end(), std::back_inserter(scratchers),
+        [this](ScratchAllocator* s){ return s and s->setup(this); });
 }
 
 void SnortConfig::update_scratch(ControlConn* ctrlcon)
 {
-    main_broadcast_command(new ACScratchUpdate(this, scratch_handlers, ctrlcon));
+    main_broadcast_command(new ACScratchUpdate(this, scratch_handlers, ctrlcon), ctrlcon);
 }
 
 void SnortConfig::clone(const SnortConfig* const conf)
 {
     *this = *conf;
     global_dbus = new DataBus();
+    if (max_procs > 1)
+        mp_dbus = new MPDataBus();
+    
     if (conf->homenet.get_family() != 0)
         memcpy(&homenet, &conf->homenet, sizeof(homenet));
 
@@ -383,14 +431,13 @@ void SnortConfig::merge(const SnortConfig* cmd_line_conf)
     daq_config->overlay(cmd_line_conf->daq_config);
 
     // -k (only configures eval, not drop)
-    int cl_chk = cmd_line_conf->policy_map->get_network_policy()->checksum_eval;
+    uint32_t cl_chk = cmd_line_conf->policy_map->get_network_policy()->checksum_eval;
     if (!(cl_chk & CHECKSUM_FLAG__DEF))
     {
         for (unsigned idx = 0; idx < policy_map->network_policy_count(); ++idx)
         {
             NetworkPolicy* nw_policy = policy_map->get_network_policy(idx);
-            if (!(cl_chk & CHECKSUM_FLAG__DEF))
-                nw_policy->checksum_eval = cl_chk;
+            nw_policy->checksum_eval = cl_chk;
         }
     }
 
@@ -424,10 +471,6 @@ void SnortConfig::merge(const SnortConfig* cmd_line_conf)
     // --dirty-pig
     if (cmd_line_conf->dirty_pig)
         dirty_pig = cmd_line_conf->dirty_pig;
-
-    // --dump-rule-databases
-    if (!cmd_line_conf->rule_db_dir.empty())
-        rule_db_dir = cmd_line_conf->rule_db_dir;
 
     // --id-offset
     id_offset = cmd_line_conf->id_offset;
@@ -489,9 +532,6 @@ bool SnortConfig::verify() const
     if (!policy_map->setup_network_policies())
         ReloadError("Network policy user ids must be unique\n");
 
-    if ( sc->asn1_mem != asn1_mem )
-        ReloadError("Changing detection.asn1_mem requires a restart.\n");
-
     else if ( sc->bpf_filter != bpf_filter )
         ReloadError("Changing packets.bfp_filter requires a restart.\n");
 
@@ -550,12 +590,33 @@ void SnortConfig::set_chroot_dir(const char* directory)
         chroot_dir.clear();
 }
 
+void SnortConfig::set_create_instance_file(bool enabled)
+{
+    if (enabled)
+        run_flags |= RUN_FLAG__CREATE_INST_FILE;
+    else
+        run_flags &= ~RUN_FLAG__CREATE_INST_FILE;
+}
+
 void SnortConfig::set_create_pid_file(bool enabled)
 {
     if (enabled)
         run_flags |= RUN_FLAG__CREATE_PID_FILE;
     else
         run_flags &= ~RUN_FLAG__CREATE_PID_FILE;
+}
+
+void SnortConfig::set_pid_filename(const char* name)
+{
+    if (name && name[0] != '\0')
+        pid_filename = name;
+    else
+        pid_filename = DEFAULT_PID_FILENAME;
+}
+
+void SnortConfig::set_max_procs(uint8_t n)
+{
+    max_procs = n;
 }
 
 void SnortConfig::set_daemon(bool enabled)
@@ -677,14 +738,7 @@ void SnortConfig::set_obfuscation_mask(const char* mask)
         return;
 
     output_flags |= OUTPUT_FLAG__OBFUSCATE;
-
-    obfuscation_net.set(mask);
-}
-
-void SnortConfig::set_rule_db_dir(const char* directory)
-{
-    assert(directory);
-    rule_db_dir = directory;
+    static_cast<void>(obfuscation_net.set(mask));
 }
 
 void SnortConfig::set_gid(const char* args)
@@ -801,11 +855,12 @@ void SnortConfig::set_overlay_trace_config(TraceConfig* tc)
     overlay_trace_config = tc;
 }
 
-bool SnortConfig::set_latency_enable()
+// cppcheck-suppress unusedFunction
+bool SnortConfig::set_packet_latency() const
 {
-    if (latency)
+    if ( latency )
     {
-        latency->packet_latency.force_enable = true;
+        latency->packet_latency.plugin_forced = true;
         return true;
     }
     return false;
@@ -853,7 +908,8 @@ void SnortConfig::set_tunnel_verdicts(const char* args)
 
         else
         {
-            ParseError("unknown tunnel bypass protocol");
+            ParseError("unknown tunnel bypass protocol %s", tok);
+            snort_free(tmp);
             return;
         }
 
@@ -964,24 +1020,24 @@ bool SnortConfig::get_default_rule_state() const
 
 ConfigOutput* SnortConfig::create_config_output() const
 {
-    ConfigOutput* output = nullptr;
+    ConfigOutput* output_cfg = nullptr;
 
     switch (dump_config_type)
     {
     case DUMP_CONFIG_JSON_ALL:
-        output = new JsonAllConfigOutput();
+        output_cfg = new JsonAllConfigOutput();
         break;
     case DUMP_CONFIG_JSON_TOP:
-        output = new JsonTopConfigOutput();
+        output_cfg = new JsonTopConfigOutput();
         break;
     case DUMP_CONFIG_TEXT:
-        output = new TextConfigOutput();
+        output_cfg = new TextConfigOutput();
         break;
     default:
         break;
     }
 
-    return output;
+    return output_cfg;
 }
 
 bool SnortConfig::tunnel_bypass_enabled(uint16_t proto) const
@@ -1013,8 +1069,13 @@ const SnortConfig* SnortConfig::get_conf()
 unsigned SnortConfig::get_thread_reload_id()
 { return thread_snort_config.reload_id; }
 
+std::mutex SnortConfig::reload_id_mutex;
+
 void SnortConfig::update_thread_reload_id()
-{ thread_snort_config.reload_id = thread_snort_config.snort_conf->reload_id; }
+{
+    std::lock_guard<std::mutex> reload_id_lock(reload_id_mutex);
+    thread_snort_config.reload_id = thread_snort_config.snort_conf->reload_id;
+}
 
 void SnortConfig::set_conf(const SnortConfig* sc)
 {
@@ -1045,8 +1106,22 @@ void SnortConfig::clear_reload_resource_tuner_list()
 
 void SnortConfig::update_reload_id()
 {
+    std::lock_guard<std::mutex> reload_id_lock(reload_id_mutex);
     static unsigned reload_id_tracker = 0;
     reload_id = ++reload_id_tracker;
+}
+
+void SnortConfig::generate_dump(std::list<ConfigData*> *config_data_to_dump)
+{
+    if (threads_cnt < threads_max)
+    {
+        config_dumper = new std::thread(generate_config_dump, config_data_to_dump,
+            time(nullptr), SnortConfig::get_conf()->get_reload_id(), dump_config_file);
+    }
+    else
+    {
+        delete config_data_to_dump;
+    }
 }
 
 void SnortConfig::cleanup_fatal_error()
@@ -1059,10 +1134,13 @@ void SnortConfig::cleanup_fatal_error()
     const SnortConfig* sc = SnortConfig::get_conf();
     if ( sc && !sc->dirty_pig )
     {
+        MPTransportManager::term();
         ModuleManager::term();
         EventManager::release_plugins();
         IpsManager::release_plugins();
         InspectorManager::release_plugins();
+        ConnectorManager::release_plugins();
+        host_cache.term();
     }
 #endif
 }
@@ -1079,3 +1157,16 @@ const char* SnortConfig::get_static_name(const char* name)
     static_names.emplace(name, name);
     return static_names[name].c_str();
 }
+
+// cppcheck-suppress unusedFunction
+int SnortConfig::get_classification_id(const char* name)
+{
+    auto& cls = get_conf()->classifications;
+    auto itr = cls.find(name);
+
+    if (itr != cls.end())
+        return itr->second->id;
+
+    return 0;
+}
+

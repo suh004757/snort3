@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -64,13 +64,20 @@ const PegInfo mem_pegs[] =
     { CountType::NOW, "start_up_use", "memory used before packet processing" },
     { CountType::NOW, "cur_in_use", "current memory used" },
     { CountType::MAX, "max_in_use", "maximum memory used" },
-    { CountType::NOW, "epochs", "number of memory updates" },
+    { CountType::SUM, "epochs", "number of memory updates" },
     { CountType::NOW, "allocated", "total amount of memory allocated by packet threads" },
     { CountType::NOW, "deallocated", "total amount of memory deallocated by packet threads" },
-    { CountType::NOW, "reap_cycles", "number of actionable over-limit conditions" },
-    { CountType::NOW, "reap_attempts", "attempts to reclaim memory" },
-    { CountType::NOW, "reap_failures", "failures to reclaim memory" },
-    { CountType::NOW, "pruned", "total amount of memory pruned" },
+    { CountType::SUM, "reap_cycles", "number of actionable over-limit conditions" },
+    { CountType::SUM, "reap_attempts", "attempts to reclaim memory" },
+    { CountType::SUM, "reap_failures", "failures to reclaim memory" },
+    { CountType::SUM, "reap_aborts", "abort pruning before target due to process under limit" },
+    { CountType::SUM, "reap_decrease", "total amount of the decrease in thread memory while process over limit" },
+    { CountType::SUM, "reap_increase", "total amount of the increase in thread memory while process over limit" },
+    { CountType::NOW, "app_all", "total bytes allocated by application" },
+    { CountType::NOW, "active", "total bytes allocated in active pages" },
+    { CountType::NOW, "resident", "maximum bytes physically resident" },
+    { CountType::NOW, "retained", "total bytes not returned to OS" },
+
     { CountType::END, nullptr, nullptr }
 };
 
@@ -110,6 +117,19 @@ const PegInfo* MemoryModule::get_pegs() const
 
 PegCount* MemoryModule::get_counts() const
 { return (PegCount*)&memory::MemoryCap::get_mem_stats(); }
+
+void MemoryModule::sum_stats(bool dump_stats)
+{
+    if (mem_global_stats_mutex.try_lock())
+    {
+        memory::MemoryCap::update_global_stats();
+        mem_global_stats_mutex.unlock();
+    }
+
+    mem_global_stats_mutex.lock_shared();
+    Module::sum_stats(dump_stats);
+    mem_global_stats_mutex.unlock();
+}
 
 void MemoryModule::set_trace(const Trace* trace) const
 { memory_trace = trace; }

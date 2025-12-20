@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2018-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2018-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,8 +21,9 @@
 #include "config.h"
 #endif
 
-#include "http2_api.h"
+#include "service_inspectors/http_inspect/http_api.h"
 
+#include "http2_api.h"
 #include "http2_inspect.h"
 
 using namespace snort;
@@ -38,10 +39,12 @@ Inspector* Http2Api::http2_ctor(Module* mod)
 
 const char* Http2Api::classic_buffer_names[] =
 {
-#ifdef REG_TEST
     "http2_frame_header",
+    "http2_frame_data",
+#ifdef REG_TEST
     "http2_decoded_header",
 #endif
+    HTTP_CLASSIC_BUFFER_NAMES,
     nullptr
 };
 
@@ -73,8 +76,9 @@ const InspectApi Http2Api::http2_api =
     nullptr
 };
 
-#ifdef REG_TEST
 extern const BaseApi* ips_http2_frame_header;
+extern const BaseApi* ips_http2_frame_data;
+#ifdef REG_TEST
 extern const BaseApi* ips_http2_decoded_header;
 #endif
 
@@ -85,8 +89,9 @@ const BaseApi* sin_http2[] =
 #endif
 {
     &Http2Api::http2_api.base,
-#ifdef REG_TEST
     ips_http2_frame_header,
+    ips_http2_frame_data,
+#ifdef REG_TEST
     ips_http2_decoded_header,
 #endif
     nullptr

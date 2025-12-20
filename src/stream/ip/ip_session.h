@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -24,6 +24,8 @@
 
 struct Fragment;
 struct FragEngine;
+
+extern THREAD_LOCAL IpStats ip_stats;
 
 /* Only track a certain number of alerts per session */
 #define MAX_FRAG_ALERTS 8
@@ -84,12 +86,12 @@ public:
 
     bool add_alert(snort::Packet*, uint32_t gid, uint32_t sid) override;
     bool check_alerted(snort::Packet*, uint32_t gid, uint32_t sid) override;
+    void count_stale_packet() override
+    { ip_stats.stale_packets++; }
 
 public:
-    FragTracker tracker;
+    FragTracker tracker = {};
 };
-
-extern THREAD_LOCAL IpStats ip_stats;
 
 #endif
 

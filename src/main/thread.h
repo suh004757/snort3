@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -26,17 +26,6 @@
 
 #include "main/snort_types.h"
 
-#define THREAD_LOCAL_TBD
-//#define THREAD_LOCAL // for single-threaded debugging
-
-// `__thread` is a gnu extension that at present is slightly faster than
-// `thread_local` (possibly due to the lack of dynamic initialization)
-#ifdef USE_THREAD_LOCAL
-#    define THREAD_LOCAL thread_local
-#else
-#    define THREAD_LOCAL __thread
-#endif
-
 enum SThreadType
 {
     STHREAD_TYPE_OTHER,
@@ -52,7 +41,11 @@ uint16_t get_run_num();
 
 namespace snort
 {
+void populate_instance_maps();
+void invalidate_instance_maps();
+
 SO_PUBLIC unsigned get_instance_id();
+SO_PUBLIC unsigned get_relative_instance_number();
 SO_PUBLIC SThreadType get_thread_type();
 
 SO_PUBLIC inline bool in_main_thread()

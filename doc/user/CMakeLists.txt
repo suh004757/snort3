@@ -15,6 +15,7 @@ set (
     daq.txt
     dcerpc.txt
     errors.txt
+    extractor.txt
     features.txt
     file_processing.txt
     ftp.txt
@@ -24,6 +25,7 @@ set (
     iec104.txt
     js_norm.txt
     mms.txt
+    opcua.txt
     overview.txt
     params.txt
     perf_monitor.txt

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,13 +28,16 @@
 
 #include "hash/lru_cache_shared.h"
 #include "host_tracker.h"
+#include "log/log_stats.h"
 #include "log/messages.h"
 #include "main/snort_config.h"
 #include "sfip/sf_ip.h"
-#include "utils/stats.h"
 
 #include "cache_allocator.h"
 #include "cache_interface.h"
+
+// Default host cache size in bytes.
+#define LRU_CACHE_INITIAL_SIZE 8388608 // 8 MB
 
 // Used to create hash of key for indexing into cache.
 //
@@ -262,20 +265,19 @@ class HostCacheIp : public HostCacheIpSpec
 public:
     HostCacheIp(const size_t initial_size) : HostCacheIpSpec(initial_size) { }
 
-    bool remove(const KeyType& key) override
+    bool remove(const KeyType& key, size_t* new_size = nullptr) override
     {
         LruBase::Data data;
-        return remove(key, data);
+        return remove(key, data, new_size);
     }
 
-    bool remove(const KeyType& key, LruBase::Data& data) override
+    bool remove(const KeyType& key, LruBase::Data& data, size_t* new_size = nullptr) override
     {
-        bool out = LruBase::remove(key, data);
+        bool out = LruBase::remove(key, data, new_size);
         data->remove_flows();
         return out;
     }
 };
 
-extern SO_PUBLIC HostCacheIp host_cache;
 
 #endif

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -30,7 +30,6 @@
 #include "ssh.h"
 
 #include "detection/detection_engine.h"
-#include "events/event_queue.h"
 #include "log/messages.h"
 #include "profiler/profiler.h"
 #include "protocols/packet.h"
@@ -55,12 +54,12 @@ static bool process_ssh_version_string(SSH_PROTO_CONF* config, SSHData* sessionp
 static bool process_ssh1_key_exchange(SSHData *sessionp, Packet *p, uint8_t direction);
 static bool process_ssh2_kexinit(SSHData *sessionp, Packet *p, uint8_t direction);
 static bool process_ssh2_key_exchange(SSHData *sessionp, Packet *p, uint8_t direction);
+bool is_us_ascii(const char *str, uint16_t size);
 
 unsigned SshFlowData::inspector_id = 0;
 
 SshFlowData::SshFlowData() : FlowData(inspector_id)
 {
-    session = {};
     sshstats.concurrent_sessions++;
     if (sshstats.max_concurrent_sessions < sshstats.concurrent_sessions)
         sshstats.max_concurrent_sessions = sshstats.concurrent_sessions;
@@ -137,21 +136,34 @@ static void snort_ssh(SSH_PROTO_CONF* config, Packet* p)
 
     if (!(sessp->state_flags & SSH_FLG_SESS_ENCRYPTED))
     {
+        const char* login_direction = "";
         // If server and client have not performed the protocol
         // version exchange yet, must look for version strings.
         if (!(sessp->state_flags & search_dir_ver))
         {
+            const SfIp* server_ip = &p->flow->server_ip;
+            const SfIp* client_ip = &p->flow->client_ip;
+
+            if (server_ip->is_private() != client_ip->is_private())
+            {
+                login_direction = server_ip->is_private() ? "inbound" : "outbound";
+            }
+
             bool valid_version = process_ssh_version_string(config, sessp, p, direction);
             if (valid_version)
             {
                 std::string proto_string((const char *)(p->data), p->dsize);
-                SshEvent event(SSH_VERSION_STRING, SSH_NOT_FINISHED, proto_string, pkt_direction, p);
+                SshEvent event(SSH_VERSION_STRING, SSH_NOT_FINISHED, proto_string, pkt_direction, p, login_direction,
+                    sessp->version);
                 DataBus::publish(pub_id, SshEventIds::STATE_CHANGE, event, p->flow);
             }
             else
             {
-                SshEvent event(SSH_VALIDATION, SSH_INVALID_VERSION, "", pkt_direction, p);
+                SshEvent event(SSH_VALIDATION, SSH_INVALID_VERSION, "", pkt_direction, p, login_direction,
+                    sessp->version);
                 DataBus::publish(pub_id, SshEventIds::STATE_CHANGE, event, p->flow);
+                if (sessp->version == NON_SSH_TRAFFIC)
+                    sessp->ssh_aborted = true;
             }
         }
         else if (!(sessp->state_flags & search_dir_keyinit))
@@ -172,12 +184,14 @@ static void snort_ssh(SSH_PROTO_CONF* config, Packet* p)
             }
             if (keyx_valid)
             {
-                SshEvent event(SSH_VALIDATION, SSH_VALID_KEXINIT, "", pkt_direction, p);
+                SshEvent event(SSH_VALIDATION, SSH_VALID_KEXINIT, "", pkt_direction, p, login_direction,
+                    sessp->version);
                 DataBus::publish(pub_id, SshEventIds::STATE_CHANGE, event, p->flow);
             }
             else
             {
-                SshEvent event(SSH_VALIDATION, SSH_INVALID_KEXINIT, "", pkt_direction, p);
+                SshEvent event(SSH_VALIDATION, SSH_INVALID_KEXINIT, "", pkt_direction, p, login_direction,
+                    sessp->version);
                 DataBus::publish(pub_id, SshEventIds::STATE_CHANGE, event, p->flow);
                 sessp->state_flags |= SSH_FLG_SESS_ENCRYPTED;
             }
@@ -239,6 +253,26 @@ static void snort_ssh(SSH_PROTO_CONF* config, Packet* p)
     }
 }
 
+bool is_us_ascii(const char *str, uint16_t size) 
+{
+    for (uint16_t i = 0, count = 0; i < size; i++) 
+    {
+        if ((((unsigned char)*str < 32) or (unsigned char)*str > 127) and 
+            (((unsigned char)*str != 10 ) and ((unsigned char)*str != 13)))
+        {
+            if ((count == 0) && (unsigned char)*str == '-')
+            {
+                count++;
+                str++;
+                continue;
+            }
+            return false; 
+        }
+        str++;
+    }
+    return true; 
+}
+
 static bool process_ssh_version_string(
     SSH_PROTO_CONF* config, SSHData* sessionp, Packet* p, uint8_t direction)
 {
@@ -246,14 +280,14 @@ static bool process_ssh_version_string(
     {
         DetectionEngine::queue_event(GID_SSH, SSH_EVENT_SECURECRT);
         // SSH_MAX_BANNER_LEN is 255, the maximum specified by the SSH protocol.
-        // MaxServerVersionLen defaults to 80, 
+        // MaxServerVersionLen defaults to 80,
         // but there may be valid version strings that are longer due to comments.
         if (p->dsize > SSH_MAX_BANNER_LEN)
         {
             return false;
         }
     }
-    if (p->dsize < SSH_MIN_BANNER_LEN 
+    if (p->dsize < SSH_MIN_BANNER_LEN
         or memcmp(p->data, SSH_BANNER, sizeof(SSH_BANNER)-1) != 0)
     {
         // according to the SSH specification,
@@ -262,6 +296,13 @@ static bool process_ssh_version_string(
         // so we will ignore them.
         return true;
     }
+
+    if (!(is_us_ascii((const char*) p->data + 4, p->dsize - 4)))
+    {
+        sessionp->version = NON_SSH_TRAFFIC;
+        return false;
+    }
+
     const char *proto_ver = (const char *)p->data + sizeof(SSH_BANNER) - 1;
     const char *proto_ver_end = (const char *)memchr(proto_ver, '-', p->dsize - sizeof(SSH_BANNER));
     if (!proto_ver_end)
@@ -269,7 +310,7 @@ static bool process_ssh_version_string(
         DetectionEngine::queue_event(GID_SSH, SSH_EVENT_VERSION);
         return false;
     }
-    
+
     if (proto_ver[0] == '2' and proto_ver[1] == '.')
     {
         sessionp->version = SSH_VERSION_2;
@@ -287,10 +328,15 @@ static bool process_ssh_version_string(
             sessionp->version = SSH_VERSION_1;
         }
     }
-    else
+    else if (((proto_ver[0] >= '3') and (proto_ver[0] <= '9')) and proto_ver[1] == '.')
     {
         DetectionEngine::queue_event(GID_SSH, SSH_EVENT_VERSION);
         sessionp->version = SSH_VERSION_UNKNOWN;
+        return false;
+    }
+    else
+    {
+        sessionp->version = NON_SSH_TRAFFIC;
         return false;
     }
 
@@ -337,7 +383,7 @@ static bool process_ssh1_key_exchange(SSHData *sessionp, Packet *p, uint8_t dire
             sessionp->state_flags |= SSH_FLG_SERV_PKEY_SEEN;
         }
         else
-        { 
+        {
             DetectionEngine::queue_event(GID_SSH, SSH_EVENT_WRONGDIR);
             return false;
         }
@@ -390,18 +436,27 @@ static bool process_ssh2_kexinit(SSHData *sessionp, Packet *p, uint8_t direction
     default:
         return false;
     }
+
+    SshAlgoEvent::Algorithms algos;
+    
     uint16_t total_length = sizeof(SSH2KeyExchange);
     const uint8_t *data = p->data + sizeof(SSH2KeyExchange);
     for (int i = 0; i < NUM_KEXINIT_LISTS; i++)
     {
-        uint32_t list_length = ntohl(*((const uint32_t*)data)) + sizeof(uint32_t);
-        if (list_length > ssh_length or total_length + list_length > ssh_length)
+        uint32_t list_length = ntohl(*((const uint32_t*)data));
+        uint32_t total_list_length = list_length + sizeof(uint32_t);
+
+        if (total_list_length > ssh_length or total_length + total_list_length > ssh_length)
         {
             DetectionEngine::queue_event(GID_SSH, SSH_EVENT_PAYLOAD_SIZE);
             return false;
         }
-        total_length += list_length;
-        data += list_length;
+
+        if (list_length)
+            algos.unnamed[i] = (const char*)(data + sizeof(uint32_t));
+
+        total_length += total_list_length;
+        data += total_list_length;
     }
     total_length += sizeof(SSHKeyExchangeFinal) + ssh_pkt->msg.plen;
     if (total_length != ssh_length)
@@ -415,6 +470,14 @@ static bool process_ssh2_kexinit(SSHData *sessionp, Packet *p, uint8_t direction
         // using an unsupported future version
         return false;
     }
+
+    if (ssh_pkt->msg.code == SSH_MSG_KEXINIT)
+    {
+        uint8_t pkt_direction = direction == SSH_DIR_FROM_CLIENT ? PKT_FROM_CLIENT : PKT_FROM_SERVER;
+        SshAlgoEvent event(algos, pkt_direction);
+        DataBus::publish(pub_id, SshEventIds::ALGORITHM, event, p->flow);
+    }
+
     return true;
 }
 
@@ -431,7 +494,7 @@ static bool process_ssh2_key_exchange(SSHData *sessionp, Packet *p, uint8_t dire
     const SSH2Packet *ssh2p = (const SSH2Packet *)data;
     unsigned ssh_length = ntohl(ssh2p->packet_length) + sizeof(uint32_t);
 
-    if (ssh_length < sizeof(SSH2Packet) 
+    if (ssh_length < sizeof(SSH2Packet)
         or ssh_length != dsize
         or ssh_length > SSH_PACKET_MAX_SIZE)
     {
@@ -571,7 +634,9 @@ Ssh::~Ssh()
 
 bool Ssh::configure(SnortConfig*)
 {
-    pub_id = DataBus::get_id(ssh_pub_key);
+    if ( !pub_id )
+        pub_id = DataBus::get_id(ssh_pub_key);
+
     return true;
 }
 

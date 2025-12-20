@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -113,22 +113,17 @@ public:
     static void subscribe_network(const PubKey&, unsigned id, DataHandler*);
     static void subscribe_global(const PubKey&, unsigned id, DataHandler*, SnortConfig&);
 
-    // FIXIT-L these should be called during cleanup
-    static void unsubscribe(const PubKey&, unsigned id, DataHandler*);
-    static void unsubscribe_network(const PubKey&, unsigned id, DataHandler*);
-    static void unsubscribe_global(const PubKey&, unsigned id, DataHandler*, SnortConfig&);
-
     // runtime methods
     static void publish(unsigned pub_id, unsigned evt_id, DataEvent&, Flow* = nullptr);
 
     // convenience methods
     static void publish(unsigned pub_id, unsigned evt_id, const uint8_t*, unsigned, Flow* = nullptr);
     static void publish(unsigned pub_id, unsigned evt_id, Packet*, Flow* = nullptr);
+    static void publish_to_all_network_policies(unsigned pub_id, unsigned evt_id);
 
 private:
     void _subscribe(unsigned pub_id, unsigned evt_id, DataHandler*);
     void _subscribe(const PubKey&, unsigned evt_id, DataHandler*);
-    void _unsubscribe(const PubKey&, unsigned evt_id, DataHandler*);
     void _publish(unsigned pub_id, unsigned evt_id, DataEvent&, Flow*) const;
 
 private:

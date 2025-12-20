@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2002-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -26,7 +26,6 @@
 
 #include "codecs/codec_module.h"
 #include "framework/codec.h"
-#include "log/log.h"
 #include "log/log_text.h"
 #include "main/snort_config.h"
 #include "parser/parse_ip.h"
@@ -136,6 +135,8 @@ private:
 
     int validate_option(const tcp::TcpOption* const opt,
         const uint8_t* const end, const int expected_len);
+    int validate_option(const tcp::TcpOption* const opt,
+        const uint8_t* const end);
 
     void decode_options(const uint8_t*, uint32_t, CodecData&, DecodeData&);
 
@@ -176,7 +177,7 @@ bool TcpCodec::valid_checksum4(const RawData& raw, DecodeData& snort)
     ph.hdr.sip = ip4h->get_src();
     ph.hdr.dip = ip4h->get_dst();
     ph.hdr.zero = 0;
-    ph.hdr.protocol = ip4h->proto();
+    ph.hdr.protocol = IpProtocol::TCP;
     ph.hdr.len = htons((uint16_t) raw.len);
 
     return (checksum::tcp_cksum((const uint16_t*) raw.data, raw.len, ph) == 0);
@@ -394,7 +395,7 @@ void TcpCodec::decode_options(
             break;
 
         case tcp::TcpOptCode::AUTH:
-            code = validate_option(opt, end_ptr, -1);
+            code = validate_option(opt, end_ptr);
 
             /* Has to have at least 4 bytes - see RFC 5925, Section 2.2 */
             if (code >= 0 && opt->len < 4)
@@ -402,7 +403,7 @@ void TcpCodec::decode_options(
             break;
 
         case tcp::TcpOptCode::SACK:
-            code = validate_option(opt, end_ptr, -1);
+            code = validate_option(opt, end_ptr);
 
             if ((code >= 0) && (opt->len < 2))
                 code = tcp::OPT_BADLEN;
@@ -431,7 +432,7 @@ void TcpCodec::decode_options(
         case tcp::TcpOptCode::BUBBA:
         case tcp::TcpOptCode::UNASSIGNED:
             obsolete_option_found = true;
-            code = validate_option(opt, end_ptr, -1);
+            code = validate_option(opt, end_ptr);
             break;
 
         case tcp::TcpOptCode::SCPS:
@@ -444,7 +445,7 @@ void TcpCodec::decode_options(
         case tcp::TcpOptCode::SNAP:
         default:
             experimental_option_found = true;
-            code = validate_option(opt, end_ptr, -1);
+            code = validate_option(opt, end_ptr);
             break;
         }
 
@@ -479,31 +480,33 @@ void TcpCodec::decode_options(
 }
 
 int TcpCodec::validate_option(const tcp::TcpOption* const opt,
-    const uint8_t* const end,
-    const int expected_len)
+    const uint8_t* const end, const int expected_len)
 {
-    // case for pointer arithmetic
     const uint8_t* const opt_ptr = reinterpret_cast<const uint8_t*>(opt);
 
-    if (expected_len > 1)
-    {
-        /* not enough data to read in a perfect world */
-        if ((opt_ptr + expected_len) > end)
-            return tcp::OPT_TRUNC;
+    assert(expected_len > 1);
 
-        if (opt->len != expected_len)
-            return tcp::OPT_BADLEN;
-    }
-    else /* expected_len < 0 (i.e. variable length) */
-    {
-        /* RFC says that we MUST have at least this much data */
-        if (opt->len < 2)
-            return tcp::OPT_BADLEN;
+    /* not enough data to read in a perfect world */
+    if ((opt_ptr + expected_len) > end)
+        return tcp::OPT_TRUNC;
 
-        /* not enough data to read in a perfect world */
-        if ((opt_ptr + opt->len) > end)
-            return tcp::OPT_TRUNC;
-    }
+    if (opt->len != expected_len)
+        return tcp::OPT_BADLEN;
+
+    return 0;
+}
+
+int TcpCodec::validate_option(const tcp::TcpOption* const opt, const uint8_t* const end)
+{
+    const uint8_t* const opt_ptr = reinterpret_cast<const uint8_t*>(opt);
+
+    /* not enough data to read in a perfect world */
+    if ((opt_ptr + 2) > end or (opt_ptr + opt->len) > end)
+        return tcp::OPT_TRUNC;
+
+    /* RFC says that we MUST have at least this much data */
+    if (opt->len < 2)
+        return tcp::OPT_BADLEN;
 
     return 0;
 }
@@ -569,7 +572,7 @@ void TcpCodec::log(TextLog* const text_log, const uint8_t* raw_pkt,
     const tcp::TCPHdr* const tcph = reinterpret_cast<const tcp::TCPHdr*>(raw_pkt);
 
     /* print TCP flags */
-    CreateTCPFlagString(tcph, tcpFlags);
+    tcph->stringify_flags(tcpFlags);
     TextLog_Puts(text_log, tcpFlags); /* We don't care about the null */
 
     /* print other TCP info */

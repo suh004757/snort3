@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2019-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2019-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,7 +28,6 @@
 #include <map>
 #include <sstream>
 
-#include "detection/signature.h"
 #include "events/event.h"
 #include "framework/logger.h"
 #include "framework/module.h"
@@ -128,7 +127,7 @@ void TalosLogger::open()
     if ( sep_pos != string::npos )
         ifname = ifname.substr(sep_pos+1);
 
-    talos_log->name = ifname;
+    talos_log->name = std::move(ifname);
 }
 
 void TalosLogger::close()
@@ -162,11 +161,9 @@ void TalosLogger::alert(Packet*, const char* msg, const Event& event)
     stringstream key;
     string message;
 
-    key << "["
-        << event.sig_info->gid << ":"
-        << event.sig_info->sid << ":"
-        << event.sig_info->rev
-        << "]";
+    uint32_t gid, sid, rev;
+    event.get_sig_ids(gid, sid, rev);
+    key << "[" << gid << ":" << sid << ":" << rev << "]";
 
     auto rule_iter = alerts.find(key.str());
 
@@ -188,14 +185,14 @@ void TalosLogger::alert(Packet*, const char* msg, const Event& event)
     message.pop_back();
 
     rule.key = key.str();
-    rule.msg = message;
-    rule.gid = event.sig_info->gid;
-    rule.sid = event.sig_info->sid;
-    rule.rev = event.sig_info->rev;
+    rule.msg = std::move(message);
+    rule.gid = gid;
+    rule.sid = sid;
+    rule.rev = rev;
     rule.count = 1;
 
     // rule not in map, add it
-    alerts[key.str()] = rule;
+    alerts[key.str()] = std::move(rule);
 }
 
 //-------------------------------------------------------------------------

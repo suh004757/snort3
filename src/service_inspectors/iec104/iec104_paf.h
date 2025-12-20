@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -29,8 +29,8 @@
 
 enum iec104_paf_state_t
 {
-    IEC104_PAF_STATE__START = 0, 
-    IEC104_PAF_STATE__LEN = 1, 
+    IEC104_PAF_STATE__START = 0,
+    IEC104_PAF_STATE__LEN = 1,
     IEC104_PAF_STATE__SET_FLUSH = 2,
 };
 
@@ -47,6 +47,8 @@ public:
 private:
     iec104_paf_state_t state;
     uint16_t iec104_apci_length;
+    uint32_t bytes_seen;
+    bool valid_bytes;
 };
 
 #endif

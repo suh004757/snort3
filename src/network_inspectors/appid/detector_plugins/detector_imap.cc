@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -149,14 +149,20 @@ struct ImapServiceData
     char tagValue[IMAP_TAG_MAX_LEN+1];
 };
 
-struct ImapDetectorData
+class ImapDetectorData : public AppIdFlowData
 {
-    ImapClientData client;
-    ImapServiceData server;
-    int need_continue;
-};
+public:
+    ImapDetectorData()
+    {
+        server.state = IMAP_STATE_BEGIN;
+        server.flags = IMAP_FLAG_FIRST_PACKET;
+    }
+    ~ImapDetectorData() override = default;
 
-static ImapClientDetector* imap_client_detector;
+    ImapClientData client = {};
+    ImapServiceData server = {};
+    int need_continue = 1;
+};
 
 static int isImapTagChar(uint8_t tag)
 {
@@ -427,7 +433,7 @@ static int imap_server_validate(ImapDetectorData* dd, const uint8_t* data, uint1
         if (id->flags & IMAP_FLAG_RESULT_OK)
         {
             // FIXIT-L - this may be called from server side
-            //add_app(asd, APP_ID_IMAPS, APP_ID_IMAPS, nullptr);
+            detector->add_app(asd, APP_ID_IMAPS, APP_ID_IMAPS, nullptr, change_bits);
             asd.clear_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
         }
         else
@@ -493,7 +499,6 @@ static std::array<bool, num_imap_client_patterns> eoc =
 
 ImapClientDetector::ImapClientDetector(ClientDiscovery* cdm)
 {
-    imap_client_detector = this;
     handler = cdm;
     name = "IMAP";
     proto = IpProtocol::TCP;
@@ -527,7 +532,7 @@ void ImapClientDetector::do_custom_init()
     {
         unsigned index = 0;
 
-        for (auto& pat : tcp_patterns)
+        for (const auto& pat : tcp_patterns)
         {
             cmd_matcher->add(pat.pattern, pat.length, index++);
             if (pat.length > longest_pattern)
@@ -559,11 +564,8 @@ ImapDetectorData* ImapClientDetector::get_common_data(AppIdSession& asd)
     ImapDetectorData* dd = (ImapDetectorData*)data_get(asd);
     if (!dd)
     {
-        dd = (ImapDetectorData*)snort_calloc(sizeof(ImapDetectorData));
-        data_add(asd, dd, &snort_free);
-        dd->server.state = IMAP_STATE_BEGIN;
-        dd->server.flags = IMAP_FLAG_FIRST_PACKET;
-        dd->need_continue = 1;
+        dd = new ImapDetectorData;
+        data_add(asd, dd);
         asd.set_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     }
 
@@ -860,6 +862,9 @@ ImapServiceDetector::ImapServiceDetector(ServiceDiscovery* sd)
 
 int ImapServiceDetector::validate(AppIdDiscoveryArgs& args)
 {
+    if (!imap_client_detector)
+        return APPID_NOMATCH;
+
     ImapDetectorData* dd;
     ImapServiceData* id;
 

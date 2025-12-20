@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -33,6 +33,7 @@ public:
     static void register_handler(PeriodicHook, void*, uint16_t priority, uint32_t);
     static void check();
 
+    static void unregister_handler(PeriodicHook hook);
     static void unregister_all();
 };
 

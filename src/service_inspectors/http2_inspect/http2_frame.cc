@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2019-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2019-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -57,7 +57,7 @@ Http2Frame::Http2Frame(const uint8_t* header_buffer, const uint32_t header_len,
 
 Http2Frame* Http2Frame::new_frame(const uint8_t* header, const uint32_t header_len,
     const uint8_t* data, const uint32_t data_len, Http2FlowData* session_data, SourceId source_id,
-    Http2Stream* stream)
+    const Http2ParaList* params, Http2Stream* stream)
 {
     Http2Frame* frame = nullptr;
 
@@ -77,7 +77,7 @@ Http2Frame* Http2Frame::new_frame(const uint8_t* header, const uint32_t header_l
             break;
         case FT_SETTINGS:
             frame = new Http2SettingsFrame(header, header_len, data, data_len, session_data,
-                source_id, stream);
+                source_id, stream, params);
             break;
         case FT_DATA:
             frame = new Http2DataFrame(header, header_len, data, data_len, session_data, source_id,
@@ -124,6 +124,8 @@ const Field& Http2Frame::get_buf(unsigned id)
     {
     case HTTP2_BUFFER_FRAME_HEADER:
         return header;
+    case HTTP2_BUFFER_FRAME_DATA:
+        return data;
     default:
         return Field::FIELD_NULL;
     }
@@ -154,3 +156,37 @@ void Http2Frame::print_frame(FILE* output)
     data.print(output, "Frame Data");
 }
 #endif
+
+const uint8_t* Http2Frame::get_frame_pdu(uint16_t& length) const
+{
+    int32_t hlen = header.length();
+    if (hlen != FRAME_HEADER_LENGTH)
+        return nullptr;
+
+    uint32_t dlen;
+    const uint8_t* frame_data = get_frame_data(dlen);
+    if (!frame_data or (hlen + dlen > UINT16_MAX))
+        return nullptr;
+
+    length = (uint16_t)(hlen + dlen);
+    uint8_t* pdu = new uint8_t[length];
+    memcpy(pdu, header.start(), hlen);
+    if (dlen)
+        memcpy(&pdu[hlen], frame_data, dlen);
+
+    pdu[0] = (dlen >> 16) & 0xff;
+    pdu[1] = (dlen >> 8) & 0xff;
+    pdu[2] = dlen & 0xff;
+
+    return pdu;
+}
+
+const uint8_t* Http2Frame::get_frame_data(uint32_t& length) const
+{
+    int32_t dlen = data.length();
+    if (dlen < 0)
+        return nullptr;
+
+    length = (uint32_t)dlen;
+    return data.start();
+}

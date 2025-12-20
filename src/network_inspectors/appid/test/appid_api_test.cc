@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,6 +27,7 @@
 #include <string>
 
 #include "framework/data_bus.h"
+#include "managers/inspector_manager.h"
 #include "protocols/protocol_ids.h"
 #include "pub_sub/appid_event_ids.h"
 #include "service_inspectors/http_inspect/http_msg_header.h"
@@ -34,6 +35,7 @@
 #include "appid_http_session.h"
 #include "tp_appid_module_api.h"
 #include "tp_appid_session_api.h"
+#include "appid_cpu_profile_table.h"
 
 #include "appid_mock_definitions.h"
 #include "appid_mock_http_session.h"
@@ -50,12 +52,16 @@ using namespace snort;
 
 static SnortProtocolId dummy_http2_protocol_id = 1;
 char const* APPID_UT_ORG_UNIT = "Google";
+THREAD_LOCAL bool TimeProfilerStats::enabled = false;
+#define ShadowTraffic_Type_Domain_Fronting    0x00000010
+
+bool mock_inspector_exist = true;
 
 namespace snort
 {
 
 class Inspector* InspectorManager::get_inspector(const char*, bool, const SnortConfig*)
-{ return &dummy_appid_inspector; }
+{ return mock_inspector_exist ? &dummy_appid_inspector : nullptr; }
 
 Packet::Packet(bool) { }
 Packet::~Packet() = default;
@@ -66,9 +72,11 @@ Packet* DetectionEngine::get_current_packet()
     return &p;
 }
 
-AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&) :
-    StashGenericObject(STASH_GENERIC_OBJECT_APPID) {}
+AppIdSessionApi::AppIdSessionApi(const AppIdSession*, const SfIp&)
+{ }
 }
+
+void appid_log(const snort::Packet*, unsigned char, char const*, ...) { }
 
 void AppIdModule::reset_stats() {}
 
@@ -93,7 +101,17 @@ void AppIdSession::publish_appid_event(AppidChangeBits& change_bits, const Packe
     DataBus::publish(0, AppIdEventIds::ANY_CHANGE, app_event, p.flow);
 }
 
-bool SslPatternMatchers::scan_hostname(const uint8_t* server_name, size_t, AppId& client_id, AppId& payload_id)
+void AppIdSession::examine_ssl_metadata(AppidChangeBits& change_bits, bool partial_inspect)
+{
+    if (tsession == nullptr)
+        return;
+
+    set_service_id(APPID_UT_ID, get_odp_ctxt());
+    api.client.set_id(APPID_UT_ID);
+    api.payload.set_id(APPID_UT_ID);
+}
+
+bool HostPatternMatchers::scan_hostname(const uint8_t* server_name, size_t, AppId& client_id, AppId& payload_id)
 {
     if (((const char*)server_name) == APPID_UT_TLS_HOST)
     {
@@ -108,7 +126,7 @@ bool SslPatternMatchers::scan_hostname(const uint8_t* server_name, size_t, AppId
     return true;
 }
 
-bool SslPatternMatchers::scan_cname(const uint8_t* cname, size_t, AppId& client_id, AppId& payload_id)
+bool HostPatternMatchers::scan_cname(const uint8_t* cname, size_t, AppId& client_id, AppId& payload_id)
 {
     if (((const char*)cname) == APPID_UT_TLS_HOST)
     {
@@ -200,9 +218,14 @@ void AppIdSession::set_ss_application_ids(AppId client_id, AppId payload_id,
     }
 }
 
+bool OdpContext::is_appid_cpu_profiler_enabled() { return false; }
+
+void AppidCPUProfilingManager::cleanup_appid_cpu_profiler_table() {}
+
 AppIdHttpSession* AppIdSession::get_http_session(uint32_t) const { return nullptr; }
 
 Flow* flow = nullptr;
+Flow* flow_no_session = nullptr;
 AppIdSession* mock_session = nullptr;
 
 TEST_GROUP(appid_api)
@@ -213,7 +236,11 @@ TEST_GROUP(appid_api)
         mock_init_appid_pegs();
         SfIp ip;
         mock_session = new AppIdSession(IpProtocol::TCP, &ip, 1492, dummy_appid_inspector,
-            dummy_appid_inspector.get_ctxt().get_odp_ctxt());
+            dummy_appid_inspector.get_ctxt().get_odp_ctxt(), 0
+#ifndef DISABLE_TENANT_ID
+            ,0
+#endif
+            );
         pkt_thread_odp_ctxt = &mock_session->get_odp_ctxt();
         flow = new Flow;
         flow->set_flow_data(mock_session);
@@ -230,12 +257,41 @@ TEST_GROUP(appid_api)
     }
 };
 
+TEST_GROUP(appid_api_no_session)
+{
+    void setup()
+    {
+        mock_init_appid_pegs();
+        flow_no_session = new Flow;
+    }
+
+    void teardown()
+    {
+        mock_cleanup_appid_pegs();
+        delete flow_no_session;
+    }
+};
+
 TEST(appid_api, get_application_name)
 {
     AppIdConfig config;
     AppIdContext ctxt(config);
     const char* app_name = appid_api.get_application_name(1066, ctxt.get_odp_ctxt());
     STRCMP_EQUAL(app_name, test_app_name);
+}
+
+TEST(appid_api, get_appid_detector_directory_inspector_exist)
+{
+    auto res = appid_api.get_appid_detector_directory();
+    STRCMP_EQUAL("test_dir", res);
+}
+
+TEST(appid_api, get_appid_detector_directory_inspector_does_not_exist)
+{
+    mock_inspector_exist = false;
+    auto res = appid_api.get_appid_detector_directory();
+    STRCMP_EQUAL("", res);
+    mock_inspector_exist = true;
 }
 
 TEST(appid_api, get_application_id)
@@ -246,107 +302,116 @@ TEST(appid_api, get_application_id)
     CHECK_EQUAL(id, 1492);
 }
 
+TEST(appid_api, set_ssl_certificate_key)
+{
+    AppIdConfig config;
+    OdpContext odpctxt(config, nullptr);
+    SfIp ip{};
+    AppIdSession asd(IpProtocol::TCP, &ip, 1492, dummy_appid_inspector, odpctxt, 0
+#ifndef DISABLE_TENANT_ID
+    ,0
+#endif
+    );
+    string cert_key = "valid_certificate_key";
+    appid_api.set_ssl_certificate_key(*flow, cert_key);
+    asd.set_cert_key(cert_key);
+    CHECK_EQUAL(asd.get_cert_key(), cert_key);
+    delete &asd.get_api();
+}
+
 TEST(appid_api, ssl_app_group_id_lookup)
 {
-    mock().expectNCalls(6, "publish");
+    mock().expectNCalls(1, "publish");
     AppId service, client, payload = APP_ID_NONE;
     bool val = false;
 
     AppidChangeBits change_bits;
-    mock_session->set_ss_application_ids(APPID_UT_ID, APPID_UT_ID, APPID_UT_ID,
-        APPID_UT_ID, APPID_UT_ID, change_bits);
-    val = appid_api.ssl_app_group_id_lookup(flow, nullptr, nullptr, nullptr, nullptr,
-        false, service, client, payload);
+
+    mock_session->set_ss_application_ids(0,0,0,0,0, change_bits);
+    mock_session->tsession->set_tls_sni(nullptr, 0);
+    mock_session->tsession->set_tls_cname(nullptr, 0);
+    mock_session->tsession->set_tls_first_alt_name(nullptr, 0);
+    mock_session->tsession->set_tls_org_unit(nullptr, 0);
+
+    val = appid_api.ssl_app_group_id_lookup(flow, (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST,
+        (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_ORG_UNIT, false, service, client, payload);
+
     CHECK_TRUE(val);
     CHECK_EQUAL(service, APPID_UT_ID);
     CHECK_EQUAL(client, APPID_UT_ID);
     CHECK_EQUAL(payload, APPID_UT_ID);
-    STRCMP_EQUAL("Published change_bits == 00000000000000000000", test_log);
-
-    // Server name based detection
-    service = APP_ID_NONE;
-    client = APP_ID_NONE;
-    payload = APP_ID_NONE;
-    val = appid_api.ssl_app_group_id_lookup(flow, (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST,
-        (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST, false, service, client, payload);
-    CHECK_TRUE(val);
-    CHECK_EQUAL(client, APPID_UT_ID + 1);
-    CHECK_EQUAL(payload, APPID_UT_ID + 1);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_host(), APPID_UT_TLS_HOST);
+    STRCMP_EQUAL(mock_session->tsession->get_tls_sni(), APPID_UT_TLS_HOST);
     STRCMP_EQUAL(mock_session->tsession->get_tls_first_alt_name(), APPID_UT_TLS_HOST);
     STRCMP_EQUAL(mock_session->tsession->get_tls_cname(), APPID_UT_TLS_HOST);
-    STRCMP_EQUAL("Published change_bits == 00000000000100000000", test_log);
-
-    // Common name based detection
-    mock_session->tsession->set_tls_host("www.cisco.com", 13, change_bits);
-    mock_session->tsession->set_tls_cname("www.cisco.com", 13, change_bits);
-    mock_session->tsession->set_tls_org_unit("Cisco", 5);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_host(), "www.cisco.com");
-    STRCMP_EQUAL(mock_session->tsession->get_tls_cname(), "www.cisco.com");
-    STRCMP_EQUAL(mock_session->tsession->get_tls_org_unit(), "Cisco");
-    val = appid_api.ssl_app_group_id_lookup(flow, (const char*)"www.google.com",
-        nullptr, (const char*)APPID_UT_TLS_HOST, nullptr, false, service, client, payload);
-    CHECK_TRUE(val);
-    CHECK_EQUAL(client, APPID_UT_ID + 2);
-    CHECK_EQUAL(payload, APPID_UT_ID + 2);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_host(), APPID_UT_TLS_HOST);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_cname(), APPID_UT_TLS_HOST);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_org_unit(), "Cisco");
-    STRCMP_EQUAL("Published change_bits == 00000000000100000000", test_log);
-
-    // First alt name based detection
-    change_bits.reset();
-    mock_session->tsession->set_tls_host("", 0, change_bits);
-    val = appid_api.ssl_app_group_id_lookup(flow, nullptr, (const char*)APPID_UT_TLS_HOST,
-        nullptr, nullptr, false, service, client, payload);
-    CHECK_TRUE(val);
-    CHECK_EQUAL(client, APPID_UT_ID + 1);
-    CHECK_EQUAL(payload, APPID_UT_ID + 1);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_host(), APPID_UT_TLS_HOST);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_first_alt_name(), APPID_UT_TLS_HOST);
-    STRCMP_EQUAL("Published change_bits == 00000000000100000000", test_log);
-
-    // Org unit based detection
-    string host = "";
-    change_bits.reset();
-    mock_session->tsession->set_tls_host("", 0, change_bits);
-    val = appid_api.ssl_app_group_id_lookup(flow, (const char*)(host.c_str()), nullptr,
-        nullptr, (const char*)APPID_UT_ORG_UNIT, false, service, client, payload);
-    CHECK_TRUE(val);
-    CHECK_EQUAL(client, APPID_UT_ID + 3);
-    CHECK_EQUAL(payload, APPID_UT_ID + 3);
     STRCMP_EQUAL(mock_session->tsession->get_tls_org_unit(), APPID_UT_ORG_UNIT);
-    STRCMP_EQUAL("Published change_bits == 00000000000000000000", test_log);
+    mock().checkExpectations();
+}
 
-    // Override client id found by SSL pattern matcher with the client id provided by
-    // Encrypted Visibility Engine if available
-    service = APP_ID_NONE;
-    client = APP_ID_NONE;
-    payload = APP_ID_NONE;
-    change_bits.reset();
-    mock_session->tsession->set_tls_host("", 0, change_bits);
-    mock_session->set_client_id(APP_ID_NONE);
-    mock_session->set_eve_client_app_id(APPID_UT_ID + 100);
+TEST(appid_api, ssl_app_group_id_lookup_sni_mismatch)
+{
+    mock().expectNCalls(1, "publish");
+    AppId service, client, payload = APP_ID_NONE;
+    bool val = false;
+
+    AppidChangeBits change_bits;
+
+    mock_session->set_ss_application_ids(0,0,0,0,0, change_bits);
+    mock_session->tsession->set_tls_sni(nullptr, 0);
+    mock_session->tsession->set_tls_cname(nullptr, 0);
+    mock_session->tsession->set_tls_first_alt_name(nullptr, 0);
+    mock_session->tsession->set_tls_org_unit(nullptr, 0);
+
     val = appid_api.ssl_app_group_id_lookup(flow, (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST,
-        (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST, false, service, client, payload);
+        (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_ORG_UNIT, true, service, client, payload);
+
     CHECK_TRUE(val);
-    CHECK_EQUAL(client, APPID_UT_ID + 100);
-    CHECK_EQUAL(payload, APPID_UT_ID + 1);
-    STRCMP_EQUAL(mock_session->tsession->get_tls_host(), APPID_UT_TLS_HOST);
+    CHECK_TRUE(mock_session->tsession->is_tls_host_mismatched());
+    CHECK_EQUAL(service, APPID_UT_ID);
+    CHECK_EQUAL(client, APPID_UT_ID);
+    CHECK_EQUAL(payload, APPID_UT_ID);
+    STRCMP_EQUAL(mock_session->tsession->get_tls_sni(), APPID_UT_TLS_HOST);
     STRCMP_EQUAL(mock_session->tsession->get_tls_first_alt_name(), APPID_UT_TLS_HOST);
     STRCMP_EQUAL(mock_session->tsession->get_tls_cname(), APPID_UT_TLS_HOST);
-    STRCMP_EQUAL("Published change_bits == 00000000000100000000", test_log);
-
+    STRCMP_EQUAL(mock_session->tsession->get_tls_org_unit(), APPID_UT_ORG_UNIT);
     mock().checkExpectations();
+}
 
-    // When appid session is not existing
-    // 1. Match based on server name
-    Flow* f = new Flow;
-    flow->set_flow_data(nullptr);
-    service = APP_ID_NONE;
-    client = APP_ID_NONE;
-    payload = APP_ID_NONE;
-    val = appid_api.ssl_app_group_id_lookup(f, (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST,
+TEST(appid_api, ssl_app_group_id_lookup_zero_len_data)
+{
+    mock().expectNCalls(1, "publish");
+    AppId service, client, payload = APP_ID_NONE;
+    bool val = false;
+
+    AppidChangeBits change_bits;
+
+    mock_session->set_ss_application_ids(0,0,0,0,0, change_bits);
+    mock_session->tsession->set_tls_sni(nullptr, 0);
+    mock_session->tsession->set_tls_cname(nullptr, 0);
+    mock_session->tsession->set_tls_first_alt_name(nullptr, 0);
+    mock_session->tsession->set_tls_org_unit(nullptr, 0);
+
+    const char* test_zero_tls_data = "";
+
+    val = appid_api.ssl_app_group_id_lookup(flow, test_zero_tls_data, test_zero_tls_data,
+        test_zero_tls_data, test_zero_tls_data, true, service, client, payload);
+
+    CHECK_TRUE(val);
+    CHECK_EQUAL(mock_session->tsession->get_tls_sni(), nullptr);
+    CHECK_EQUAL(mock_session->tsession->get_tls_first_alt_name(), nullptr);
+    CHECK_EQUAL(mock_session->tsession->get_tls_cname(), nullptr);
+    CHECK_EQUAL(mock_session->tsession->get_tls_org_unit(), nullptr);
+    mock().checkExpectations();
+}
+
+TEST(appid_api_no_session, ssl_app_group_id_lookup)
+{
+    AppId service, client, payload = APP_ID_NONE;
+    bool val = false;
+
+    AppidChangeBits change_bits;
+    
+    flow_no_session->free_flow_data(1);
+    val = appid_api.ssl_app_group_id_lookup(flow_no_session, (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST,
         (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST, false, service, client, payload);
     CHECK_TRUE(val);
     CHECK_EQUAL(client, APPID_UT_ID + 1);
@@ -355,8 +420,8 @@ TEST(appid_api, ssl_app_group_id_lookup)
     // 2. First alt name match
     client = APP_ID_NONE;
     payload = APP_ID_NONE;
-    val = appid_api.ssl_app_group_id_lookup(f, nullptr, (const char*)APPID_UT_TLS_HOST,
-        (const char*)APPID_UT_TLS_HOST, (const char*)APPID_UT_TLS_HOST, false, service, client, payload);
+    val = appid_api.ssl_app_group_id_lookup(flow_no_session, nullptr, (const char*)APPID_UT_TLS_HOST,
+        nullptr, (const char*)APPID_UT_TLS_HOST, false, service, client, payload);
     CHECK_TRUE(val);
     CHECK_EQUAL(client, APPID_UT_ID + 1);
     CHECK_EQUAL(payload, APPID_UT_ID + 1);
@@ -364,7 +429,7 @@ TEST(appid_api, ssl_app_group_id_lookup)
     // 3. CN match
     client = APP_ID_NONE;
     payload = APP_ID_NONE;
-    val = appid_api.ssl_app_group_id_lookup(f, nullptr, nullptr, (const char*)APPID_UT_TLS_HOST,
+    val = appid_api.ssl_app_group_id_lookup(flow_no_session, nullptr, nullptr, (const char*)APPID_UT_TLS_HOST,
         (const char*)APPID_UT_TLS_HOST, false, service, client, payload);
     CHECK_TRUE(val);
     CHECK_EQUAL(client, APPID_UT_ID + 2);
@@ -373,13 +438,11 @@ TEST(appid_api, ssl_app_group_id_lookup)
     // 4. Org unit match
     client = APP_ID_NONE;
     payload = APP_ID_NONE;
-    val = appid_api.ssl_app_group_id_lookup(f, nullptr, nullptr, nullptr, (const char*)APPID_UT_TLS_HOST,
+    val = appid_api.ssl_app_group_id_lookup(flow_no_session, nullptr, nullptr, nullptr, (const char*)APPID_UT_TLS_HOST,
         false, service, client, payload);
     CHECK_TRUE(val);
     CHECK_EQUAL(client, APPID_UT_ID + 2);
     CHECK_EQUAL(payload, APPID_UT_ID + 2);
-
-    delete f;
 }
 
 TEST(appid_api, is_inspection_needed)
@@ -395,17 +458,29 @@ TEST(appid_api, is_inspection_needed)
     CHECK_FALSE(appid_api.is_inspection_needed(inspector));
 }
 
+TEST(appid_api, is_inspection_needed_no_appid_inspector)
+{
+    mock_inspector_exist = false;
+    DummyInspector inspector;
+    bool res = appid_api.is_inspection_needed(inspector);
+    CHECK_FALSE(res);
+    mock_inspector_exist = true;
+}
+
+TEST(appid_api, update_shadow_traffic_status_no_appid_inspector)
+{
+    mock_inspector_exist = false;
+    appid_api.update_shadow_traffic_status(false);
+    CHECK_TRUE(true);// no crash
+    mock_inspector_exist = true;
+}
+
 TEST(appid_api, is_service_http_type)
 {
     CHECK_TRUE(appid_api.is_service_http_type(APP_ID_HTTP));
     CHECK_TRUE(appid_api.is_service_http_type(APP_ID_HTTPS));
     CHECK_TRUE(appid_api.is_service_http_type(APP_ID_SMTPS));
     CHECK_FALSE(appid_api.is_service_http_type(APP_ID_SMTP));
-}
-
-TEST(appid_api, get_appid_detector_directory)
-{
-    STRCMP_EQUAL(appid_api.get_appid_detector_directory(), "/path/to/appid/detectors/");
 }
 
 int main(int argc, char** argv)

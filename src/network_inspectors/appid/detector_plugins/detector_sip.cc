@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -68,8 +68,13 @@ enum tSIP_FLAGS
     SIP_FLAG_SERVER_CHECKED = (1<< 0)
 };
 
-struct ClientSIPData
+class ClientSIPData : public AppIdFlowData
 {
+public:
+    explicit ClientSIPData(void* owner) : owner(owner)
+    { }
+    ~ClientSIPData() override = default;
+
     void* owner = nullptr;
     SIPState state = SIP_STATE_INIT;
     uint32_t flags = 0;
@@ -77,11 +82,6 @@ struct ClientSIPData
     std::string user_agent;
     std::string from;
 };
-
-static void clientDataFree(void* data)
-{
-    delete (ClientSIPData*)data;
-}
 
 SipUdpClientDetector::SipUdpClientDetector(ClientDiscovery* cdm)
 {
@@ -108,7 +108,6 @@ SipUdpClientDetector::SipUdpClientDetector(ClientDiscovery* cdm)
         { APP_ID_SIP, APPINFO_FLAG_CLIENT_ADDITIONAL | APPINFO_FLAG_CLIENT_USER },
     };
 
-    SipEventHandler::set_client(this);
     handler->register_detector(name, this, proto);
 }
 
@@ -117,9 +116,8 @@ int SipUdpClientDetector::validate(AppIdDiscoveryArgs& args)
     ClientSIPData* fd = (ClientSIPData*)data_get(args.asd);
     if ( !fd )
     {
-        fd = new ClientSIPData();
-        data_add(args.asd, fd, &clientDataFree);
-        fd->owner = this;
+        fd = new ClientSIPData(this);
+        data_add(args.asd, fd);
         args.asd.set_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     }
 
@@ -161,19 +159,21 @@ int SipTcpClientDetector::validate(AppIdDiscoveryArgs& args)
     ClientSIPData* fd = (ClientSIPData*)data_get(args.asd);
     if ( !fd )
     {
-        fd = new ClientSIPData();
-        data_add(args.asd, fd, &clientDataFree);
-        fd->owner = this;
+        fd = new ClientSIPData(this);
+        data_add(args.asd, fd);
         args.asd.set_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     }
 
     return APPID_INPROCESS;
 }
 
-struct ServiceSIPData
+class ServiceSIPData : public AppIdFlowData
 {
-    uint8_t serverPkt;
-    char vendor[MAX_VENDOR_SIZE];
+public:
+    ~ServiceSIPData() override = default;
+
+    uint8_t serverPkt = 0;
+    char vendor[MAX_VENDOR_SIZE] = {};
 };
 
 void SipServiceDetector::createRtpFlow(AppIdSession& asd, const Packet* pkt, const SfIp* cliIp,
@@ -273,7 +273,6 @@ SipServiceDetector::SipServiceDetector(ServiceDiscovery* sd)
         { SIP_PORT, IpProtocol::TCP, false }
     };
 
-    SipEventHandler::set_service(this);
     handler->register_detector(name, this, proto);
 }
 
@@ -282,8 +281,8 @@ int SipServiceDetector::validate(AppIdDiscoveryArgs& args)
     ServiceSIPData* ss = (ServiceSIPData*)data_get(args.asd);
     if (!ss)
     {
-        ss = (ServiceSIPData*)snort_calloc(sizeof(ServiceSIPData));
-        data_add(args.asd, ss, &snort_free);
+        ss = new ServiceSIPData;
+        data_add(args.asd, ss);
     }
 
     if (args.size && args.dir == APP_ID_FROM_RESPONDER)
@@ -305,9 +304,7 @@ int SipServiceDetector::validate(AppIdDiscoveryArgs& args)
     return APPID_INPROCESS;
 }
 
-SipUdpClientDetector* SipEventHandler::client = nullptr;
 #endif
-SipServiceDetector* SipEventHandler::service = nullptr;
 
 void SipEventHandler::handle(DataEvent& event, Flow* flow)
 {
@@ -346,12 +343,15 @@ void SipEventHandler::client_handler(SipEvent& sip_event, AppIdSession& asd,
     AppId client_id = APP_ID_SIP;
     char* client_version = nullptr;
 
+    SipUdpClientDetector* client = pkt_thread_odp_ctxt->get_sip_client_detector();
+    if (!client)
+        return;
+
     ClientSIPData* fd = (ClientSIPData*)client->data_get(asd);
     if ( !fd )
     {
-        fd = new ClientSIPData();
-        client->data_add(asd, fd, &clientDataFree);
-        fd->owner = client;
+        fd = new ClientSIPData(client);
+        client->data_add(asd, fd);
         asd.set_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     }
 
@@ -403,11 +403,15 @@ success:
 void SipEventHandler::service_handler(SipEvent& sip_event, AppIdSession& asd,
     AppidChangeBits& change_bits)
 {
+    SipServiceDetector* service = pkt_thread_odp_ctxt->get_sip_service_detector();
+    if (!service)
+        return;
+
     ServiceSIPData* ss = (ServiceSIPData*)service->data_get(asd);
-    if ( !ss )
+    if (!ss)
     {
-        ss = (ServiceSIPData*)snort_calloc(sizeof(ServiceSIPData));
-        service->data_add(asd, ss, &snort_free);
+        ss = new ServiceSIPData;
+        service->data_add(asd, ss);
     }
 
     ss->serverPkt = 0;
@@ -443,9 +447,7 @@ void SipEventHandler::service_handler(SipEvent& sip_event, AppIdSession& asd,
             asd.set_session_flags(APPID_SESSION_CONTINUE);
             service->add_service(change_bits, asd, sip_event.get_packet(), direction, APP_ID_SIP,
                 ss->vendor[0] ? ss->vendor : nullptr);
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s Sip service detected. Setting APPID_SESSION_CONTINUE flag\n",
-                            appidDebug->get_debug_session());
+            APPID_LOG(CURRENT_PACKET, TRACE_DEBUG_LEVEL, "Sip service detected. Setting APPID_SESSION_CONTINUE flag\n");
         }
     }
 }

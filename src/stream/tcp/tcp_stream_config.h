@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,8 +27,7 @@
 #include "time/packet_time.h"
 
 #define STREAM_CONFIG_SHOW_PACKETS             0x00000001
-#define STREAM_CONFIG_NO_ASYNC_REASSEMBLY      0x00000002
-#define STREAM_CONFIG_NO_REASSEMBLY            0x00000004
+#define STREAM_CONFIG_NO_REASSEMBLY            0x00000002
 
 #define STREAM_DEFAULT_SSN_TIMEOUT  30
 
@@ -37,22 +36,9 @@ class TcpStreamConfig
 public:
     TcpStreamConfig();
 
-    bool require_3whs()
-    {
-        return hs_timeout >= 0;
-    }
-
-    bool midstream_allowed(snort::Packet* p)
-    {
-        if ( ( hs_timeout < 0 ) || ( p->pkth->ts.tv_sec - packet_first_time() < hs_timeout ) )
-            return true;
-
-        return false;
-    }
-
     void show() const;
 
-    StreamPolicy policy = StreamPolicy::OS_DEFAULT;
+    Normalizer::Policy policy = Normalizer::Policy::DEFAULT;
 
     uint16_t flags = 0;
     uint16_t flush_factor = 0;
@@ -63,14 +49,16 @@ public:
 
     uint32_t max_queued_bytes = 4194304;
     uint32_t max_queued_segs = 3072;
+    uint32_t asymmetric_ids_flush_threshold = 65535;
 
     uint32_t max_consec_small_segs = STREAM_DEFAULT_CONSEC_SMALL_SEGS;
     uint32_t max_consec_small_seg_size = STREAM_DEFAULT_MAX_SMALL_SEG_SIZE;
 
     uint32_t paf_max = 16384;
-    int hs_timeout = -1;
 
-    bool no_ack;
+    bool no_ack = false;
+    uint32_t embryonic_timeout = STREAM_DEFAULT_SSN_TIMEOUT;
+    uint32_t idle_timeout = 3600;
 };
 
 #endif

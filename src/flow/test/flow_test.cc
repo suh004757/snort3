@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2019-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2019-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -26,6 +26,8 @@
 #include "detection/context_switcher.h"
 #include "detection/detection_engine.h"
 #include "flow/flow.h"
+#include "flow/flow_config.h"
+#include "flow/flow_control.h"
 #include "flow/flow_stash.h"
 #include "flow/ha.h"
 #include "framework/inspector.h"
@@ -36,14 +38,24 @@
 #include "protocols/ip.h"
 #include "protocols/layer.h"
 #include "protocols/packet.h"
+#include "time/clock_defs.h"
 
 #include <CppUTest/CommandLineTestRunner.h>
 #include <CppUTest/TestHarness.h>
 
-using namespace snort;
+#include "flow_stubs.h"
 
-Packet::Packet(bool) { }
-Packet::~Packet()  = default;
+using namespace snort;
+THREAD_LOCAL class FlowControl* flow_con;
+
+const FlowCacheConfig& FlowControl::get_flow_cache_config() const
+{
+    static FlowCacheConfig fcc;
+    fcc.allowlist_cache = true;
+    return fcc;
+}
+
+bool FlowControl:: move_to_allowlist(snort::Flow*) { return true; }
 
 void Inspector::rem_ref() {}
 
@@ -55,26 +67,7 @@ FlowHAState::FlowHAState() = default;
 
 void FlowHAState::reset() {}
 
-FlowStash::~FlowStash() = default;
-
-void FlowStash::reset() {}
-
 void DetectionEngine::onload(Flow*) {}
-
-void set_network_policy(unsigned) { }
-void set_inspection_policy(unsigned) { }
-void set_ips_policy(const snort::SnortConfig*, unsigned) { }
-void select_default_policy(const _daq_pkt_hdr&, const SnortConfig*) { }
-namespace snort
-{
-NetworkPolicy* get_network_policy() { return nullptr; }
-InspectionPolicy* get_inspection_policy() { return nullptr; }
-IpsPolicy* get_ips_policy() { return nullptr; }
-void set_network_policy(NetworkPolicy*) { }
-void set_inspection_policy(InspectionPolicy*) { }
-void set_ips_policy(IpsPolicy*) { }
-unsigned SnortConfig::get_thread_reload_id() { return 0; }
-}
 
 Packet* DetectionEngine::set_next_packet(const Packet*, Flow*) { return nullptr; }
 
@@ -82,9 +75,12 @@ ContextSwitcher* Analyzer::get_switcher() { return nullptr; }
 snort::IpsContext* ContextSwitcher::get_context() const { return nullptr; }
 IpsContext* DetectionEngine::get_context() { return nullptr; }
 
-DetectionEngine::DetectionEngine() = default;
+DetectionEngine::DetectionEngine() { context = nullptr; }
 
 DetectionEngine::~DetectionEngine() = default;
+
+Packet test_packet;
+Packet* DetectionEngine::get_current_packet() { return &test_packet; }
 
 bool layer::set_outer_ip_api(const Packet* const, ip::IpApi&, int8_t&)
 { return false; }
@@ -93,26 +89,17 @@ uint8_t ip::IpApi::ttl() const { return 0; }
 
 const Layer* layer::get_mpls_layer(const Packet* const) { return nullptr; }
 
-void DataBus::publish(unsigned, unsigned, Packet*, Flow*) {}
-
 const SnortConfig* SnortConfig::get_conf() { return nullptr; }
 
 TEST_GROUP(nondefault_timeout)
 {
-    void setup() override
-    {
-    }
-
-    void teardown() override
-    {
-    }
 };
 
 TEST(nondefault_timeout, hard_expiration)
 {
     uint64_t validate = 100;
     Packet pkt(false);
-    Flow *flow = new Flow();
+    Flow *flow = new Flow;
     DAQ_PktHdr_t pkthdr;
 
     pkt.pkth = &pkthdr;
@@ -124,6 +111,148 @@ TEST(nondefault_timeout, hard_expiration)
 
     CHECK( flow->is_hard_expiration() == true);
     CHECK( flow->expire_time == validate );
+
+    delete flow;
+}
+
+TEST_GROUP(inspection_time_presence)
+{
+};
+
+TEST(inspection_time_presence, inspection_time_addition)
+{
+    Flow *flow = new Flow;
+
+    flow->flowstats.client_pkts = 3;
+    flow->flowstats.server_pkts = 3;
+
+    flow->add_inspection_duration(2);
+    flow->add_inspection_duration(3);
+
+    CHECK(flow->get_inspection_duration() == 5);
+    CHECK(flow->get_inspected_packet_count() == 6);
+
+    flow->set_state(Flow::FlowState::ALLOW);
+
+    flow->add_inspection_duration(2);
+
+    flow->flowstats.client_pkts = 5;
+    flow->flowstats.server_pkts = 5;
+
+    CHECK(flow->get_inspection_duration() == 5);
+    CHECK(flow->get_inspected_packet_count() == 6);
+
+    delete flow;
+}
+
+class TestFlowData : public FlowData
+{
+public:
+    explicit TestFlowData(unsigned v) : FlowData(module_id), version(v)
+    { }
+    ~TestFlowData() override = default;
+
+    unsigned get_version() const
+    { return version; }
+
+    static unsigned module_id;
+
+    static void init()
+    { module_id = FlowData::create_flow_data_id(); }
+
+protected:
+    unsigned version;
+};
+
+unsigned TestFlowData::module_id = 0;
+
+class HigherIdFlowData : public FlowData
+{
+public:
+    HigherIdFlowData() : FlowData(module_id)
+    { }
+    ~HigherIdFlowData() override = default;
+
+    static unsigned module_id;
+
+    static void init()
+    { module_id = FlowData::create_flow_data_id(); }
+};
+
+unsigned HigherIdFlowData::module_id = 0;
+
+TEST_GROUP(flow_data_test)
+{
+};
+
+TEST(flow_data_test, flow_data_access)
+{
+    unsigned lower_module_id = FlowData::create_flow_data_id();
+    TestFlowData::init();
+    HigherIdFlowData::init();
+    unsigned higher_module_id = FlowData::create_flow_data_id();
+
+    Flow *flow = new Flow;
+
+    TestFlowData* existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(!existing_fd, "FlowData should not exist");
+
+    // new
+    TestFlowData* fd = new TestFlowData(1);
+    flow->set_flow_data(fd);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(existing_fd, "FlowData should exist");
+    UNSIGNED_LONGS_EQUAL_TEXT(1, existing_fd->get_version(), "FlowData version should be 1");
+
+    // overwrite
+    fd = new TestFlowData(2);
+    flow->set_flow_data(fd);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(existing_fd, "FlowData should exist");
+    UNSIGNED_LONGS_EQUAL_TEXT(2, existing_fd->get_version(), "FlowData version should be 2");
+
+    // free by object
+    flow->free_flow_data(fd);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(!existing_fd, "FlowData should not exist");
+
+    HigherIdFlowData* hid_fd = new HigherIdFlowData;
+    flow->set_flow_data(hid_fd);
+    HigherIdFlowData* hid_existing_fd =
+        static_cast<HigherIdFlowData*>(flow->get_flow_data(HigherIdFlowData::module_id));
+    CHECK_TEXT(hid_existing_fd, "HigherIdFlowData should exist");
+
+    fd = new TestFlowData(3);
+    flow->set_flow_data(fd);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(existing_fd, "FlowData should exist");
+    UNSIGNED_LONGS_EQUAL_TEXT(3, existing_fd->get_version(), "FlowData version should be 3");
+
+    // free by id not found lower
+    flow->free_flow_data(lower_module_id);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(existing_fd, "FlowData should exist");
+    UNSIGNED_LONGS_EQUAL_TEXT(3, existing_fd->get_version(), "FlowData version should be 3");
+    hid_existing_fd = static_cast<HigherIdFlowData*>(flow->get_flow_data(HigherIdFlowData::module_id));
+    CHECK_TEXT(hid_existing_fd, "HigherIdFlowData should exist");
+
+    // free by id not found higher
+    flow->free_flow_data(higher_module_id);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(existing_fd, "FlowData should exist");
+    UNSIGNED_LONGS_EQUAL_TEXT(3, existing_fd->get_version(), "FlowData version should be 3");
+    hid_existing_fd = static_cast<HigherIdFlowData*>(flow->get_flow_data(HigherIdFlowData::module_id));
+    CHECK_TEXT(hid_existing_fd, "HigherIdFlowData should exist");
+
+    // free by id
+    flow->free_flow_data(TestFlowData::module_id);
+    existing_fd = static_cast<TestFlowData*>(flow->get_flow_data(TestFlowData::module_id));
+    CHECK_TEXT(!existing_fd, "FlowData should not exist");
+    hid_existing_fd = static_cast<HigherIdFlowData*>(flow->get_flow_data(HigherIdFlowData::module_id));
+    CHECK_TEXT(hid_existing_fd, "HigherIdFlowData should exist");
+    flow->free_flow_data(hid_existing_fd);
+    hid_existing_fd = static_cast<HigherIdFlowData*>(flow->get_flow_data(HigherIdFlowData::module_id));
+    CHECK_TEXT(!hid_existing_fd, "HigherIdFlowData should not exist");
 
     delete flow;
 }

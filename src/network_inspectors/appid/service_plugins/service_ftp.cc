@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -71,19 +71,21 @@ enum FTPCmd
 };
 
 #define MAX_STRING_SIZE 64
-struct ServiceFTPData
+class ServiceFTPData : public AppIdFlowData
 {
-    FTPState state;
-    FTPReplyState rstate;
-    int code;
-    char vendor[MAX_STRING_SIZE];
-    char version[MAX_STRING_SIZE];
-    FTPCmd cmd;
-    SfIp address;
-    uint16_t port;
-    int part_code_resp = 0;
-    int part_code_len;
+public:
+    ~ServiceFTPData() override = default;
 
+    FTPState state = FTP_STATE_CONNECTION;
+    FTPReplyState rstate = FTP_REPLY_BEGIN;
+    int code = 0;
+    char vendor[MAX_STRING_SIZE] = {};
+    char version[MAX_STRING_SIZE] = {};
+    FTPCmd cmd = FTP_CMD_NONE;
+    SfIp address = {};
+    int part_code_resp = 0;
+    int part_code_len = 0;
+    uint16_t port = 0;
 };
 
 #pragma pack(1)
@@ -149,7 +151,9 @@ static inline void CopyVersionString(ServiceFTPData& fd, const uint8_t* version,
     {
         copyLen--;
     }
-    memcpy(fd.version, version, copyLen);
+    // coverity[integer_overflow]
+    if (copyLen > 0)
+        memcpy(fd.version, version, copyLen);
     fd.version[copyLen] = '\0';
 }
 
@@ -313,7 +317,7 @@ static int CheckVendorVersion(const uint8_t* data, uint16_t init_offset,
 static FtpEolReturn ftp_parse_response(const uint8_t* data, uint16_t& offset,
     uint16_t size, ServiceFTPData& fd, FTPReplyState rstate)
 {
-    for (; offset < size; ++offset)
+    while (offset < size)
     {
         if (data[offset] == 0x0D)
         {
@@ -334,6 +338,13 @@ static FtpEolReturn ftp_parse_response(const uint8_t* data, uint16_t& offset,
             fd.rstate = rstate;
             return FTP_FOUND_EOL;
         }
+
+        if (offset == UINT16_MAX)
+        {
+            return FTP_NOT_FOUND_EOL;
+        }
+
+        ++offset;
     }
     return FTP_NOT_FOUND_EOL;
 }
@@ -353,7 +364,7 @@ static bool check_ret_digit_code(const uint8_t* code_raw, int start_digit_place,
                 ret = false;
             break;
         case 2:
-            if (ret and fd.rstate == FTP_REPLY_BEGIN and code_raw[index] >='0' 
+            if (ret and fd.rstate == FTP_REPLY_BEGIN and code_raw[index] >='0'
                 and code_raw[index] <= '5')
                 code += (code_raw[index] - '0') * 10;
             else if (ret and fd.rstate != FTP_REPLY_BEGIN and code_raw[index] >='1'
@@ -385,13 +396,18 @@ static int ftp_validate_reply(const uint8_t* data, uint16_t& offset, uint16_t si
     FtpEolReturn parse_ret;
     FTPReplyState tmp_state;
 
-    for (; offset < size; ++offset)
+    while (offset < size)
     {
         /* Trim any blank lines (be a little tolerant) */
-        for (; offset < size; ++offset)
+        while (offset < size)
         {
             if (data[offset] != 0x0D and data[offset] != 0x0A)
                 break;
+            if (offset == UINT16_MAX)
+            {
+                return 0;
+            }
+            ++offset;
         }
 
         switch (fd.rstate)
@@ -531,8 +547,11 @@ static int ftp_validate_reply(const uint8_t* data, uint16_t& offset, uint16_t si
                 parse_ret = ftp_parse_response(data, offset, size, fd, FTP_REPLY_LONG);
                 if (parse_ret == FTP_INCORRECT_EOL)
                     return -1;
+                if (offset == UINT16_MAX)
+                    return 0;
                 if (++offset >= size)
                 {
+                    offset = size;
                     fd.rstate = FTP_REPLY_BEGIN;
                     break;
                 }
@@ -600,7 +619,7 @@ static int ftp_validate_reply(const uint8_t* data, uint16_t& offset, uint16_t si
         }
         if (fd.rstate == FTP_REPLY_BEGIN)
         {
-            for (; offset < size; ++offset)
+            while (offset < size)
             {
                 if (data[offset] == 0x0D)
                 {
@@ -611,9 +630,20 @@ static int ftp_validate_reply(const uint8_t* data, uint16_t& offset, uint16_t si
                 }
                 else if (!isspace(data[offset]))
                     break;
+
+                if (offset == UINT16_MAX)
+                {
+                    return 0;
+                }
+                ++offset;
             }
             return fd.code;
         }
+        if (offset == UINT16_MAX)
+        {
+            return 0;
+        }
+        ++offset;
     }
     return 0;
 }
@@ -918,7 +948,26 @@ int FtpServiceDetector::validate(AppIdDiscoveryArgs& args)
     static const char FTP_EPSV_CMD[] = "EPSV";
     static const char FTP_PORT_CMD[] = "PORT ";
     static const char FTP_EPRT_CMD[] = "EPRT ";
-    ServiceFTPData* fd = nullptr;
+
+    //ignore packets while encryption is on in explicit mode. In future, this will be changed
+    //to direct traffic to SSL detector to extract payload from certs. This will require
+    // maintaining
+    //two detector states at the same time.
+    if (!args.size
+        || APPID_SESSION_ENCRYPTED == args.asd.get_session_flags(APPID_SESSION_ENCRYPTED | APPID_SESSION_DECRYPTED))
+    {
+        if (!args.asd.is_service_detected())
+            service_inprocess(args.asd, args.pkt, args.dir);
+        return APPID_INPROCESS;
+    }
+
+    ServiceFTPData* fd = (ServiceFTPData*)data_get(args.asd);
+    if (!fd)
+    {
+        fd = new ServiceFTPData;
+        data_add(args.asd, fd);
+    }
+
     uint16_t offset = 0;
     uint16_t init_offset = 0;
     int code = 0;
@@ -928,31 +977,6 @@ int FtpServiceDetector::validate(AppIdDiscoveryArgs& args)
     int retval = APPID_INPROCESS;
     const uint8_t* data = args.data;
     uint16_t size = args.size;
-
-    if (!size)
-        goto inprocess;
-
-    //ignore packets while encryption is on in explicit mode. In future, this will be changed
-    //to direct traffic to SSL detector to extract payload from certs. This will require
-    // maintaining
-    //two detector states at the same time.
-    if (args.asd.get_session_flags(APPID_SESSION_ENCRYPTED))
-    {
-        if (!args.asd.get_session_flags(APPID_SESSION_DECRYPTED))
-        {
-            goto inprocess;
-        }
-    }
-
-    fd = (ServiceFTPData*)data_get(args.asd);
-    if (!fd)
-    {
-        fd = (ServiceFTPData*)snort_calloc(sizeof(ServiceFTPData));
-        data_add(args.asd, fd, &snort_free);
-        fd->state = FTP_STATE_CONNECTION;
-        fd->rstate = FTP_REPLY_BEGIN;
-        fd->cmd = FTP_CMD_NONE;
-    }
 
     if (args.dir != APP_ID_FROM_RESPONDER)
     {

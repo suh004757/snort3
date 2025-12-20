@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -31,7 +31,7 @@
 #define STREAM_TCP_DATA_ON_SYN                     2
 #define STREAM_TCP_DATA_ON_CLOSED                  3
 #define STREAM_TCP_BAD_TIMESTAMP                   4
-#define STREAM_TCP_BAD_SEGMENT                     5
+//#define STREAM_TCP_BAD_SEGMENT                   5   deleted
 #define STREAM_TCP_WINDOW_TOO_LARGE                6
 #define STREAM_TCP_EXCESSIVE_TCP_OVERLAPS          7
 #define STREAM_TCP_DATA_AFTER_RESET                8
@@ -47,6 +47,8 @@
 #define STREAM_TCP_DATA_AFTER_RST_RCVD            18
 #define STREAM_TCP_WINDOW_SLAM                    19
 #define STREAM_TCP_NO_3WHS                        20
+#define STREAM_TCP_MAX_QUEUED_BYTES_EXCEEDED      21
+#define STREAM_TCP_MAX_QUEUED_SEGS_EXCEEDED       22
 #define STREAM_TCP_MAX_EVENTS                     32
 
 extern const PegInfo tcp_pegs[];
@@ -63,7 +65,8 @@ struct TcpStats
     PegCount resyns;
     PegCount discards;
     PegCount discards_skipped;
-    PegCount invalid_seq_num;
+    PegCount invalid_seq_left;
+    PegCount invalid_seq_right;
     PegCount invalid_ack;
     PegCount no_flags_set;
     PegCount events;
@@ -94,7 +97,13 @@ struct TcpStats
     PegCount sessions_closing;
     PegCount syns;
     PegCount syn_acks;
-    PegCount resets;
+    PegCount rsts;
+    PegCount rsts_ok_rfc793;
+    PegCount rsts_ok_rfc5961;
+    PegCount rsts_in_window;
+    PegCount rsts_bad_seq;
+    PegCount rsts_ack_ok;
+    PegCount rsts_ack_bad;
     PegCount fins;
     PegCount meta_acks;
     PegCount total_packets_held;
@@ -110,12 +119,22 @@ struct TcpStats
     PegCount partial_flush_bytes;
     PegCount inspector_fallbacks;
     PegCount partial_fallbacks;
+    PegCount splitter_restarts;
     PegCount max_segs;
     PegCount max_bytes;
     PegCount zero_len_tcp_opt;
+    PegCount zero_win_probes;
+    PegCount keep_alive_probes;
+    PegCount proxy_mode_flows;
+    PegCount full_retransmits;
+    PegCount flush_on_asymmetric_flow;
+    PegCount asymmetric_flows;
+    PegCount max_bytes_exceeded_hole;
+    PegCount max_segs_exceeded_hole;
 };
 
 extern THREAD_LOCAL struct TcpStats tcpStats;
+extern THREAD_LOCAL bool stream_tcp_trace_enabled;
 
 //-------------------------------------------------------------------------
 // stream_tcp module
@@ -131,7 +150,6 @@ public:
 
     bool set(const char*, snort::Value&, snort::SnortConfig*) override;
     bool begin(const char*, int, snort::SnortConfig*) override;
-    bool end(const char*, int, snort::SnortConfig*) override;
 
     const snort::RuleMap* get_rules() const override;
 

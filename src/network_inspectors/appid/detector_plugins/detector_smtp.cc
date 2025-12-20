@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -81,11 +81,18 @@ struct ServiceSMTPData
     int multiline;
 };
 
-struct SMTPDetectorData
+class SMTPDetectorData : public AppIdFlowData
 {
-    ClientSMTPData client;
-    ServiceSMTPData server;
-    int need_continue;
+public:
+    SMTPDetectorData()
+    {
+        client.state = SMTP_CLIENT_STATE_HELO;
+    }
+    ~SMTPDetectorData() override;
+
+    ClientSMTPData client = {};
+    ServiceSMTPData server = {};
+    int need_continue = 1;
 };
 
 #define HELO "HELO "
@@ -125,8 +132,6 @@ static const uint8_t APP_SMTP_MTHUNDERBIRD[] =  "Mozilla Thunderbird ";
 static const uint8_t APP_SMTP_THUNDERBIRD[] =  "Thunderbird ";
 static const uint8_t APP_SMTP_MOZILLA[] = "Mozilla";
 static const uint8_t APP_SMTP_THUNDERBIRD_SHORT[] = "Thunderbird/";
-
-static SmtpClientDetector* smtp_client_detector;
 
 SmtpClientDetector::SmtpClientDetector(ClientDiscovery* cdm)
 {
@@ -175,7 +180,6 @@ SmtpClientDetector::SmtpClientDetector(ClientDiscovery* cdm)
         { APP_ID_SMTPS, APPINFO_FLAG_CLIENT_ADDITIONAL }
     };
 
-    smtp_client_detector = this;
     handler->register_detector(name, this, proto);
 }
 
@@ -345,16 +349,10 @@ int SmtpClientDetector::identify_client_version(ClientSMTPData* const fd, const 
     return 1;
 }
 
-static void smtp_free_state(void* data)
+SMTPDetectorData::~SMTPDetectorData()
 {
-    SMTPDetectorData* dd = (SMTPDetectorData*)data;
-    if (dd)
-    {
-        ClientSMTPData* cd = &dd->client;
-        if (cd->headerline)
-            snort_free(cd->headerline);
-        snort_free(dd);
-    }
+    if (client.headerline)
+        snort_free(client.headerline);
 }
 
 SMTPDetectorData* SmtpClientDetector::get_common_data(AppIdSession& asd)
@@ -362,16 +360,17 @@ SMTPDetectorData* SmtpClientDetector::get_common_data(AppIdSession& asd)
     SMTPDetectorData* dd = (SMTPDetectorData*)data_get(asd);
     if (!dd)
     {
-        dd = (SMTPDetectorData*)snort_calloc(1, sizeof(*dd));
-        data_add(asd, dd, &smtp_free_state);
+        dd = new SMTPDetectorData;
+        data_add(asd, dd);
 
         if (asd.get_session_flags(APPID_SESSION_DECRYPTED))
+        {
             dd->server.state = SMTP_SERVICE_STATE_HELO;
+            dd->client.flags = CLIENT_FLAG_STARTTLS_SUCCESS;
+        }
         else
             dd->server.state = SMTP_SERVICE_STATE_CONNECTION;
 
-        dd->client.state = SMTP_CLIENT_STATE_HELO;
-        dd->need_continue = 1;
         asd.set_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     }
 
@@ -526,8 +525,8 @@ int SmtpClientDetector::validate(AppIdDiscoveryArgs& args)
             if (*args.data == '.')
             {
                 if (len == 0 ||
-                    (len >= 1 && args.data[1] == '\n') ||
-                    (len >= 2 && args.data[1] == '\r' && args.data[2] == '\n'))
+                    (len >= 2 && args.data[1] == '\n') ||
+                    (len >= 3 && args.data[1] == '\r' && args.data[2] == '\n'))
                 {
                     add_app(args.asd, APP_ID_SMTP, APP_ID_SMTP, nullptr, args.change_bits);
                     goto done;
@@ -605,6 +604,8 @@ done:
     else
         args.asd.clear_session_flags(APPID_SESSION_CLIENT_GETS_SERVER_PACKETS);
     args.asd.set_client_detected();
+    if (args.asd.get_client_id() == APP_ID_SSL_CLIENT)
+        args.asd.set_client_appid_data(APP_ID_SMTPS, args.change_bits);
     return APPID_SUCCESS;
 }
 
@@ -764,6 +765,9 @@ static inline int smtp_validate_reply(const uint8_t* data, uint16_t* offset, uin
 
 int SmtpServiceDetector::validate(AppIdDiscoveryArgs& args)
 {
+    if (!smtp_client_detector)
+        return APPID_NOMATCH;
+
     SMTPDetectorData* dd = smtp_client_detector->get_common_data(args.asd);
     if ( !dd )
         return APPID_ENOMEM;
@@ -792,6 +796,7 @@ int SmtpServiceDetector::validate(AppIdDiscoveryArgs& args)
         {
             if (!(dd->client.flags & CLIENT_FLAG_STARTTLS_SUCCESS))
                 goto fail;
+
             goto inprocess;
         }
         if (!fd->code)

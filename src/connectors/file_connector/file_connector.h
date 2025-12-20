@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -43,41 +43,26 @@ public:
     uint32_t connector_msg_length;
 };
 
-class FileConnectorMsgHandle : public snort::ConnectorMsgHandle
-{
-public:
-    FileConnectorMsgHandle(const uint32_t length);
-    ~FileConnectorMsgHandle();
-    snort::ConnectorMsg connector_msg;
-};
-
-class FileConnectorCommon : public snort::ConnectorCommon
-{
-public:
-    FileConnectorCommon(FileConnectorConfig::FileConnectorConfigSet*);
-    ~FileConnectorCommon();
-};
-
 class FileConnector : public snort::Connector
 {
 public:
-    FileConnector(FileConnectorConfig*);
-    snort::ConnectorMsgHandle* alloc_message(const uint32_t, const uint8_t**) override;
-    void discard_message(snort::ConnectorMsgHandle*) override;
-    bool transmit_message(snort::ConnectorMsgHandle*) override;
-    snort::ConnectorMsgHandle* receive_message(bool) override;
+    FileConnector(const FileConnectorConfig& conf) : Connector(conf), cfg(conf) {}
 
-    snort::ConnectorMsg* get_connector_msg(snort::ConnectorMsgHandle* handle) override
-    { return( &((FileConnectorMsgHandle*)handle)->connector_msg ); }
-    Direction get_connector_direction() override
-    { return( ((const FileConnectorConfig*)config)->direction ); }
+    bool transmit_message(const snort::ConnectorMsg&, const ID& = null) override;
+    bool transmit_message(const snort::ConnectorMsg&&, const ID& = null) override;
+
+    snort::ConnectorMsg receive_message(bool) override;
+
+    bool flush() override
+    { file.flush(); return file.good(); }
 
     std::fstream file;
 
 private:
-    snort::ConnectorMsgHandle* receive_message_binary();
-    snort::ConnectorMsgHandle* receive_message_text();
+    bool internal_transmit_message(const snort::ConnectorMsg&);
+    snort::ConnectorMsg receive_message_binary();
+
+    const FileConnectorConfig& cfg;
 };
 
 #endif
-

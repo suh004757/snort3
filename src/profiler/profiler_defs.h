@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -22,7 +22,6 @@
 #define PROFILER_DEFS_H
 
 #include "main/snort_types.h"
-#include "main/thread.h"
 #include "memory_defs.h"
 #include "memory_profiler_defs.h"
 #include "rule_profiler_defs.h"
@@ -32,6 +31,13 @@ namespace snort
 {
 #define ROOT_NODE "total"
 #define FLEX_NODE "other"
+
+enum ProfilerType
+{
+    PROFILER_TYPE_TIME,
+    PROFILER_TYPE_MEMORY,
+    PROFILER_TYPE_BOTH
+};
 
 struct ProfilerConfig
 {
@@ -51,11 +57,18 @@ struct SO_PUBLIC ProfileStats
         memory.reset();
     }
 
+    void reset_time()
+    {
+        time.reset();
+    }
+
     bool operator==(const ProfileStats&) const;
     bool operator!=(const ProfileStats& rhs) const
     { return !(*this == rhs); }
 
     ProfileStats& operator+=(const ProfileStats&);
+    ProfileStats& operator+=(const TimeProfilerStats&);
+    ProfileStats& operator+=(const MemoryTracker&);
 
     constexpr ProfileStats() = default;
     constexpr ProfileStats(const TimeProfilerStats& time, const MemoryTracker& memory) :
@@ -73,29 +86,54 @@ inline ProfileStats& ProfileStats::operator+=(const ProfileStats& rhs)
     return *this;
 }
 
+inline ProfileStats& ProfileStats::operator+=(const TimeProfilerStats& rhs)
+{
+    time += rhs;
+    return *this;
+}
+
+inline ProfileStats& ProfileStats::operator+=(const MemoryTracker& rhs)
+{
+    memory.stats += rhs.stats;
+    return *this;
+}
+
 class SO_PUBLIC ProfileContext
 {
 public:
     ProfileContext(ProfileStats& stats) : time(stats.time), memory(stats.memory)
     {
-        prev_time = curr_time;
+        prev_time = get_curr_time();
         if ( prev_time )
             prev_time->pause();
-        curr_time = &time;
+        set_curr_time(&time);
     }
 
     ~ProfileContext()
     {
         if ( prev_time )
             prev_time->resume();
-        curr_time = prev_time;
+        set_curr_time(prev_time);
     }
+
+private:
+#ifdef _WIN64
+    static TimeContext* get_curr_time();
+    static void set_curr_time(TimeContext*);
+#else
+    static THREAD_LOCAL TimeContext* curr_time;
+
+    static TimeContext* get_curr_time()
+    { return curr_time; }
+
+    static void set_curr_time(TimeContext* t)
+    { curr_time = t; }
+#endif
 
 private:
     TimeContext time;
     MemoryContext memory;
     TimeContext* prev_time;
-    static THREAD_LOCAL TimeContext* curr_time;
 };
 
 using get_profile_stats_fn = ProfileStats* (*)(const char*);

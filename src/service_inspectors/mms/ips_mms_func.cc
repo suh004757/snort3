@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,9 +27,9 @@
 #include "framework/ips_option.h"
 #include "framework/module.h"
 #include "hash/hash_key_operations.h"
+#include "helpers/ber.h"
 #include "protocols/packet.h"
 #include "profiler/profiler.h"
-#include "utils/util_ber.h"
 
 #include "mms.h"
 
@@ -148,7 +148,7 @@ static bool get_func(const char* s, long& n)
 
     for (size_t i = 0; i < max; ++i)
     {
-        // return true when the passed string matches a known function 
+        // return true when the passed string matches a known function
         if (strcmp(s, mms_func_map[i].name) == 0)
         {
             n = mms_func_map[i].func;
@@ -393,7 +393,7 @@ static void mod_dtor(Module* m)
     delete m;
 }
 
-static IpsOption* opt_ctor(Module* m, OptTreeNode*)
+static IpsOption* opt_ctor(Module* m, IpsInfo&)
 {
     MmsFuncModule* mod = (MmsFuncModule*)m;
 

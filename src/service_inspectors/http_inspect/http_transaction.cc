@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,9 +23,12 @@
 
 #include "http_transaction.h"
 
+#include "pub_sub/http_transaction_end_event.h"
+
 #include "http_common.h"
 #include "http_enum.h"
 #include "http_event.h"
+#include "http_inspect.h"
 #include "http_msg_body.h"
 #include "http_msg_header.h"
 #include "http_msg_request.h"
@@ -50,14 +53,25 @@ static void delete_section_list(HttpMsgSection* section_list)
     }
 }
 
-HttpTransaction::HttpTransaction(HttpFlowData* session_data_): session_data(session_data_)
+HttpTransaction::HttpTransaction(HttpFlowData* session_data_, snort::Flow* const f)
+    : session_data(session_data_), flow(f)
 {
     infractions[0] = nullptr;
     infractions[1] = nullptr;
+    HttpInspect* const hi = (session_data->is_for_httpx()) ?
+        (HttpInspect*)(flow->assistant_gadget) : (HttpInspect*)(flow->gadget);
+    pub_id = hi->get_pub_id();
+}
+
+void HttpTransaction::publish_end_of_transaction()
+{
+    HttpTransactionEndEvent http_event(this);
+    DataBus::publish(pub_id, HttpEventIds::END_OF_TRANSACTION, http_event, flow);
 }
 
 HttpTransaction::~HttpTransaction()
 {
+    publish_end_of_transaction();
     delete request;
     delete status;
     for (int k = 0; k <= 1; k++)
@@ -67,11 +81,12 @@ HttpTransaction::~HttpTransaction()
         delete infractions[k];
     }
     delete_section_list(body_list);
-    delete_section_list(discard_list);
+    delete_section_list(archive_hdr_list);
+    delete_section_list(archive_status_list);
 }
 
 HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_data, SourceId
-    source_id)
+    source_id, Flow* const f)
 {
     // This factory method:
     // 1. creates new transactions for all request messages and orphaned response messages
@@ -80,7 +95,8 @@ HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_da
     // 4. returns the current transaction
 
     // Request section: replace the old request transaction with a new transaction.
-    if (session_data->section_type[source_id] == SEC_REQUEST)
+    if (session_data->section_type[source_id] == SEC_REQUEST &&
+        session_data->infractions[SRC_CLIENT] != nullptr)
     {
         // If the HTTP request and response messages are alternating (usual situation) the old
         // request transaction will have been moved to the server side when the last response
@@ -126,7 +142,7 @@ HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_da
                 }
             }
         }
-        session_data->transaction[SRC_CLIENT] = new HttpTransaction(session_data);
+        session_data->transaction[SRC_CLIENT] = new HttpTransaction(session_data, f);
 
         // The StreamSplitter generates infractions related to this transaction while splitting the
         // request line and keeps them in temporary storage in the FlowData. Now we move them here.
@@ -141,10 +157,10 @@ HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_da
               session_data->transaction[SRC_SERVER]->second_response_expected)
     {
         session_data->transaction[SRC_SERVER]->second_response_expected = false;
-        session_data->transaction[SRC_SERVER]->discard_section(
+        session_data->transaction[SRC_SERVER]->archive_status(
             session_data->transaction[SRC_SERVER]->status);
         session_data->transaction[SRC_SERVER]->status = nullptr;
-        session_data->transaction[SRC_SERVER]->discard_section(
+        session_data->transaction[SRC_SERVER]->archive_header(
             session_data->transaction[SRC_SERVER]->header[SRC_SERVER]);
         session_data->transaction[SRC_SERVER]->header[SRC_SERVER] = nullptr;
     }
@@ -160,7 +176,7 @@ HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_da
         if (session_data->pipeline_underflow)
         {
             // A previous underflow separated the two sides forever
-            session_data->transaction[SRC_SERVER] = new HttpTransaction(session_data);
+            session_data->transaction[SRC_SERVER] = new HttpTransaction(session_data, f);
         }
         else if ((session_data->transaction[SRC_SERVER] = session_data->take_from_pipeline()) ==
             nullptr)
@@ -171,7 +187,7 @@ HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_da
                 // Either there is no request at all or there is a request but a previous response
                 // already took it. Either way we have more responses than requests.
                 session_data->pipeline_underflow = true;
-                session_data->transaction[SRC_SERVER] = new HttpTransaction(session_data);
+                session_data->transaction[SRC_SERVER] = new HttpTransaction(session_data, f);
             }
 
             else if (session_data->type_expected[SRC_CLIENT] == SEC_REQUEST)
@@ -203,13 +219,23 @@ HttpTransaction* HttpTransaction::attach_my_transaction(HttpFlowData* session_da
     return session_data->transaction[source_id];
 }
 
-void HttpTransaction::discard_section(HttpMsgSection* section)
+void HttpTransaction::archive_section(HttpMsgSection* section, HttpMsgSection** archive_list)
 {
     if (section != nullptr)
     {
-        section->next = discard_list;
-        discard_list = section;
+        section->next = *archive_list;
+        *archive_list = section;
     }
+}
+
+void HttpTransaction::archive_status(HttpMsgStatus* status)
+{
+    archive_section(status, &archive_status_list); 
+}
+
+void HttpTransaction::archive_header(HttpMsgHeader* hdr)
+{
+    archive_section(hdr, &archive_hdr_list); 
 }
 
 void HttpTransaction::clear_section()
@@ -253,6 +279,20 @@ void HttpTransaction::delete_transaction(HttpTransaction* transaction, HttpFlowD
     }
 }
 
+void HttpTransaction::set_request(HttpMsgRequest* request_)
+{
+    // section is already cleared
+    // check when clear_section() needs to be called
+    delete request;
+    request = request_;
+}
+
+void HttpTransaction::set_header(HttpMsgHeader* header_, HttpCommon::SourceId source_id)
+{
+    delete (header[source_id]);
+    header[source_id] = header_;
+}
+
 void HttpTransaction::set_body(HttpMsgBody* latest_body)
 {
     latest_body->next = body_list;
@@ -274,4 +314,80 @@ void HttpTransaction::set_one_hundred_response()
     }
     one_hundred_response = true;
     second_response_expected = true;
+}
+
+inline bool is_info_code(int32_t code) 
+{
+    return ((99 < code) and (code < 200));
+}
+
+uint8_t HttpTransaction::get_info_code() const
+{     
+     if (status)
+     {
+         const int32_t code = status->get_status_code_num();
+         if (is_info_code(code))
+             return code;
+     }
+
+     const HttpMsgStatus* arch_status = (HttpMsgStatus*) archive_status_list;
+     while (arch_status)
+     {
+         const int32_t code = arch_status->get_status_code_num();
+         if (is_info_code(code))
+             return code;
+         arch_status = (HttpMsgStatus*)(arch_status->next);
+     }
+
+     return 0;
+}
+
+const Field& HttpTransaction::get_info_msg() const
+{     
+     if (status)
+     {
+         const int32_t code = status->get_status_code_num();
+         if (is_info_code(code))
+             return status->get_reason_phrase();
+     }
+
+     const HttpMsgStatus* arch_status = (HttpMsgStatus*) archive_status_list;
+     while (arch_status)
+     {
+         const int32_t code = arch_status->get_status_code_num();
+         if (is_info_code(code))
+             return arch_status->get_reason_phrase();
+         arch_status = (HttpMsgStatus*)(arch_status->next);
+     }
+
+     return Field::FIELD_NULL;
+}
+
+void HttpTransaction::append_separator_if_needed(HttpCommon::SourceId source_id)
+{
+    static const std::string separator = " ";
+
+    if (!filename[source_id].empty())
+    {
+        filename[source_id].append(separator);
+        content_type[source_id].append(separator);
+    }
+}
+
+void HttpTransaction::add_filename(HttpCommon::SourceId source_id, const char* fname, uint32_t len,
+    const char* ftype, uint32_t tlen)
+{
+    append_separator_if_needed(source_id);
+    if (len)
+        filename[source_id].append(fname, len);
+    if (tlen)
+        content_type[source_id].append(ftype, tlen);
+}
+
+void HttpTransaction::add_filename(HttpCommon::SourceId source_id, const std::string& fname,
+    const std::string& ftype)
+{
+    append_separator_if_needed(source_id);
+    filename[source_id].append(fname);
+    content_type[source_id].append(ftype);
 }

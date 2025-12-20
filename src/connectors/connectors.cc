@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -29,10 +29,14 @@ using namespace snort;
 
 extern const BaseApi* file_connector[];
 extern const BaseApi* tcp_connector[];
+extern const BaseApi* std_connector[];
+extern const BaseApi* unixdomain_connector[];
 
 void load_connectors()
 {
     PluginManager::load_plugins(file_connector);
     PluginManager::load_plugins(tcp_connector);
+    PluginManager::load_plugins(std_connector);
+    PluginManager::load_plugins(unixdomain_connector);
 }
 

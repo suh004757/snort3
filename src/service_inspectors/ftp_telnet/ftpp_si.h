@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -75,6 +75,7 @@
 typedef struct s_FTP_TELNET_SESSION
 {
     int proto;
+    bool fallback;
 } FTP_TELNET_SESSION;
 
 /*
@@ -166,6 +167,7 @@ struct FTP_SESSION
     uint16_t clientPort;
     snort::SfIp serverIP;
     uint16_t serverPort;
+    int8_t mode;
 
     /* A file is being transferred on ftp-data channel */
     char* filename;
@@ -189,9 +191,6 @@ public:
     static void init()
     { inspector_id = snort::FlowData::create_flow_data_id(); }
 
-    size_t size_of() override
-    { return sizeof(*this); }
-
 public:
     static unsigned inspector_id;
     FTP_SESSION session;
@@ -200,6 +199,7 @@ public:
 /* FTP-Data Transfer Modes */
 enum
 {
+    FTPP_XFER_NOT_SET = -1,
     FTPP_XFER_PASSIVE = 0,
     FTPP_XFER_ACTIVE  = 1
 };
@@ -230,8 +230,6 @@ public:
 
     void handle_expected(snort::Packet*) override;
     void handle_eof(snort::Packet*) override;
-    size_t size_of() override
-    { return sizeof(*this); }
 
 public:
     static unsigned inspector_id;
@@ -292,6 +290,7 @@ struct FtpStats
     PegCount ssl_search_abandoned_too_soon;
     PegCount total_packets_mss_changed;
     PegCount total_sessions_mss_changed;
+    PegCount aborted_sessions;
 };
 
 struct TelnetStats

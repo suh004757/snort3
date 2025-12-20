@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2006-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -25,12 +25,11 @@
 
 #include "host_attributes.h"
 
-#include "hash/lru_cache_shared.h"
+#include "hash/lru_segmented_cache_shared.h"
 #include "main/reload_tuner.h"
 #include "main/shell.h"
 #include "main/snort.h"
 #include "main/snort_config.h"
-#include "main/thread.h"
 
 using namespace snort;
 
@@ -46,19 +45,24 @@ static const PegInfo host_attribute_pegs[] =
 };
 
 template<typename Key, typename Value, typename Hash>
-class HostLruSharedCache : public LruCacheShared<Key, Value, Hash>
+class HostLruSegmentedCache : public SegmentedLruCache<Key, Value, Hash>
 {
 public:
-    HostLruSharedCache(const size_t initial_size) : LruCacheShared<Key, Value, Hash>(initial_size)
-    { }
+
+    HostLruSegmentedCache(const size_t initial_size, std::size_t seg_count = DEFAULT_SEGMENT_COUNT)
+        : SegmentedLruCache<Key, Value, Hash>(initial_size, seg_count)
+      { }
 };
 
-typedef HostLruSharedCache<snort::SfIp, HostAttributesDescriptor, HostAttributesCacheKey> HostAttributesSharedCache;
+typedef HostLruSegmentedCache<snort::SfIp, HostAttributesDescriptor, HostAttributesCacheKey> HostAttributesSegmentedCache;
 
 class HostAttributesReloadTuner : public snort::ReloadResourceTuner
 {
 public:
     HostAttributesReloadTuner() = default;
+
+    const char* name() const override
+    { return "HostAttributesReloadTuner"; }
 
     bool tinit() override
     {
@@ -73,10 +77,10 @@ public:
     { return true; }
 };
 
-static THREAD_LOCAL HostAttributesSharedCache* active_cache = nullptr;
-static HostAttributesSharedCache* swap_cache = nullptr;
-static HostAttributesSharedCache* next_cache = nullptr;
-static HostAttributesSharedCache* old_cache = nullptr;
+static THREAD_LOCAL HostAttributesSegmentedCache* active_cache = nullptr;
+static HostAttributesSegmentedCache* swap_cache = nullptr;
+static HostAttributesSegmentedCache* next_cache = nullptr;
+static HostAttributesSegmentedCache* old_cache = nullptr;
 static THREAD_LOCAL HostAttributeStats host_attribute_stats;
 
 bool HostAttributesDescriptor::update_service
@@ -85,18 +89,18 @@ bool HostAttributesDescriptor::update_service
 {
     std::lock_guard<std::mutex> lck(host_attributes_lock);
 
-    for ( auto& s : services)
+    auto it = std::find_if(services.begin(), services.end(),
+        [port, protocol](const HostServiceDescriptor& s){ return s.ipproto == protocol && s.port == port; });
+    if (it != services.cend())
     {
-        if ( s.ipproto == protocol && (uint16_t)s.port == port )
+        HostServiceDescriptor& s = *it;
+        if ( s.snort_protocol_id != snort_protocol_id )
         {
-            if ( s.snort_protocol_id != snort_protocol_id )
-            {
-                s.snort_protocol_id = snort_protocol_id;
-                s.appid_service = is_appid_service;
-            }
-            updated = true;
-            return true;
+            s.snort_protocol_id = snort_protocol_id;
+            s.appid_service = is_appid_service;
         }
+        updated = true;
+        return true;
     }
 
     // service not found, add it
@@ -122,25 +126,21 @@ void HostAttributesDescriptor::clear_appid_services()
     }
 }
 
-void HostAttributesDescriptor::get_host_attributes(uint16_t port,HostAttriInfo* host_info) const
+void HostAttributesDescriptor::get_host_attributes(uint16_t protocol, uint16_t port, HostAttriInfo* host_info) const
 {
     std::lock_guard<std::mutex> slk(host_attributes_lock);
     host_info->frag_policy = policies.fragPolicy;
     host_info->stream_policy = policies.streamPolicy;
     host_info->snort_protocol_id = UNKNOWN_PROTOCOL_ID;
-    for ( auto& s : services )
-    {
-        if ( s.port == port )
-        {
-            host_info->snort_protocol_id = s.snort_protocol_id;
-            return;
-        }
-    }
+    auto it = std::find_if(services.cbegin(), services.cend(),
+        [protocol,port](const HostServiceDescriptor &s){ return protocol == s.ipproto and s.port == port; });
+    if (it != services.cend())
+        host_info->snort_protocol_id = (*it).snort_protocol_id;
 }
 bool HostAttributesManager::load_hosts_file(snort::SnortConfig* sc, const char* fname)
 {
     delete next_cache;
-    next_cache = new HostAttributesSharedCache(sc->max_attribute_hosts);
+    next_cache = new HostAttributesSegmentedCache(sc->max_attribute_hosts, sc->segment_count_host);
 
     Shell sh(fname);
     if ( sh.configure(sc, true) )
@@ -157,7 +157,7 @@ bool HostAttributesManager::load_hosts_file(snort::SnortConfig* sc, const char* 
 bool HostAttributesManager::add_host(HostAttributesEntry host, snort::SnortConfig* sc)
 {
     if ( !next_cache )
-        next_cache = new HostAttributesSharedCache(sc->max_attribute_hosts);
+        next_cache = new HostAttributesSegmentedCache(sc->max_attribute_hosts, sc->segment_count_host);
 
     return next_cache->find_else_insert(host->get_ip_addr(), host, true);
 }
@@ -193,7 +193,7 @@ void HostAttributesManager::swap_cleanup()
 void HostAttributesManager::term()
 { delete active_cache; }
 
-bool HostAttributesManager::get_host_attributes(const snort::SfIp& host_ip, uint16_t port, HostAttriInfo* host_info)
+bool HostAttributesManager::get_host_attributes(const snort::SfIp& host_ip, uint16_t protocol, uint16_t port, HostAttriInfo* host_info)
 {
     if ( !active_cache )
         return false;
@@ -201,10 +201,38 @@ bool HostAttributesManager::get_host_attributes(const snort::SfIp& host_ip, uint
     HostAttributesEntry h = active_cache->find(host_ip);
     if (h)
     {
-        h->get_host_attributes(port, host_info);
+        h->get_host_attributes(protocol, port, host_info);
         return true;
     }
     return false;
+}
+
+bool HostAttributesManager::get_host_attributes(const snort::SfIp& host_ip, PktType pkt_type, uint16_t port, HostAttriInfo* host_info)
+{
+    if ( !active_cache )
+        return false;
+
+    uint16_t ipproto = 0;
+
+    switch (pkt_type)
+    {
+        case PktType::TCP:
+            ipproto = SNORT_PROTO_TCP;
+            break;
+    
+        case PktType::UDP:
+            ipproto = SNORT_PROTO_UDP;
+            break;
+    
+        case PktType::ICMP:
+            ipproto = SNORT_PROTO_ICMP;
+            break;
+    
+        default:
+            break;
+    }
+
+    return get_host_attributes(host_ip, ipproto, port, host_info);
 }
 
 void HostAttributesManager::update_service(const snort::SfIp& host_ip, uint16_t port,
@@ -260,7 +288,7 @@ PegCount* HostAttributesManager::get_peg_counts()
 {
     if ( active_cache )
     {
-        LruCacheSharedStats* cache_stats = (LruCacheSharedStats*) active_cache->get_counts();
+        const LruCacheSharedStats* cache_stats = (const LruCacheSharedStats*) active_cache->get_counts();
         host_attribute_stats.hosts_pruned = cache_stats->alloc_prunes;
         host_attribute_stats.total_hosts = active_cache->size();
     }

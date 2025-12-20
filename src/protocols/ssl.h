@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2007-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -21,6 +21,8 @@
 
 #ifndef SSL_H
 #define SSL_H
+
+#include <string>
 
 #include "main/snort_types.h"
 
@@ -52,6 +54,12 @@
 #define SSL_VER_TLS11_FLAG      0x00040000
 #define SSL_VER_TLS12_FLAG      0x00080000
 
+/* Convert 3-byte lengths in TLS headers to integers. */
+#define ntoh3(msb_ptr) \
+    ((uint32_t)((uint32_t)(((const uint8_t*)(msb_ptr))[0] << 16) \
+    + (uint32_t)(((const uint8_t*)(msb_ptr))[1] << 8) \
+    + (uint32_t)(((const uint8_t*)(msb_ptr))[2])))
+
 #define SSL_VERFLAGS \
     (SSL_VER_SSLV2_FLAG | SSL_VER_SSLV3_FLAG | \
     SSL_VER_TLS10_FLAG | SSL_VER_TLS11_FLAG | \
@@ -75,6 +83,8 @@
     SSL_CUR_SERVER_KEYX_FLAG | SSL_CUR_CLIENT_KEYX_FLAG | \
     SSL_UNKNOWN_FLAG)
 
+#define SSL_TLS_METADATA_FINISH_PACKET (SSL_SERVER_KEYX_FLAG | SSL_CLIENT_KEYX_FLAG | SSL_CHANGE_CIPHER_FLAG)
+
 // Flag set when a client uses SSLv3/TLS backward compatibility and sends a
 // SSLv2 Hello specifying an SSLv3/TLS version.
 #define SSL_V3_BACK_COMPAT_V2   0x04000000
@@ -96,6 +106,7 @@
 
 /* Flags for additional info */
 #define SSL_ALERT_LVL_FATAL_FLAG    0x00000001
+#define SSL_TLS_METADATA_PUBLISHED  0x00000002
 
 /* The constants used below are from RFC 2246 */
 
@@ -162,12 +173,20 @@ struct SSL_handshake_t
     uint8_t length[3];
 };
 
+struct SSL_random_t
+{
+    uint32_t gmt_unix_time;
+    uint8_t random_bytes[28];
+};
+
 struct SSL_handshake_hello_t
 {
     uint8_t type;
     uint8_t length[3];
     uint8_t major;
     uint8_t minor;
+    SSL_random_t random;
+    uint8_t session_id_length;
 };
 
 // http://www.mozilla.org/projects/security/pki/nss/ssl/draft02.html
@@ -195,11 +214,54 @@ struct SSLv2_shello_t
     uint8_t minor;
 };
 
-struct SSLV3ClientHelloData
+struct SSLv2_client_master_key_t
+{
+    uint16_t length;
+    uint8_t type;
+    uint8_t cipher_spec[3];
+};
+
+struct SO_PUBLIC SSLV3ClientHelloData
 {
     ~SSLV3ClientHelloData();
     void clear();
     char* host_name = nullptr;
+};
+
+struct SO_PUBLIC SSLV3ServerCertData
+{
+    ~SSLV3ServerCertData();
+    void clear();
+    /* While collecting certificates: */
+    unsigned certs_len = 0;         // (Total) length of certificate(s).
+    uint8_t* certs_data = nullptr;  // Certificate(s) data (each proceeded by length (3 bytes)).
+    /* Data collected from certificates afterwards: */
+    char* common_name = nullptr;
+    int common_name_strlen = 0;
+    char* org_unit = nullptr;
+    int org_unit_strlen = 0;
+    char* issuer_info = nullptr;
+    int issuer_info_strlen = 0;
+    char* subject_info = nullptr;
+    int subject_info_strlen = 0;
+};
+
+struct SO_PUBLIC TLSConnectionParams
+{
+    uint16_t curve = 0;
+    uint16_t cipher = 0;
+    uint16_t selected_tls_version = 0;
+};
+
+struct SO_PUBLIC TLSConnectionData
+{
+    void process(const SSLV3ServerCertData& cert_data);
+    void process(const SSLV3ClientHelloData& client_hello_data);
+    
+    std::string server_name_identifier;
+    std::string subject_info;
+    std::string issuer_info;
+    TLSConnectionParams tls_params;
 };
 
 enum class SSLV3RecordType : uint8_t
@@ -211,6 +273,19 @@ enum class SSLV3RecordType : uint8_t
     SERVER_CERT_REQ = 13,
     SERVER_HELLO_DONE = 14,
     CERTIFICATE_STATUS = 22
+};
+
+/* Usually referred to as a Certificate Handshake. */
+struct ServiceSSLV3CertsRecord
+{
+    uint8_t type;
+    uint8_t length_msb;
+    uint16_t length;
+    uint8_t certs_len[3];  // 3-byte length, network byte order.
+    /* Certificate(s) follow.
+     * For each:
+     *  - Length: 3 bytes
+     *  - Data  : "Length" bytes */
 };
 
 /* Usually referred to as a TLS Handshake. */
@@ -237,8 +312,16 @@ struct ServiceSSLV3ExtensionServerName
     /* String follows. */
 };
 
+struct ServiceSSLV3ExtensionSupportedVersion
+{
+    uint16_t type;
+    uint16_t length;
+    uint16_t supported_version;
+};
+
 /* Extension types. */
 #define SSL_EXT_SERVER_NAME 0
+#define SSL_EXT_SUPPORTED_VERSION 43
 
 #define SSL_V2_MIN_LEN 5
 
@@ -256,6 +339,7 @@ struct ServiceSSLV3ExtensionServerName
 #define SSL_IS_CHELLO(x) ((x) & SSL_CLIENT_HELLO_FLAG)
 #define SSL_IS_SHELLO(x) ((x) & SSL_SERVER_HELLO_FLAG)
 #define SSL_IS_CKEYX(x) ((x) & SSL_CLIENT_KEYX_FLAG)
+#define SSL_IS_CHANGE_CIPHER(x) ((x) & SSL_CHANGE_CIPHER_FLAG)
 #define SSL_IS_APP(x) (((x) & SSL_SAPP_FLAG) || ((x) & SSL_CAPP_FLAG))
 #define SSL_IS_ALERT(x) ((x) & SSL_ALERT_FLAG)
 #define SSL_CLEAR_TEMPORARY_FLAGS(x) (x) &= ~SSL_STATEFLAGS
@@ -272,12 +356,23 @@ struct ServiceSSLV3ExtensionServerName
 
 namespace snort
 {
-uint32_t SSL_decode(
+
+enum ParseHelloResult : uint8_t
+{
+    SUCCESS = 0,
+    FRAGMENTED_PACKET = 1,
+    FAILURE = 2
+};
+
+SO_PUBLIC uint32_t SSL_decode(
     const uint8_t* pkt, int size, uint32_t pktflags, uint32_t prevflags,
     uint8_t* alert_flags, uint16_t* partial_rec_len, int hblen, uint32_t* info_flags = nullptr,
-    SSLV3ClientHelloData* data = nullptr);
+    SSLV3ClientHelloData* data = nullptr, SSLV3ServerCertData* server_cert_data = nullptr, TLSConnectionParams* tls_connection_params = nullptr);
 
-    void parse_client_hello_data(const uint8_t* pkt, uint16_t size, SSLV3ClientHelloData*);
+    ParseHelloResult parse_client_hello_data(const uint8_t* pkt, uint16_t size, SSLV3ClientHelloData*);
+    ParseHelloResult parse_server_hello_data(const uint8_t* pkt, uint16_t size, TLSConnectionParams*);
+    bool parse_server_certificates(SSLV3ServerCertData* server_cert_data);
+    bool parse_server_key_exchange(const uint8_t* pkt, uint16_t size, TLSConnectionParams*);
 
 SO_PUBLIC bool IsTlsClientHello(const uint8_t* ptr, const uint8_t* end);
 SO_PUBLIC bool IsTlsServerHello(const uint8_t* ptr, const uint8_t* end);

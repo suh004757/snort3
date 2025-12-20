@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -62,6 +62,7 @@ bool Classification::convert(std::istringstream& data_stream)
     if (!(data_stream >> priority))
         return false;
 
+    // coverity[tainted_scalar]
     table_api.add_option("priority", priority);
     return true;
 }

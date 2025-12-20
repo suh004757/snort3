@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -42,6 +42,8 @@ public:
 
     T get(T);
     bool put(T);
+
+    T* grab_store(int& ix);
 
     int count();
     bool full();
@@ -110,6 +112,16 @@ bool Ring<T>::put(T v)
     *p = v;
     push();
     return true;
+}
+
+template <typename T>
+T* Ring<T>::grab_store(int& ix)
+{
+    int i = logic.read();
+    if ( i < 0 )
+        return nullptr;
+    ix = i;
+    return store;
 }
 
 template <typename T>

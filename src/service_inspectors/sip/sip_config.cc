@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2011-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -40,7 +40,6 @@ static SIPMethodNode* SIP_AddMethodToList(
 
 /*
  *  method names defined by standard, 14 methods defined up to Mar. 2011
- *  The first 6 methods are standard defined by RFC3261
  */
 
 SIPMethod StandardMethods[] =
@@ -59,10 +58,17 @@ SIPMethod StandardMethods[] =
     { "message", SIP_METHOD_MESSAGE },
     { "notify", SIP_METHOD_NOTIFY },
     { "prack", SIP_METHOD_PRACK },
+    { "publish", SIP_METHOD_PUBLISH },
+    { "replace", SIP_METHOD_REPLACE },
     { nullptr, SIP_METHOD_NULL }
 };
 
 static SIPMethodsFlag currentUseDefineMethod = SIP_METHOD_USER_DEFINE;
+
+void reset_currentUseDefineMethod()
+{
+    currentUseDefineMethod = SIP_METHOD_USER_DEFINE;
+}
 
 static int SIP_findMethod(const char* token, SIPMethod* methods)
 {
@@ -75,22 +81,6 @@ static int SIP_findMethod(const char* token, SIPMethod* methods)
         i++;
     }
     return METHOD_NOT_FOUND;
-}
-
-/*
- *  The first 6 methods are standard defined by RFC3261
- *  We use those first 6 methods as default
- *
- */
-void SIP_SetDefaultMethods(SIP_PROTO_CONF* config)
-{
-    int i;
-    config->methodsConfig = SIP_METHOD_DEFAULT;
-    for (i = 0; i < 6; i++)
-    {
-        SIP_AddMethodToList(StandardMethods[i].name,
-            StandardMethods[i].methodFlag, &config->methods);
-    }
 }
 
 /********************************************************************
@@ -120,7 +110,7 @@ void SIP_ParseMethods(const char* cur_tokenp, uint32_t* methodsConfig, SIPMethod
     // Check whether this is a standard method
 
     i_method = SIP_findMethod(cur_tokenp, StandardMethods);
-    if (METHOD_NOT_FOUND != i_method )
+    if (METHOD_NOT_FOUND != i_method and StandardMethods[i_method].methodFlag > 0)
     {
         *methodsConfig |= 1 << (StandardMethods[i_method].methodFlag - 1);
         SIP_AddMethodToList(cur_tokenp, StandardMethods[i_method].methodFlag, pmethods);
@@ -198,9 +188,9 @@ SIPMethodNode* SIP_AddUserDefinedMethod(
         }
         i++;
     }
-    if (currentUseDefineMethod > SIP_METHOD_USER_DEFINE_MAX)
+    if (currentUseDefineMethod > SIP_METHOD_USER_DEFINE_MAX or currentUseDefineMethod <= SIP_METHOD_NULL)
     {
-        ParseError("Exceeded max number of user defined methods \n");
+        ParseError("Invalid user defined methods \n");
         return nullptr;
     }
     *methodsConfig |= 1 << (currentUseDefineMethod - 1);

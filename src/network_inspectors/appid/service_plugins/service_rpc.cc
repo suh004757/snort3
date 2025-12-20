@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -163,22 +163,27 @@ struct ServiceRPCReply
 
 #pragma pack()
 
-struct ServiceRPCData
+class ServiceRPCData : public AppIdFlowData
 {
+public:
+    explicit ServiceRPCData(RPCState state): state(state)
+    { }
+    ~ServiceRPCData() override = default;
+
     RPCState state;
-    RPCTCPState tcpstate[APP_ID_APPID_SESSION_DIRECTION_MAX];
-    RPCTCPState tcpfragstate[APP_ID_APPID_SESSION_DIRECTION_MAX];
-    uint32_t program;
-    uint32_t program_version;
-    uint32_t procedure;
-    uint32_t xid;
-    IpProtocol proto;
-    uint32_t tcpsize[APP_ID_APPID_SESSION_DIRECTION_MAX];
-    uint32_t tcpfragpos[APP_ID_APPID_SESSION_DIRECTION_MAX];
-    uint32_t tcpauthsize[APP_ID_APPID_SESSION_DIRECTION_MAX];
-    uint32_t tcppos[APP_ID_APPID_SESSION_DIRECTION_MAX];
-    uint8_t tcpdata[APP_ID_APPID_SESSION_DIRECTION_MAX][RPC_MAX_TCP_PACKET_SIZE];
-    int once;
+    RPCTCPState tcpstate[APP_ID_APPID_SESSION_DIRECTION_MAX] = {};
+    RPCTCPState tcpfragstate[APP_ID_APPID_SESSION_DIRECTION_MAX] = {};
+    uint32_t program = 0;
+    uint32_t program_version = 0;
+    uint32_t procedure = 0;
+    uint32_t xid = 0;
+    IpProtocol proto = {};
+    uint32_t tcpsize[APP_ID_APPID_SESSION_DIRECTION_MAX] = {};
+    uint32_t tcpfragpos[APP_ID_APPID_SESSION_DIRECTION_MAX] = {};
+    uint32_t tcpauthsize[APP_ID_APPID_SESSION_DIRECTION_MAX] = {};
+    uint32_t tcppos[APP_ID_APPID_SESSION_DIRECTION_MAX] = {};
+    uint8_t tcpdata[APP_ID_APPID_SESSION_DIRECTION_MAX][RPC_MAX_TCP_PACKET_SIZE] = {};
+    int once = 0;
 };
 
 #define RPC_PORT_PORTMAPPER 111
@@ -324,7 +329,7 @@ static bool  validate_and_parse_universal_address(string& data, uint32_t &addres
     string tok;
     while (getline(tokenizer, tok, '.'))
     {
-        if (!all_of(tok.begin(), tok.end(), ::isdigit))
+        if (!all_of(tok.begin(), tok.end(), ::isdigit) || tok.length() > 3 || tok.empty())
             return false;
         int tmp = stoi(tok);
         if (tmp > 255)
@@ -403,12 +408,12 @@ int RpcServiceDetector::validate_packet(const uint8_t* data, uint16_t size, Appi
         rd->program_version = ntohl(call->program_version);
         rd->procedure = ntohl(call->procedure);
         tmp = ntohl(call->cred.length);
-        if (sizeof(ServiceRPCCall)+tmp > size)
+        if (sizeof(ServiceRPCCall) > (tmp > size ? 0 : size - tmp))
             return APPID_NOT_COMPATIBLE;
         data += (sizeof(ServiceRPCCall) - sizeof(ServiceRPCAuth)) + tmp;
         a = (const ServiceRPCAuth*)data;
         tmp = ntohl(a->length);
-        if (tmp+sizeof(ServiceRPCAuth) > (unsigned)(end-data))
+        if (sizeof(ServiceRPCAuth) > (tmp > (unsigned)(end-data) ? 0 : (unsigned)(end-data) - tmp))
             return APPID_NOT_COMPATIBLE;
         data += sizeof(ServiceRPCAuth) + tmp;
         if (rd->program >= 0x60000000)
@@ -418,13 +423,13 @@ int RpcServiceDetector::validate_packet(const uint8_t* data, uint16_t size, Appi
         case RPC_PROGRAM_PORTMAP:
             if (rd->program_version == 3 and rd->procedure == RPC_BIND_PORTMAP_GETADDR)
             {
-                if (sizeof(ServiceRPCCall) + PROGRAM_LENGTH + VERSION_LENGTH + sizeof(NetId) > size)
+                if ((PROGRAM_LENGTH + VERSION_LENGTH + sizeof(NetId)) > (unsigned)(end - data))
                     return APPID_NOT_COMPATIBLE;
                 data += (PROGRAM_LENGTH + VERSION_LENGTH);
                 const NetId* net_id = (const NetId*) data;
                 tmp = ntohl(net_id->length);
-                if (tmp == 0 or (sizeof(ServiceRPCCall) + PROGRAM_LENGTH + VERSION_LENGTH +
-                    sizeof(NetId) + tmp > size))
+                if (tmp == 0 or ((sizeof(ServiceRPCCall) + PROGRAM_LENGTH + VERSION_LENGTH +
+                    sizeof(NetId)) > (tmp > size ? 0 : size - tmp)))
                     return APPID_NOT_COMPATIBLE;
 
                 data += sizeof(NetId);
@@ -457,7 +462,7 @@ int RpcServiceDetector::validate_packet(const uint8_t* data, uint16_t size, Appi
         if (rd->xid != reply->header.xid && rd->xid != 0xFFFFFFFF)
             return APPID_NOMATCH;
         tmp = ntohl(reply->verify.length);
-        if (sizeof(ServiceRPCReply)+tmp > size)
+        if (sizeof(ServiceRPCReply) > (tmp > size ? 0 : size - tmp))
             return APPID_NOMATCH;
         data += sizeof(ServiceRPCReply) + tmp;
         tmp = ntohl(reply->reply_state);
@@ -478,12 +483,12 @@ int RpcServiceDetector::validate_packet(const uint8_t* data, uint16_t size, Appi
             case RPC_PROGRAM_PORTMAP:
                 if (rd->program_version == 3 and rd->procedure == RPC_BIND_PORTMAP_GETADDR)
                 {
-                    if ((sizeof(ServiceRPCReply) + sizeof(UniversalAddress)) > size)
+                    if (sizeof(UniversalAddress) > (unsigned)(end-data))
                         return APPID_NOMATCH;
                     const UniversalAddress* u_addr = (const UniversalAddress*) data;
                     tmp = ntohl(u_addr->length);
-                    if (tmp == 0 or
-                        ((sizeof(ServiceRPCReply) + sizeof(UniversalAddress) + tmp) > size))
+                     if (tmp == 0 or 
+                        (sizeof(ServiceRPCReply) + sizeof(UniversalAddress)) > (tmp > size ? 0 : size - tmp))
                         return APPID_NOMATCH;
                     uint32_t address = 0;
                     uint16_t port = 0;
@@ -564,7 +569,6 @@ int RpcServiceDetector::validate_packet(const uint8_t* data, uint16_t size, Appi
 
 int RpcServiceDetector::rpc_udp_validate(AppIdDiscoveryArgs& args)
 {
-    static char subname[64];
     ServiceRPCData* rd;
     AppIdServiceSubtype sub;
     AppIdServiceSubtype* subtype;
@@ -585,9 +589,8 @@ int RpcServiceDetector::rpc_udp_validate(AppIdDiscoveryArgs& args)
     rd = (ServiceRPCData*)data_get(args.asd);
     if (!rd)
     {
-        rd = (ServiceRPCData*)snort_calloc(sizeof(ServiceRPCData));
-        data_add(args.asd, rd, &snort_free);
-        rd->state = (dir == APP_ID_FROM_INITIATOR) ? RPC_STATE_CALL : RPC_STATE_REPLY;
+        rd = new ServiceRPCData((dir == APP_ID_FROM_INITIATOR) ? RPC_STATE_CALL : RPC_STATE_REPLY);
+        data_add(args.asd, rd);
         rd->xid = 0xFFFFFFFF;
     }
 
@@ -611,6 +614,7 @@ done:
             }
             else if (program)
             {
+                char subname[64];
                 snprintf(subname, sizeof(subname), "(%u)", program);
                 sub.service = subname;
                 subtype = &sub;
@@ -655,7 +659,6 @@ int RpcServiceDetector::rpc_tcp_validate(AppIdDiscoveryArgs& args)
     const ServiceRPCCall* call;
     const ServiceRPCReply* reply;
 
-    static char subname[64];
     AppIdServiceSubtype sub;
     AppIdServiceSubtype* subtype;
     uint32_t program = 0;
@@ -671,9 +674,8 @@ int RpcServiceDetector::rpc_tcp_validate(AppIdDiscoveryArgs& args)
     rd = (ServiceRPCData*)data_get(args.asd);
     if (!rd)
     {
-        rd = (ServiceRPCData*)snort_calloc(sizeof(ServiceRPCData));
-        data_add(args.asd, rd, &snort_free);
-        rd->state = RPC_STATE_CALL;
+        rd = new ServiceRPCData(RPC_STATE_CALL);
+        data_add(args.asd, rd);
         for (ret=0; ret<APP_ID_APPID_SESSION_DIRECTION_MAX; ret++)
         {
             rd->tcpstate[ret] = RPC_TCP_STATE_FRAG;
@@ -958,7 +960,8 @@ inprocess:
             }
             else if (program)
             {
-                sprintf(subname, "(%u)", program);
+                char subname[64];
+                snprintf(subname, sizeof(subname), "(%u)", program);
                 sub.service = subname;
                 subtype = &sub;
             }

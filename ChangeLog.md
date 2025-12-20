@@ -1,3 +1,1084 @@
+2025-11-24: 3.10.0.0
+
+* appid: ftp parsing bounds check
+* appid: ignore empty strings in ssl lookup api
+* dce_rpc: changed copy to move
+* dns: add counters for different DNS flavors
+* extractor: add quic extractor
+* extractor: fix cppcheck errors
+* file_api: copy cacheable property to new context from cached context and use filecontext from cache, only if the entry is marked as cacheable
+* http_inspect: rename request and response buffers
+* ips_options: make pcre match data thread specific
+* main: Retry queue timeout option added
+* mp_data_bus: unsubscribe API
+* opcua: adding support for opcua
+* opcua: inspector documentation
+* packet_io: changes in active_packet_trace_test
+* reload: make proc_stats thread_local
+* ssh: support fields for extractor
+
+2025-11-05: 3.9.7.0
+
+* appid: add multi-stream support for DNS
+* appid: fix high inspected packets count
+* appid: fix printf args
+* appid: fix ssh service detection with dropped packets
+* appid, http_inspect, dns: add support for DNS over HTTPS and DNS over QUIC
+* appid: ignore arcserve so dcerpc protocol is used when syncing to flow service
+* appid: more restrictive checks for DNS client detection
+* appid: SNI and CNAME patterns matching fix
+* appid: solve coverity warnings
+* appid: suppress false positive coverity warning
+* build: only enable libml for supported versions
+* codec: fix byte math, codec coverity issues
+* dce_rpc: checking out of bounds
+* detection_engine: use const where possible
+* filters: resolve lock issues, 2k38 issues in rate_filter and sfthd
+* flow: new pegs and packet tracer log for flow prune
+* ha: guard against negative shift
+* hash: add FNV-1a hash
+* http_inspect: add waf buffers
+* http_inspect: partial inpection on start line
+* imap: parse_command OOB fix
+* js_norm: prevent memory leak when temp buffer was processing
+* log: increase max length of LogMessage output.
+* memory: resolve race condition on global stats
+* mp_data_bus: fixing coverity issues
+* perf_monitor: don't decrement index if already zero
+* perf_monitor: fix minor issue with int overflow
+* pop: fixing OOB in pop_paf search_for_command
+* rna: use std::move on RnaTracker to move instead of copying
+* s7commplus: out of bounds check during decode
+* sfthd: fix issues with printf type specifier, cppcheck issues
+* snort2lua: use std::move where possible
+* snort_ml: add mpse and lru cache
+* ssl: SSL extractor event
+* stream: add additional lock/unlock when we do extra_data_log
+* stream, loggers: use std::move where possible
+* stream: remove lock on extra_data_log as it is only changed at Analyzer startup
+* stream_tcp: copy all layers from original packet during pseudo packet creation
+* stream_tcp: enhance rst validation to follow RFC 5961 recommendations
+
+2025-10-06: 3.9.6.0
+
+* actions: fix integer underflow in ips_actions pegcount aggregation
+* appid: add setUserDetectorDataItem lua detector API
+* appid: fixed crash in stats manager
+* appid: fix http content processing
+* appid: fixing loop inside nntp validate data
+* appid: retain the shadow traffic status after detector reload
+* appid: standardize variable types in user data map unit test
+* codecs: fix encode for pppoe and ppp
+* control: fix potential buffer overrun by properly checking return of vsnprintf.
+* dce_rpc: clear rule options before freeing the buffer
+* dce-rpc: proper proto-bits not set in DCE2_GetRpkt which causes assertion fail in u2 logger
+* dce_rpc: reassembling out of bounds packets
+* decoder: improved decoding fails error message on tracer
+* decompress: added check for mini_fat_persector to not to be zero
+* decompress: fixed VBA decompression unhandled mem alloc exception
+* file_api: file cache sharing to use ref count for file inspector
+* file_api: set file size when file size is middle and data flushed
+* flow: continue retrying when the retry processing is still pending
+* host_tracker: acquire lock on host tracker cache before read access of member variables
+* host_tracker: iterate over network protocol vectors with reverse iterators instead of while loop
+* http_inspect,pub_sub: provide an API in HttpEvent to find whether the HTTP response is using a supported encoding type.
+* log: use batched logger for all kinds of log messages in prod when log_buffer config enabled
+* main: add message when unable to set affinity
+* memory: combine main and first pkt thread memory stats; resolve race condition
+* module_manager: use std::move to improve performance when assigning string variables
+* pub_sub: add quic logging events
+* s7comm: added stream splitter abort checks
+* stream: do not clear a session on a rebuilt packet
+* stream_tcp: do not generate established event on RST if 3whs is not complete
+* trace: print n-tuple for other packet types with IP layer set
+
+2025-09-03: 3.9.5.0
+
+* appid: first packet API fixes for using asd instead of odp
+* appid: fix multiple mdns issues
+* appid: move tls metadata handling into single place
+* codecs: override default encode for ciscometadata codec
+* control: fix heap-use-after-free in is_local
+* decompress: add unit test for vba decompression - infinite loops, divide-by-zero, integer overflow and out-of-bound
+* file_api: clear file meta group before setting it during reload
+* flow: clear flow ref in pkt on stale flow cleanup
+* helpers: add syscall to flush new data written by SigSafePrinter to disk
+* http_inspect: partial inspection for headers
+* http_inspect: publish OPPORTUNISTIC_TLS
+* imap: abort fallback functionality
+* mp_dbus: make MPDataBusModule stats thread safe
+* protocols: add sanity checks for tcp and ipv4 options to prevent out-of-buffer access
+* ssl: fix unit test for OpenSSL v3+
+* watchdog: replace watchdog command with atomic kicking from packet threads
+
+2025-08-10: 3.9.3.0
+
+* appid: accounting for tmp offset in RPC
+* appid: change appid_shadow_traffic_status to atomic for thread safety
+* appid: combined host pattern matchers
+* appid: fix ASAN issue in AppIdHttpSession::set_req_body_field
+* appid: fix out-of-bounds caused by strncat in identify_user_agent
+* appid: getting packet from event than from detectionengine
+* appid: out-of-range readings fix
+* appid: prevent out_of_range and invalid_argument in rpc
+* appid: rpc integer overflow fix
+* build: enable exporting compile commands
+* dce_rpc: checked for integer overflow of smb_hdr + next_command_offset
+* dce_rpc: checking integer overflow on data_offset + data_length
+* detection: extract children-related evaluation logic into separated functions
+* detection: extract current node evaluation logic into separated function
+* detection: fix compile warnings in detection_options.cc
+* file_api: multi-process snort file cache crash fix
+* file_api: multi process snort file cache sharing crash fix
+* helpers: ringLogic framework updated to use atomic than volatile
+* http_inspect: add peg count for when published body has hit the requested max size
+* iec104: fallback functionality for abort scenario
+* logger: add batched logger to improve packet_tracer output performace
+* logger: add cpu affinity for log writer thread
+* main: notify DAQ via ioctl message when a packet is injected
+* mime: fix out-of-bounds in case of short boundary chunks
+* packet_tracer: file output will not be using batched logger
+* service_inspectors: Added random base file id generation for imap/pop/smtp.
+* smtp: fix overflow caused by tls data processing in smtp
+* stream_tcp: add splitter restart function, restart when hole skipped by AtomSplitter
+* stream_tcp: fix issues with skipping seglist holes in ids mode
+* stream_tcp: when reassembly is disable/ignored update rcv_nxt to left edge of first hole or to end of seglist
+* vba_decompress: avoiding heap buffer overflows
+* vba_decompress: exception handled
+
+2025-07-20: 3.9.2.0
+
+* build: fix comparison of empty integers. Thanks to Hatix Ntsoa.
+* cip: cip inspector fallback functionality
+* extractor: modify JSON Formatter to improve performance
+* file_api: multi instance snort related file cache sharing
+* flow: watchdog kick in dump flow summary
+* hash: ensure that find_else_create functions set is_new field in all cases
+* hash: return cache size from remove so new size check can be atomic
+* http_inspect: parameter name change from partial_depth to partial_depth_body
+* http_param: clear body http_param after each flush
+* main: do not start Analyzer if codec manager doesn't match any codec
+* modbus: modbus paf abort
+* stream_tcp: separate logs and counters for left and right invalid sequence numbers
+
+2025-06-29: 3.9.1.0
+
+* appid: appid_debug_test and critical log fix
+* appid: broadcast command for third party tfini during tterm rather than doing it sequentially
+* appid: differentiate between request and response DNS host
+* appid: fixed APPID_LOG macro for correct usage of log_level
+* appid: fixed stash issue by fixing publishing shadow traffic
+* appid: fix tcp dns multiple transaction support
+* appid: queue analyzer command for third party setup during appid id tinit and stagger packet threads during third party tinit
+* appid: sync flow service with protocol based detection
+* binder, flow, framework: add a facility to block binding based on a do_not_decrypt flow flag and inspector can_decrypt method
+* build: address coverity warnings
+* connectors: add buffered output to std_connector
+* connectors: add redirect option to print to a file
+* connectors: give name to flusher thread
+* connectors: rebuild readers as they might be outdated at exit
+* connectors: rename text log field
+* connectors: set affinity for flusher thread
+* dns: handle multi DNS transactions one TCP connection
+* extractor: add context logging event for notice
+* helpers: add 1-reader-1-writer ring buffer
+* helpers: fix JSON stream flags after escaping
+* http_inspect: add support for partial_depth configuration option
+* main: clarify the DAQ verdict for inject
+* mime: fix crash in folding right after colon
+* mime: fix eol search and add unit tests
+* mp_dbus: transfer ownership of MPDataBus to new config during reload
+* mp_unix_transport: refactored socket reconnect
+* mp_unix_transport: use shared mutex in message processing
+* profiler: add note for total percentage for profiler_dump
+* ssl: fix integer underflow in certificate parsing
+* unixdomain_connector: explicit include of select.h
+
+2025-05-28: 3.9.0.0
+
+* codec, flow: make mpls layers in flow pointers to save memory
+* flow: use vector and binary search for flow data and stash
+* managers, profiler, stream: fix glibc debug and assertion issues
+
+2025-05-26: 3.8.1.0
+
+* analyzer: print DAQ input specification next to its message
+* build: set CMake minimal version to 3.5
+* extractor: support conn.log history field
+* file_api: introduced atomicity for is_file_service_enabled
+* flow: add id_offset to filenames created by stream.dump_flows()
+* flow: add option to move excess flows to allowlist
+* flow: always count stale packets, only drop if that is enabled by config, set default value for drop_stale_packets to false (disabled)
+* flow: implement a per flow check of the packet timestamp and drop packets if the timestamp is earlier than the timestamp of the previous packet
+* http2_inspect: rid of removed base template
+* http2_inspect: rid of removed base template in unit tests
+* main: change process_id to a global var such that we don't require constant access to the SnortConfig
+* main: remove snort cpu command output from log
+* protocol: add ESP to valid next headers in IPv6
+* pub_sub: get all headers, response str and method from HttpEvent
+* rna: coverity fixes
+* snort2lua: add include for cstdint to provide standard c++ integer types
+* stream: detection of gaps in packet stream
+* stream_tcp: deprecate the reassemble_async configuration option
+* stream_tcp: do not purge seglist data on held packet retransmit
+* stream_tcp: print stream_tcp state upon hitting queue_limits
+* telnet: handle ayt commands in splitter
+
+2025-05-08: 3.8.0.0
+
+* framework: make alias name internal to inspector instance
+* managers: update formatting
+* packet_io: add trace logs when injecting packets
+
+2025-05-07: 3.7.4.0
+
+* appid: fixed crash while printing appid debug
+* appid: multiprocess init for appid third-party syncevents
+* build: apply workaround only for lower versions of LuaJIT. Thanks to Michael Cho for reporting the issue.
+* extractor: add weird and notice logging
+* extractor: extend dns support
+* extractor: support conn.log orig_bytes, resp_bytes
+* flow: don't offset flow instance number by 1 when printing flows
+* http_inspect: add dynamic length-limited publishing of request and response body
+* mp_data_bus: adding peg stats and socket commands for multiprocess databus
+* mp_data_bus: core logic for multi-process databus
+* mp_data_bus: standartize data types
+* mp_unix_transport: clang compilation fix for multiprocess
+* mp_unix_transport: multiprocess_transport plugin type, implementation of unix domain name based multiprocess transport
+
+2025-04-20: 3.7.3.0
+
+* appid: added caching for dns detector
+* appid: fixed unknown payload case for domain fronting
+* control: fix data race in ControlConn touch method
+* dns: handle multi transaction-IDs in single DNS-UDP flow
+* extractor: enable TSV(Tab-Separated Values) formatting
+* extractor: extend dns logging
+* extractor: fix static checker warning
+* extractor: make parsing more strict
+* extractor: simplify CSV logger implementation and add configurable delimiter
+* filters: initialize struct fields when instance is defined
+* flow: fix coverity SWAPPED ARGUMENTS and Y2K38_SAFETY issues
+* helpers: validate input from conf file to verify port number string is valid digits
+* host_tracker: recode while loop to avoid bogus coverity infinite loop warning
+* http2_inspect: added settings_max_frame_size parameter and built-in rule 121:44 to check for max frame size
+* http: initialize class member variables in the ctor
+* ips_options: allocate large buffer for base64 decode from heap instead of on stack
+* loggers: allocate large buffer for writing unified2 extra data from heap instead of stack
+* main: added show_snort_packet_latency() help command support
+* main: do not collect configurations for utility shells
+* main: redirect stdin, stdout, stderr to /dev/null with the freopen system call
+* main: refactor signal handling switch statement, return codes and FatalError
+* managers: use std::move to pass shared ptr to new owner to avoid a copy
+* packet_capture: rename pcaps and change default values
+
+2025-03-30: 3.7.2.0
+
+* appid: added flag to inspect out-of-order packets
+* appid: modified shadow traffic status to default
+* connectors: new unix domain connector
+* dce_rpc: ignoring false positives and fixing spell checks
+* dns: pass packet in DnsResponseEvent
+* dump_config: include PID into dump file name
+* file_api: making current_context as nullptr before it gets the value of ctx and removing redundant check
+* imap:pop: delete if expression that compared session flag to the packet_flag filed
+* main: initialize openssl at startup
+* packet_capture: support packet capture limit and location
+* packet_capture: use existing util function to check directory path
+* pub_sub: basic framework with skeleton APIs multiprocess databus
+* stream_tcp: eliminate redundant calls to initialize the normalizer policy
+* stream_tcp: initialize each tracker's normalizer for missed 3whs behavior invidually when the initial packet is processed by the tracker
+* stream_tcp: make member variables private to improve tracker class encapsulation
+* stream_tcp: only allow legacy OS and FIRST normalizer policies to be configurable. Proxy and missed 3whs modes are determined dynamically per flow
+* stream_tcp: reduce verbosity of packet tracer log messages for normalizer initialization actions
+* stream_tcp: rename OS policy names to prevent conflict with existing macros
+* stream_tcp: split StreamPolicy enum into enums specific to normalization and to overlap resolution
+* unified2: add packet dump to unified event with reassembled udp packet
+
+2025-03-11: 3.7.1.0
+
+* appid: added publishing of domain fronting event
+* appid: adding general appid support and encrypted dns
+* appid: adding log while creating third party context to monitor hanging
+* appid: change get_appid_session_api to use the stash
+* appid: convert appid flow data to use objects
+* appid: fixes for coverity and cppcheck issues
+* appid: implemented domain fronting support for shadow traffic
+* appid: implemented support for shadow traffic evasive vpn & multihop proxy
+* build: add version check for numactl
+* copyright: update year to 2025
+* detection: fix leave_group call which should be against current packet only
+* extractor: add configuration option for time formatting
+* extractor: add escaping for special characters
+* extractor: add support for file name and type for mime
+* extractor: add tenant id as common field
+* extractor: add time formatting in loggers
+* extractor: dns support
+* extractor: fix spelling
+* extractor: print null for fields that require missing packet context
+* extractor: remove obsolete includes
+* file_api: add log message for reset ctx
+* file_api: file event generated for asymmetric flow
+* file_api, http_inspect: add info about partial download to FileInfo
+* file_api: making sha256 point to null to avoid dangling cases
+* file_api: setting current file data inside mutex with file data received before accessing it
+* ftp_telnet: flow data creation when port command is issued for active ftp
+* helpers: add missing include for unit tests
+* ips: fix tsan issue with logging rule tree construction
+* main: allow toggling generation of instance_map output
+* main: snort --create-pidfile cmd line parameter update and support for --max-peers command line parameter implemented
+* network_inspectors: rename kaizen to snort_ml
+* pub_sub: add ips rule event for extractor
+* pub_sub: changes for domain faking for shadowtraffic_aggregator
+* snort_ml: build models into a BinaryClassifierSet
+* stream_tcp: changed asymmetric flows counter increment conditions
+* thread_config: add option for setting NUMA memory policy
+* thread_config: fix numa build issue
+* utils: add is_directory_path
+
+2025-02-04: 3.7.0.0
+
+* extractor: add default filter
+* extractor: add logging constraints
+* framework: add interface to warn about reaching limit of ips opt re-usage
+* framework: bump base API version
+* framework: bump ips option version
+* ips_options: warn about excessive detection options
+
+2025-02-03: 3.6.3.0
+
+* appid: added check for brute force manager presence
+* dump_config: implement dump config generation in a file
+* extractor: add handling for connector creation failure
+* extractor: support connection logs
+* file: malware and file events when action changed from block malware to cloud malware lookup event
+* file: retrying the packet when file cache is full
+* flow: add command that dumps only flow summaries
+* framework: remove inspector slot and use get_instance_id instead
+* ftp_telnet: only add expected flows when the daq_msg field in the control packet is not null.
+* hosts: added check to verify ip protocol match on hosts lookup
+* main: add thread_id in instance_mapping output file
+* main: acquire TSC time scale at the startup
+* mercury: telemetry file changes for multiprocess snort
+* packet_io: check the DAQ_Msg_h parameter on api calls and return an error code when it is a null pointer
+* perf_monitor: update structure clearing to C++ method
+* perf_monitor: update flow state value reset
+
+2025-01-19: 3.6.2.0
+
+* appid: adding thresholds to brute-force detection
+* appid: optimised appid logs and trace
+* cmake: modification to search custom jemalloc first
+* data_bus: fix publisher registration data races
+* data_bus: remove unsubscribe methods
+* doc: stylize dependency names in README.md
+* file_api: add pending expire time reset for FileInfo
+* flow: use timeout set on flow rather than using configured timeout
+* hyperscan: fix debug log tsan issue
+* ips: add access to Event references
+* ips_options: ips_content.cc given width and endian parameters for simpler multi-byte char matches
+* ips: update pcre to pcre2
+* js_norm: add stoi out of range exception handling
+* main: support an instance ID dump per-thread
+* pcap: filter Geneve encapsulated packets using inner headers
+* pub_sub: implemented header defintions for shadow traffic aggregator
+* ssl: added length check for cert data processing
+* stream_tcp: evaluate flush policy on asymmetric connections when the connection closes or the tcp session is cleared
+* stream_tcp: initialize 3whs normalizer for peer tracker separately
+* tcp_pdu: rename to tlv_pdu
+* utils: add new header/wrapper for pcre2 code unit width
+
+2024-12-22: 3.6.1.0
+
+* appid: enhanced control error message with additional info
+* build: include/exclude snort_ml module conditionally
+* dns: adding fallback functionality
+* file_api: add re_eval flag to fileinfo
+* inspector_manager: refactored instrumentation code of connection profiling
+* log: print all warnings before command line is parsed
+* main: improve logging reload_config arguments
+* pop: adding wrong bytes threshold to determine if pop splitter should fallback
+* smtp: smtp inspector fallback functionality for invalid commands and responses
+* stream_tcp: refactor tcp reasseabler class structure and init to avoid thread data race scenarios
+
+2024-12-03: 3.6.0.0
+
+* analyzer: add logging for resource tuning progress
+* appid: adding full path to read list of lua detectors
+* build: update docs about the bump of C++ compiler supported feature set requirement
+* connectors: add std I/O connector and connector API update
+* connectors: fix cppcheck warning in std_connector test
+* extractor: update logger
+* file_api: add unit tests for fileinfo methods
+* flow: publish flow end event
+* http_inspect, mime: add hostname and url for http with mime
+* http_inspect: remove semicolon http_param delimiter
+* ips_options: update module::begin method and reset 'relative' flag
+* main: remove mutex from snort command to show snort cpu
+
+2024-11-18: 3.5.2.0
+
+* decompress: handle ZIP central directory
+* doc: add extractor logging feature
+* extractor: add ftp service implementation
+* extractor: add imaginary transaction event to FTP
+* extractor: add user field
+* extractor: enable logging for FTP aggregated event
+* extractor: event handlers subscribe by themselves
+* extractor: fix memory management
+* extractor: include type support header explicitly
+* extractor: introduce flow data
+* extractor: log on last response
+* extractor: move extractor event out of snort namespace
+* extractor: refactor code
+* extractor: update dev_notes.txt
+* file_api: add helper methods to unset filename and reset sha
+* ftp: reset cmd_size when reset cmd_str
+* sip: parse all the SIP methods defined
+* stream_tcp: initialize the daq_instance field in the Packet instance allocated for a meta-ack to the value from the wire packet
+* thread: get_relative_instance_number now zero-based
+
+2024-11-06: 3.5.1.0
+
+* appid: add new api to check if service is over quic
+* appid: add tls_version capture in appid_session
+* appid: implement an API that allows users to specify values for data items used in lua detectors
+* appid: unit-test added for is_service_over_quic
+* doc: add details regarding RTN evaluation
+* flow: new allowlist LRU
+* http2_inspect: handle multiple cookie header fields
+* js_norm: add cross-PDU PDF token reassembly
+* side_channel: fix compiler warning in side channel formatting test
+* smtp: fixing the processing of SMTP response in case of encrypted traffic
+* stream: add thread instance number to dump_flows control command output
+* stream_tcp: pass tracker and seglist to TcpReassembler\* as refs, define dummy tracker & seglist for use by TcpReassemblerIgnore
+* stream_tcp: when queue limit thresholds are exceeded in IDS mode on asymmetric connections only skip a hole at the beginning of the seglist before flushing
+
+2024-10-20: 3.5.0.0
+
+* connectors: fix tsan warning in tcp connector
+* framework: update connector interface
+* main: move connectors initialization from SideChannel
+* managers: update connector manager
+
+2024-10-20: 3.4.0.0
+
+* appid: reading and loading only required lua detectors for regtests
+* extractor: add support for body length, info_code/msg, filename, proxied
+* file_api,http_inspect: extract and set hostname for file processing
+* ftp_telnet: add filename for ftp file processing
+* ips: ignore proto when service supersedes ports
+* js_norm: allow processing complex nested PDF objects
+* main: change help command to print in alphabetical order.
+* main: implement function to grab relative process id
+* main: suppress cppcheck issue
+* packet_io: set the flow state to block when forcing the session block
+* perf_monitor,latency: avoid data race when latency is enabled during flow ip profiling
+* pub_sub: add request and response FTP events
+* snort: bump minor version for MPSE API change
+* snort, search_engine: remove --dump-rule-databases
+* stream: recheck flow eligibility if session times out
+* stream_tcp: implement flush on asymmetric flows in IDS mode when queued bytes exceeds configure threshold
+* stream_tcp: implement ignore flush policy reassembler as a singleton to improve performance,
+* stream_tcp: move require_3whs to stream to avoid undesired flow creation
+* stream_tcp: streamline allocation and release of reassemblers, tweak ips flush_on_data process
+* tcp_pdu: new inspector for simple length based flushing
+
+2024-09-24: 3.3.7.0
+
+* appid: dns sinkhole support for edns
+* appid: early SSH detection brute-force fix
+* appid: fixes for one definiton rule violation
+* binder: change binding to have single service
+* extractor: flush data on unlocking a writer
+* extractor: notify handler whether it is a fixed-width formatting
+* extractor: refactor data pipe between an inspector and extractor's logger
+* extractor: rewrite std writer to use text_log utility
+* extractor: update logger with an internal set of fields for logging
+* ftp_telnet: adding fallback functionality for ftp
+* http2_inspect: add IPS options for frame header and data
+* memory: add shell commands for jemalloc heap profiling
+* process: skip vDSO frame on aarch64
+* ssh: added abort session in streamsplitter
+* stream: fix to dump all flows
+* stream_tcp: add assert to verify configured normalizer policy is valid
+* stream_tcp: do not overwrite global normalizer policy config option when proxy mode is enabled
+
+2024-09-05: 3.3.5.0
+
+* appid: added new logs for reload third party
+* extractor: add field name to logging function
+* extractor: add json logger
+* extractor: add unit tests for enum types
+* extractor: fix guard-macro names
+* extractor: fix local variable
+* extractor: mention a field in initialization list
+* extractor: remove unused headers
+* extractor: take a note of FIXIT-P in key points
+* file_api: set file name for file processing
+* http_inspect: when cutting chunks check for MAX_OCTETS too
+* packet_tracer: add tcp window size, options and meta-ack info
+
+2024-08-26: 3.3.4.0
+
+* appid: notify binder on service change
+* appid: replaced hsessions vector of raw pointers into vector of smart pointers
+* ftp_telnet: refactoring ftp-data
+* latency, dce, stream_ip: fix max pegs incorrectly declared sum
+* telnet: avoid flush when cr or lf is between commands
+
+2024-08-13: 3.3.3.0
+
+* control: code cleanup
+* control: handle control commands after packet threads are fully initialised
+* daq: add outstanding packets counter
+* extractor: add flow hash key
+* file_api: max depth is set as part of initial config
+* file: remove unused variable in FileFlows destructor
+* filters: update dev_notes.txt with details for event_filter
+* flow: optimize timeout handling for different packet type
+* http_inspect: add peg counts for gzip, known-not-supported, and unknown
+* http_inspect: log normalized URI in extra data
+* ips_options: separate main thread pcre counts from packet threads stats
+* memory: account memory for profiler only when packet thread is involved
+* src: resolve various warnings
+* stream_tcp: make sure ports are correctly swapped when filling a meta-ACK packet
+
+2024-07-29: 3.3.2.0
+
+* appid: fixing cpp warnings and cosmetic changes for appid cpu profiler
+* appid: removing trailing whitespaces
+* daq: added outstanding packets counter
+* doc: builtin rule documentation updates
+* flow: added compile-time option to disable tenant_id
+* flow: clear deferred trust after the flow is trusted to stop repeated trusting
+* js_norm: address pdf tokenizer issues
+* kaizen: fix verbose mode output for unlimited options
+* main: fix coverage
+* sip: fallback functionality for sip inspector
+* stream: refactor paf logic into a c++ class
+* stream_tcp: delete lws_init, it was redundant with tcp_init; delete FIXITs that are no longer relevant
+* stream_tcp: improve variable and function names for overlap processing
+* stream_tcp: integrate and streamline setting of flush policy and splitter
+* stream_tcp: merge TcpStreamSession into TcpSession
+* stream_tcp: refactor segment nodes to implement reassembly cursor and eliminate tracking variables
+* stream_tcp: refactor TcpReassembler into a virtual base class and subclasses for each mode: ignore, IPS and IDS
+* stream_tcp: refactor to move alert functions to their own class
+* stream_tcp: refactor to move tcp overlap processing out of reassembly class
+
+2024-07-15: 3.3.1.0
+
+* appid: restructure the appid code to make it easier to follow and maintain
+* appid: updating appid cpu profiler cli
+* dce_rpc: correct the session counters post the upgrade to smb v2 from v1
+* detection: include OPT_TREE traces in release build
+* detection: make print of fast pattern as a trace module
+* extractor: support trans_depth, origin and referrer fields
+* file: fixing file context reuse
+* flow: clear flow stash when freeing the flow data
+* flow: handle significant groups with unknown group value as non-group flow keys
+* http_inspect: add origin header
+* parser: do not skip symbols while expanding variables
+* perf_monitor: introducing new parameters for ip flow profiling
+* stream_tcp: move prev_norm object from TcpNormalizer to TcpNormalizerState
+* stream_tcp: set daq_msg field in meta-ack pseudo-packet header to the value from the wire packet.
+* stream_tcp: support tracing without compilation flags
+* wizard: expand MMS curse
+
+2024-06-18: 3.3.0.0
+
+* appid: display rows limit of table and totals
+* appid: using different api for picking appids for appid cpu profiler
+* build: bump version to 3.2.0
+* codecs: add handling of NDP types
+* dns: set Flow timeout after getting DNS response
+* extractor: add protocol logging for HTTP
+* framework: add new Cursor Action Type
+* http_inspect: set CAT_SET_SUB_SECTION for buffer with a sub-selector configured
+* js_norm: fix prerequisites for FlexLexer includes
+* main: add CLI command to show snort cpu percentage
+* stream_tcp: use default size atomsplitter on fallback
+* utils: remove duplication of definition. Thanks to xxxx81 for reporting the issue.
+
+2024-06-02: 3.2.2.0
+
+* appid: appid cpu profiler max columns
+* appid: re-enabling appid cpu profiler making it thread safe
+* appid: store and retrieve only SNI in AppIdSession
+* appid: updating file_magic.rules with some new file types added to the VDB.
+* dce_smb: do not prune from LRU cache during file tracker update
+* doc: fix formatting in dev_notes.txt
+* flow: add the newly-created flow to p->flow to avoid segv
+* js_norm: stop PDF processing on syntax error
+* main: apply loaded configuration only once
+* packet_capture: make sure packet_capture executed before detection
+* service_inspectors: fix get_buf handling
+* sip: flow clean-up based on lina configured timeout
+* src: remove repetitive words. Thanks @gopherorg for finding those typos
+* src: udpate to resolve new issues
+* stream_tcp: don't attempt to verify or process keep-alive probes with data
+* stream_tcp: fix infinite recursion cases. Thanks to scloder-ut-iso for helping with debug information that uncovered a case of infinite recursion
+* utils: add explicit include
+
+2024-05-16: 3.2.1.0
+
+* framework: supply directories to system headers to plug_gen.sh
+* main: updates for types used by Alpine.
+* memory: fix unit test
+
+2024-05-08: 3.2.0.0
+
+* actions: add action counters and aggregate them under ips_actions
+* active, host_tracker, profiler, stats, stream: refactor installed headers to exclude implementation like counts and perf stats
+* api: refactor base API
+* build: eliminate SO_PUBLIC THREAD_LOCALs
+* build: fix cppcheck warnings
+* build: fix coverity warnings
+* build: fix LTO ODR issues with anonymous namespaces
+* codecs: PacketManager::max_layers is not THREAD_LOCAL
+* detection: introduce re-evaluation of ips content in next packet
+* detection: refactor detection_util.\*
+* detection: refactor headers
+* doc: add versioning information to the developer guide
+* event_filter, suppress:  keep antiquated dynamic array support private (use std::vector instead)
+* extract: move extract methods to detection
+* file: do not install internal headers
+* flow: move StreamFlowIntf to stream_flow.h
+* flow: split ExpectFlow into a separate header
+* framework: bump api version to 18
+* framework: bump api version tp 19
+* framework: bump api version to 20
+* framework: expand decode flags
+* framework: generate preprocessor output for validation
+* framework: improve exported header comments
+* host_cache: do not install private header
+* inspector: eval override is optional for passive inspectors
+* inspectors: remove redundant slot variable
+* inspector: use thread local slot for best perf on Linux
+* ips_options: fix dynamic build of some options
+* ips: tweak check for offload enable
+* log: refactor out app implementation stuff into log_errors.h
+* mpse: add modules for pegs and perf profiling; remove \_search
+* numa: do not install implementation (private) header
+* packet_tracer: eliminate SO_PUBLIC THREAD_LOCALs
+* pig_pen: use Module::usage directly
+* plugins: add missing error messages when an so fails to load
+* plugins: add warning for invalid plugin types
+* plugins: bump base API and all plugin API version numbers
+* profiler: eliminate SO_PUBLIC THREAD_LOCALs for \_WIN64
+* profiler: move implementation class to profiler_impl.h
+* protocols: defensive fix for malformed packets, discard log
+* reputation: move private defines out of installed header
+* rna: refactor headers for better encapsulation
+* snort: remove deprecated features:
+** string binder[].when.zones: deprecated alias for groups
+** string binder[].when.src_zone: deprecated alias for src_groups
+** string binder[].when.dst_zone: deprecated alias for dst_groups
+** enum dce_smb.smb_file_inspection: deprecated (not used): file inspection controlled by smb_file_depth { 'off' | 'on' | 'only' }
+* ssl: support dynamic build of inspector and ips options
+* stats: change shutdown Mbits/sec from mebibits to megabits
+* stats: stats.h is for internal use only, do not install
+* stream: delete obsolete / unused methods
+* style: miscellaneous cleanup
+* style: remove trailing spaces
+* tag: tweak enable toggle
+* tcp: move SEQ_* macros to tcp header
+* thread: move THREAD_LOCAL definition to snort_types.h
+* utils: refactor out non-public code
+
+2024-05-06: 3.1.85.0
+
+* anaylzer, framework: add a data bus method to publish to all network policies and use it for idle
+* appid: add http url regex patterns
+* appid: appid CPU Profiler Table and CLI
+* appid: disable appid cpu profiler
+* detection: clear inspector data before flow_data
+* detection: fix postponed rule evaluation with recall presence
+* file_api: fix incorrect data size being passed to IPS engine for file type detection
+* flow: connection profiling feature
+* flow: fix unit test for debian
+* main: update usage of a deprecated hwloc macro. Thanks to teicors for reporting the issue!
+* stream_tcp: add reassembler class for missed_3whs
+* stream_tcp: change drop reason issuer to stream
+* stream_tcp: drop packet with invalid sequence number if inspection policy is inline and fix sequence number comparisons
+* stream_tcp: implement an asymmetric flow (one-way traffic) mode for reassembly that purges flushed segments immediately (no waiting for ack that will never come)
+* stream_tcp: support for asymmetric normalization
+* stream_tcp: track offset into data buffer due to overlaps with state variable on the TCP segment node
+* utils: move file specific functions from perfmonitor to utils
+
+2024-04-08: 3.1.84.0
+
+* appid: enhanced appid config parsing
+* appid: remove locks from peg counts
+* appid: separate main thread and packet thread appid_pub_id
+* dce_smb: fixing an ASAN memory corruption issue
+* detection: handle policy changes in continuation
+* framework: add correct cast from double to unsigned
+* http_inspect: add file_data to buffer list
+* packet_capture: include cstdint in a header file. Thanks to Plup <plup@plup.io> and Hauke Mehrtens <hauke@hauke-m.de> for reporting this!
+* xhash: fixed typo
+
+2024-03-24: 3.1.83.0
+
+* detection: use correct packet in trace logs
+* doc: add libml to optional dependencies
+* flow: add filter to dump flows
+* flow: fix UT
+* hash: exception handling for random device
+* packet_capture: fixed wrong dlt in pcap header when nfq is used
+* stream: count retransmits when we disable content rules
+* trace: replace colon delimiter for tenant with whitespace in the trace_logger output
+
+2024-03-12: 3.1.82.0
+
+* appid: broadcast commands with ctrlcon
+* appid: change eve pattern matching logic
+* appid: replaced warning log with logging api for CBD
+* file_api: do not clear the file capture and user file data pointers when updating the verdict from the cache
+* filters: updated dyn array with vector
+* flow: updated flow_data linklist with STL container
+* framework: validate parameter of number type in a string form
+* kaizen: rename to Snort ML
+* main: clear lua stack when registering commands in a shell
+* main: reset main-thread stats from the main thread
+* main: update limits help
+* packet_capture: add packet capturing per tenant
+* sfip: remove references to unused mode feature
+* sfip: zero out var/node pointers after operations to remedy heap-use-after-free on reload
+* smb: fix for improper session cache destruction in tterm during config reload
+* snort2lua: change deprecated use of ptr_fn to lambda
+* stats: fix timing stats
+* stats: perf improvement changes
+* stream: remove splitter from session before inspectors
+* stream_tcp: add reasons for drops due to trims
+* stream_tcp: implement support for proxy mode normalization behavior
+* stream_tcp: update documentation for stream TCP alerts to include the new 129:21 and 129:22 alerts
+* trace: add tenants logging
+
+2024-02-20: 3.1.81.0
+
+* appid: check tenant_match() if required
+* appid: log error message instead of fatal error if appid stats logfile is not accessible
+* appid: Lowering max packet count before service fail
+* control: Adds counting to ctrlcon blocked to allow for nested commands
+* detection: add c'tors, use new instead of snort_calloc
+* detection: copy ip var name in dup_rtn
+* flow: added ips event suppression flags
+* host_cache: fixed update_stats to remove race_condition
+* http_inspect: recreate JSNorm if reload takes place inside transaction
+* ips_context: add lazy-allocation of alt buffer
+* kaizen: provide an option to enable Kaizen's mock
+* kaizen: remove redundant semicolon and add explicit cast
+* kaizen: rename modules
+* lua: improve spell of wizard for HTTP
+* memory: prevent data race between main and packet threads
+* service_inspectors: add check for JSNorm config actuality
+* stream_tcp: add alerts for exceeding thresholds for max queued bytes or segments
+* stream_tcp: add check to verify seglist head is not nullptr and only initialize PAF when it is not
+* utils: add macro for setting thread name
+
+2024-02-01: 3.1.79.0
+
+* appid: add tenants filter for appid debug
+* appid: process organization unit instead of organization name
+* appid: return false in is_appid_inspecting_session for quic if not decrypting
+* appid: update peg counts to be thread safe
+* coverity: fix for stream and hash
+* filters: make rate_filter multithreaded + some cleanup
+* kaizen: add dev_notes.txt
+* kaizen: change default value of uri_depth to -1
+* kaizen: change kaizen gid to 411
+* kaizen: extend mock object with simple matching mechanism
+* kaizen: make kaizen configurable per policy
+* kaizen: register module only when LibML present or REG_TEST defined
+* kaizen: update copyright
+* mercury: updating alpn info without sni in 7.6
+* network_inspectors: add kaizen ML based exploit detector
+* packet_tracer: add tenants to filters
+* profiler: improve multithread rule percentage calculation
+* ssl: heap overflow issue when processing handshake records
+* stream_tcp: correct labeling of in-sequence and out-of-sequence packets
+* stream_tcp: persist disable_reassembly in Flow
+* stream_tcp: set packet direction flag based on direction saved in reassembly state
+
+2024-01-16: 3.1.78.0
+
+* appid: print odp version and odp detector count on startup
+* copyright: update year to 2024
+* doc: update arg list for "generate_builtin.sh". Add parity to "generate_" scripts arg list, thanks to @puck(https://github.com/puck)
+* main: fix inconsistent lua variables assignment
+* parser: fix --dump-rule-meta for negated ports
+
+2023-12-20: 3.1.77.0
+
+* appid: add http3 to the list of ssl protocols as http3 will always be inside quic and encrypted
+* appid: do not delete hsession for http3
+* appid: fix coverity issues
+* appid: lua logging doc update
+* build: arm compilation support
+* catch: add boost software license for catch.hpp
+* detection: adjust built-in GID range to 40-999
+* detection: collect matched buffers on IpsContext
+* flow: add tenant ID to FlowKey
+* host_cache: fix race condition on peg counts
+* http_inspect: publish HTTP/1 request bodies, track MIME boundary
+* main: fix reload_id data race
+* parser: add CWD to conf search order
+* profiler: change time tracking for "rule_time (%)" field in rule_profiler output
+* profiler: dump memory profiler stats at frequent interval
+* pub_sub: add get_client_body and is_mime methods
+* ssl: stopping inspection once client or server app packet is found
+* utils: add get_file_size
+
+2023-12-03: 3.1.76.0
+
+* appid: added missed cppcheck warning
+* appid: adding support for memory profiling of third party lib
+* appid: additional check for lua logging
+* appid: fixing coverity issues
+* dns: fix parsing 'additionals' section in dns response
+* flow_cache: added new protocol base counters
+* pegs: make add_peg_count and set_peg_count protected to be available for the derived class
+* perf_mon: fix variable name issue reported by cppcheck
+
+2023-11-19: 3.1.75.0
+
+* appid: add appId for DNS over QUIC and DNS over HTTP/3 to application_ids.h
+* decompress: use list for OLE file entries to guarantee their order in file_data
+* detection: setting flag for flows with affected logging due to event filter
+
+2023-11-07: 3.1.74.0
+
+* actions, detection, file_api, flow, stream: coverity fixes
+* appid: clean up main thread appid debug and make appid on, off, on work
+* appid: lua log function with appiddebug check
+* build: address miscellaneous cppcheck warnings
+* build: fix up 32-bit compilation
+* build: fix coverity and cppcheck issues
+* build: remove unused functions reported by cppcheck
+* codecs: fix bad checksum when auth(51) protocol header is present between IP and TCP layer.
+* dce_rpc: added SMB Redesigned Multichannel enabled code
+* http_inspect: add correct handling of configuration error
+* ips_options: fix ack option
+* ips_options: fix flow bits
+* packet_io: fix incorrect counters caused by data plane counters reset
+* search_tool: allow an override of the search method
+* search_tool: fall back to normal mpse if no snort config
+
+2023-10-23: 3.1.73.0
+
+* appid: added support for appid trace logs with multiple logging levels
+* appid: fixing cppcheck issue
+* control: code refactor to support all unix flavors
+* detection: fix cleaning of rule profiling stats when profiling starts
+* host_cache: added segmented cache
+* http_inspect: handle reserved gzip flags
+* http_inspect: response to 0.9 isn't necessarily 0.9
+* profiler: extend field length to support uint64
+* stream: skip duplicated alerts in TcpReassemblerState's list. Thanks wenhao-in-chengdu for reporting the issue and suggesting a fix.
+* stream_tcp: ignore normalization checks when in midstream state
+
+2023-10-10: 3.1.72.0
+
+* active: added API for printing delayed action string
+* appid: support to get correct http session based on stream_id
+* control: allow one command at a time
+* dce_rpc: using  reset_using_rpkt() inline to what is there in eval() of SMB inspector code as well
+* flow_cache: added protocol base LRU caches
+* helpers: increase buffer space for function names, allow printing truncated names
+* http_inspect: clear fake headers snapshot for 0.9 response
+* http_inspect: run detection on failed utf decoding
+* memory: change NOW type counts to SUM type, where necessary
+* packet_io: fix daq stats
+* stream_tcp: accept 1 byte of trimmed probe data after zero window
+* stream_tcp: update rcv_nxt appropriately for each segment
+* tcp: timeout for embryonic and idle session
+
+2023-09-25: 3.1.71.0
+
+* appid, http_inspect, http2_inspect: create appid session if not present in decrypt event handler, add message section as part of StreamFlowIntf for httpx
+* codecs: Add IPv6 Reserved Address to GID:116 Rules
+* detection: avoid multiple fixups of duplicated trees
+* detection: fix of default ips policy switching
+* flow: allow reinspection for blocked icmp flows after reload
+* flow: generate flow setup and established events for ha flows
+* host_cache: cppcheck fix
+* http2_inspect: fix http2 frame length for logging
+* main: fix signals handling after failed started instances
+* main: reset_stats argument type improvement
+* parser: add file_id rule syntax evaluation
+* smtp: add alert for mixed LF and CRLF
+* smtp: process DATA\n (no \r)
+* stream: extend list of arguments for extra data logging
+* stream_tcp: ensure all data segments after a zero window are blocked when NAP is inline
+* stream_tcp: examine whether a segment plugs a hole before blocking due to exceeding queue_limit
+
+2023-09-10: 3.1.70.0
+
+* appid: makes regex error more of a warning
+* detection: fix assert expression
+* helpers: improve hyperscan_search error message
+* host_cache: added segmented host cache
+* main: prevent reloading unprepared thread
+* search_engines: allow a snort config to be passed to find_all
+
+2023-08-27: 3.1.69.0
+
+* appid: mark ssl appid lookup successful if a service id is available
+* appid: prefer eve client over appid detected client after decryption and use appid detected client version if eve client equals appid client
+* dce_rpc: fix stats for client/server segments reassembled. Thanks to Bader-eddine Ouaich for addressing the issue.
+* dns: updates to allow DNS to be compiled dynamically.
+* framework: add virtual for inspectors that publish data when no ips policy is enabled.
+* http2_inspect: add frame when logging a packet
+* http2_inspect: handle empty header name
+* http2_inspect: update connection settings on ack
+* http2_inspect: update test tool configurations
+* http_inspect: adjust formatting
+* inspector: export get_service_inspector_by_service method
+* mime: fix boundary search
+* mime: postpone boundary-look-alike data till the next PDU arrives
+* mime: support transport padding in boundary strings
+
+2023-08-14: 3.1.68.0
+
+* appid, cip: parsing cip safety segments
+* dns: parse and publish dns response with ip, fqdn/ttl data
+* doc: udpate tutorial
+* http_inspect: disable rule evaluation caching for MIME attachments
+* managers: fix get_inspector to use the passed in snort config for context and inspection inspectors
+* sfip: Add < operator so SfIp can be used in std::map and std::set.
+* src: remove ips option asn1
+* stream: init meta ack packet action field
+* wizard: refactoring - split curses to multiple files by protocol
+
+2023-07-30: 3.1.67.0
+
+* appid: do not raise SMTP response overflow IPS alert on SSL traffic
+* appid: SSL regex pattern implementation
+* build: fix cstdint related clearlinux errors
+* build: fix issues with local build
+* build: fix type resolution for OSX build environment
+* control: fix descriptor polling implementation (POSIX)
+* control: follow code style and formatting
+* detection: service_extension config
+* flow: fix ha_test use of stack variable
+* flow: make sure cpputest mock objects are initialized
+* ips_options: remove FIXIT comment from sd_pattern
+* lua: change cip binder rule from 22222 to 2222 (thanks to animator-ra on GitHub for this fix).
+* main: increase the user policy id range to 0 - 2^64-1 
+* perf_mon: continue even when pegcounts can't be resolved
+* profiler: handle reload scenarios and tsan issues
+* profiler: remove interdependency with time and memory for accumulation
+* profiler: shell commands for time profiler
+* ssl: extract common name in the SSL certificate using openssl apis
+* ssl: parse and publish server common name from server certificate
+* ssl: remove wildcard character from common name string extracted from ssl certificate
+* style: fix whitespace
+
+2023-07-14: 3.1.66.0
+
+* appid: cache Complex HTTP Pattern glossary before detectors reload
+* appid: early detection of ssh and ignoring third-party detection
+* appid: fix for opportunistic tls detected as ssl
+* binder: in case of a service change, remove flags indicating an abort of the direction
+* flow: changes to support derived classes of parent class Flow
+* ftp: remove file_data dependency on file_id
+* helpers: added additional log in print_backtrace for debugging purpose
+* ips_options: add gadget check for vba_data
+* ips_options: add unit tests for vba_data
+* ips_options: update dev_notes about IPS options input values
+* perf_mon: fix dump_stats collision with perf mon
+* rna: add stats for rna graphs
+* stream_tcp: validate proper update of stream_tcp state when seglist head follows a hole
+
+2023-06-29: 3.1.65.0
+
+* analyzer: poison memory segment after msg->data
+* appid: add support for cip multiple service packet
+* appid: check size boundaries before header validation
+* appid: do not use global pointers to service and client detectors for packet processing during reload detectors
+* appid: fix FTP parsing
+* codecs: fix ipv6_mobility parsing
+* codecs: fix tcp options parsing
+* detection: update condition since the negated stuff can be matched in such cases
+* file_api: avoid file cache lookup after creating new file cache entry.
+* icmp6: allow rules to match packet data after header
+* ips_content: add flag for non-default value of depth
+* ips_content: clean-up of function
+* ips_content: make the negated content be opposite to normal content
+* ips_content: update condition checks
+* log: fix out-of-bounds read access
+* netflow: fix raw data conversion
+* parser: base service_only on services not cursor type
+* profiler: fix date related problems in rule_profiling json output
+* protocols: remove of unnecessary old_opt check
+* regex: clear flags reused by module to construct ips option
+* rna: fix icmpv6 decoding
+* thread_config: added thread level mempolicy
+* utils: fix out-of-bound access
+
+2023-06-15: 3.1.64.0
+
+* appid: always publish a change message after do not decrypt
+* detection: handle case when no rule tree node is found for a policy ID.
+* flow: introduced granular counters for idle_prunes
+* http_inspect: remove stream interface abstraction for http/1.1 flows
+* stream_ip: fix session counters in timeout and cleanup cases
+
+2023-06-01: 3.1.63.0
+
+* appid: changes logic in ssl pattern matching
+* http_inspect: rebuild start line
+* loggers: reuse sensor_id u2 event field for tenant_id value
+* main: add Pig destructor to free dynamic memory
+* main: allow network IDs to use up to 32 bits.
+* main: handling the return code in case of error in creation of daq instance
+* perf_monitor: fix data bus subscription
+* stream_tcp: account for data from zero window probes
+
+2023-05-21: 3.1.62.0
+
+* appid: added logic to check for encrypted appid before assigning SSL service based on port
+* decompress, detetion, file_api, framework: cppcheck fixes
+* flow: clean up flow termination
+* flow: do not recycle flow cache entries
+* http_inspect: add support for file transfer using Partial Content
+* main: disable watchdog when Snort 3 process exits gracefully
+* main, managers: set the network policy using the user id during inspector delete
+* memory: add extra jemalloc counts for tracking
+* memory: use jemalloc stats.mapped for process total
+* profiler: add json formatter
+* protocols: add check for missing Geneve layer in get_geneve_options.
+* protocols,codecs: decode Geneve variable length options.
+* sfip/test: fix a miscalculation of the number of codes entries.
+* snort2lua: remove 'reference' option during conversion
+
+2023-05-04: 3.1.61.0
+
+* appid: appIdPegCounters thread data handling refactored to prevent data races
+* appid: ensure that TP SSL detection is not overwrite SMTPS service and client in a starttls session
+* appid: validate data size of SSL certificate record before parsing
+* build: remove unused header. Thanks to Rui Chen for reporting the issue.
+* cmake: update sed call. Thanks to graysky for reporting the issue.
+* flow: defensive fix to prevent crash if flow->prev is nullptr.
+* flow, hash, stream: add a free list node count that is output as a peg count
+* managers: check main SnortConfig pointer in InspectorManager::get_inspector() to avoid memory bad access calls
+* memory: fix memory pruning race condition and bail on reap failure
+* memory: provide a default value for pointers if the module has not been initialized
+* profiler: add shell commands
+* profiler: move profiler module to separate files
+* snort: add show_config_generation() command
+* stream_tcp: populate TCP pseudopackets with VLAN ids in TCP reassembler to avoid issues with secondary flow creation / expected flow cache
+
+2023-04-20: 3.1.60.0
+
+* appid: fixed TSAN warnings
+* appid: log max rss difference and pattern count during appid initialization and reload detectors
+* appid: make ssl app group id lookup set payload and client
+* appid: making free_servicematch_list thread local
+* src: change a few operator bool functions to named functions
+* src: fix broken unit test/tweak define related to previous operator bool fixes
+
 2023-04-06: 3.1.59.0
 
 * file_api: handling file cache context

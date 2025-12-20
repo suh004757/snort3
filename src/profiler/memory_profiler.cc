@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,6 +27,7 @@
 #include "profiler_nodes.h"
 #include "profiler_printer.h"
 #include "memory_defs.h"
+#include "control/control.h"
 
 #ifdef UNIT_TEST
 #include "catch/snort_catch.h"
@@ -103,7 +104,7 @@ struct View
     { return !(*this == rhs); }
 
     View(const ProfilerNode& node, View* parent = nullptr) :
-        name(node.name), stats(new MemoryStats(node.get_stats().memory.stats.runtime))
+        name(node.name), stats(new MemoryStats(node.get_stats().memory.stats))
     {
         if ( parent )
         {
@@ -119,22 +120,22 @@ static const ProfilerSorter<View> sorters[] =
     {
         "allocations",
         [](const View& lhs, const View& rhs)
-        { return lhs.allocs() >= rhs.allocs(); }
+        { return lhs.allocs() > rhs.allocs(); }
     },
     {
         "total_used",
         [](const View& lhs, const View& rhs)
-        { return lhs.total() >= rhs.total(); }
+        { return lhs.total() > rhs.total(); }
     },
     {
         "avg_allocation",
         [](const View& lhs, const View& rhs)
-        { return lhs.avg_alloc() >= rhs.avg_alloc(); }
+        { return lhs.avg_alloc() > rhs.avg_alloc(); }
     },
 };
 
 static bool include_fn(const ProfilerNode& node)
-{ return node.get_stats().memory.stats.runtime; }
+{ return node.get_stats().memory.stats; }
 
 static void print_fn(StatsTable& t, const View& v)
 {
@@ -142,6 +143,16 @@ static void print_fn(StatsTable& t, const View& v)
     t << double(v.total()) / 1024.0;
     t << v.avg_alloc();
 }
+
+struct s_print_table
+{
+    ControlConn* ctrlcon;
+
+    s_print_table(ControlConn* ctrlcon) : ctrlcon(ctrlcon) {}
+
+    void operator()(const char* l) const
+    { LogRespond(ctrlcon, "%s", l); }
+};
 
 } // namespace memory_stats
 
@@ -157,8 +168,9 @@ void show_memory_profiler_stats(ProfilerNodeMap& nodes, const MemoryProfilerConf
         return;
 
     const auto& sorter = memory_stats::sorters[config.sort];
+    const auto& printer_t = memory_stats::s_print_table(nullptr);
 
-    ProfilerPrinter<memory_stats::View> printer(memory_stats::fields, memory_stats::print_fn, sorter);
+    ProfilerPrinter<memory_stats::View> printer(memory_stats::fields, memory_stats::print_fn, sorter, printer_t);
     printer.print_table(s_memory_table_title, root, config.count, config.max_depth);
 }
 
@@ -265,7 +277,7 @@ TEST_CASE( "memory profiler view", "[profiler][memory_profiler]" )
     ProfileStats the_stats;
     ProfilerNode node("foo");
 
-    the_stats.memory.stats.runtime = { 1, 2, 100, 4 };
+    the_stats.memory.stats = { 1, 2, 100, 4 };
     node.set_stats(the_stats);
 
     SECTION( "no parent" )
@@ -274,7 +286,7 @@ TEST_CASE( "memory profiler view", "[profiler][memory_profiler]" )
 
         SECTION( "ctor sets members" )
         {
-            CHECK( *view.stats == the_stats.memory.stats.runtime );
+            CHECK( *view.stats == the_stats.memory.stats );
             CHECK( view.caller_stats == nullptr );
         }
 

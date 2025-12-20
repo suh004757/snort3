@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2003-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -32,6 +32,7 @@
 
 #include "rna_fingerprint.h"
 #include "rna_logger_common.h"
+#include "rna_logger_event.h"
 #include "rna_module.h"
 
 #ifdef UNIT_TEST
@@ -150,61 +151,61 @@ static inline void rna_logger_message(const RnaLoggerEvent& rle, const Packet* p
 }
 #endif
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
    const struct in6_addr* src_ip, const uint8_t* src_mac, const HostApplication* ha)
 {
     log(type, subtype, src_ip, src_mac, ht, p, 0, 0,
         nullptr, ha);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
-   const struct in6_addr* ip, const char* user, AppId appid, uint32_t event_time)
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
+   const struct in6_addr* ip, const char* user, AppId appid, time_t event_time)
 {
     log(type, subtype, ip, nullptr, ht, p, event_time, 0,
         nullptr, nullptr, nullptr, nullptr, nullptr, user, appid);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
        const struct in6_addr* src_ip, const uint8_t* src_mac, const HostClient* hc)
 {
     log(type, subtype, src_ip, src_mac, ht, p, 0, 0,
         nullptr, nullptr, nullptr, nullptr, hc);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
     const struct in6_addr* src_ip, const uint8_t* src_mac, const FpFingerprint* fp,
-    uint32_t event_time, const char* device_info, bool jail_broken)
+    time_t event_time, const char* device_info, bool jail_broken)
 {
     log(type, subtype, src_ip, src_mac, ht, p, event_time, 0, nullptr, nullptr,
         fp, nullptr, nullptr, nullptr, APP_ID_NONE, device_info, jail_broken);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
-    const struct in6_addr* src_ip, const uint8_t* src_mac, uint32_t event_time)
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
+    const struct in6_addr* src_ip, const uint8_t* src_mac, time_t event_time)
 {
     log(type, subtype, src_ip, src_mac, ht, p, event_time);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
-    const struct in6_addr* src_ip, const uint8_t* src_mac, const HostMac* hm, uint32_t event_time)
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
+    const struct in6_addr* src_ip, const uint8_t* src_mac, const HostMac* hm, time_t event_time)
 {
     log(type, subtype, src_ip, src_mac, ht, p, event_time, 0, hm);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker* ht,
-    uint16_t proto, const uint8_t* src_mac, const struct in6_addr* src_ip, uint32_t event_time)
+void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, RnaTracker& ht,
+    uint16_t proto, const uint8_t* src_mac, const struct in6_addr* src_ip, time_t event_time)
 {
     log(type, subtype, src_ip, src_mac, ht, p, event_time, proto);
 }
 
 void RnaLogger::log(uint16_t type, uint16_t subtype, const Packet* p, const uint8_t* src_mac,
-    const struct in6_addr* src_ip, RnaTracker* ht, uint32_t event_time, void* cond_var)
+    const struct in6_addr* src_ip, RnaTracker& ht, time_t event_time, void* cond_var)
 {
     log(type, subtype, src_ip, src_mac, ht, p, event_time, 0,
         nullptr, nullptr, nullptr, cond_var);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const snort::Packet* p, RnaTracker* ht,
+void RnaLogger::log(uint16_t type, uint16_t subtype, const snort::Packet* p, RnaTracker& ht,
     const struct in6_addr* src_ip, const uint8_t* src_mac, uint32_t lease, uint32_t netmask,
     const struct in6_addr* router)
 {
@@ -212,9 +213,9 @@ void RnaLogger::log(uint16_t type, uint16_t subtype, const snort::Packet* p, Rna
         nullptr, nullptr, APP_ID_NONE, nullptr, false, lease, netmask, router);
 }
 
-void RnaLogger::log(uint16_t type, uint16_t subtype, const snort::Packet* p, RnaTracker* ht,
+void RnaLogger::log(uint16_t type, uint16_t subtype, const snort::Packet* p, RnaTracker& ht,
     const struct in6_addr* src_ip, const uint8_t* src_mac, const FpFingerprint* fp,
-    const vector<const char*>* cpeos, uint32_t event_time)
+    const vector<const char*>* cpeos, time_t event_time)
 {
     log(type, subtype, src_ip, src_mac, ht, p, event_time, 0, nullptr, nullptr, fp,
         nullptr, nullptr, nullptr, APP_ID_NONE, nullptr, false, 0, 0, nullptr,
@@ -222,7 +223,7 @@ void RnaLogger::log(uint16_t type, uint16_t subtype, const snort::Packet* p, Rna
 }
 
 bool RnaLogger::log(uint16_t type, uint16_t subtype, const struct in6_addr* src_ip,
-    const uint8_t* src_mac, RnaTracker* ht, const Packet* p, uint32_t event_time,
+    const uint8_t* src_mac, RnaTracker& ht, const Packet* p, time_t event_time,
     uint16_t proto, const HostMac* hm, const HostApplication* ha,
     const FpFingerprint* fp, void* cond_var, const HostClient* hc,
     const char* user, AppId appid, const char* di, bool jb, uint32_t lease,
@@ -231,8 +232,6 @@ bool RnaLogger::log(uint16_t type, uint16_t subtype, const struct in6_addr* src_
 {
     if ( !enabled )
         return false;
-
-    assert(ht);
 
     RnaLoggerEvent rle(type, subtype, src_mac, ht, hm, proto, cond_var,
         ha, fp, hc, user, appid, di, jb, lease, netmask, router, p, nb_name, cpeos);
@@ -243,11 +242,14 @@ bool RnaLogger::log(uint16_t type, uint16_t subtype, const struct in6_addr* src_
 
     if ( event_time )
     {
-        rle.event_time = event_time;
-        (*ht)->update_last_event(event_time);
+        //coverity[y2k38_safety]
+        rle.event_time = (uint32_t)event_time;
+        //coverity[y2k38_safety]
+        ht->update_last_event(event_time);
     }
 
     EventManager::call_loggers(nullptr, const_cast<Packet*>(p), "RNA", &rle);
+    ++rna_stats.total_events_in_interval;
 
 #ifdef DEBUG_MSGS
     rna_logger_message(rle, p);
@@ -263,12 +265,12 @@ TEST_CASE("RNA logger", "[rna_logger]")
         RnaTracker ht;
         uint8_t mac[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6};
         RnaLogger logger1(false);
-        CHECK(logger1.log(0, 0, nullptr, mac, &ht, nullptr, 0, 0,
-            nullptr, nullptr, nullptr, nullptr, nullptr) == false);
+        CHECK(false == logger1.log(0, 0, nullptr, mac, ht, nullptr, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, nullptr));
 
         RnaLogger logger2(true);
-        CHECK(logger2.log(0, 0, nullptr, mac, &ht, nullptr, 0, 0,
-            nullptr, nullptr, nullptr, nullptr, nullptr) == true);
+        CHECK(true == logger2.log(0, 0, nullptr, mac, ht, nullptr, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, nullptr));
     }
 }
 #endif

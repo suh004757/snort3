@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,6 +21,11 @@
 #include "config.h"
 #endif
 
+#include <cstring>
+#include <cerrno>
+
+#include <log/messages.h>
+
 #include "json_config_output.h"
 
 #include "config_data.h"
@@ -41,7 +46,10 @@ static void dump_value(JsonStream& json, const char* node_name, const BaseConfig
             json.put_false(node_name);
         break;
     case Parameter::PT_INT:
-        json.put(node_name, value->get_int64());
+        if (Value::VT_UNUM == value->get_type())
+            json.uput(node_name, value->get_uint64());
+        else
+            json.put(node_name, value->get_int64());
         break;
     case Parameter::PT_REAL:
     {
@@ -87,24 +95,49 @@ static void dump_tree(JsonStream& json, const BaseConfigNode* node, bool list_no
         dump_value(json, node_name_cstr, node);
 }
 
-JsonAllConfigOutput::JsonAllConfigOutput() :
-    ConfigOutput(), json(std::cout)
-{ json.open_array(); }
+JsonAllConfigOutput::JsonAllConfigOutput(const char *file_name) :
+    ConfigOutput(), file(nullptr), json(nullptr)
+{
+    if (file_name)
+        file = new std::fstream(std::string(file_name), std::ios::out);
+
+    if (file and !file->is_open())
+    {
+        ErrorMessage("File %s is not opened: %s\n", file_name, std::strerror(errno));
+        delete file;
+        file = nullptr;
+        return;
+    }
+
+    json = file ? new snort::JsonStream(*file) : new snort::JsonStream(std::cout);
+
+    json->open_array();
+}
 
 JsonAllConfigOutput::~JsonAllConfigOutput()
-{ json.close_array(); }
+{
+    if (json)
+    {
+        json->close_array();
+        delete json;
+    }
+    if (file)
+        delete file;
+}
 
 void JsonAllConfigOutput::dump(const ConfigData& config_data)
 {
-    json.open();
-    json.put("filename", config_data.file_name);
-    json.open("config");
+    if (!json)
+        return;
+    json->open();
+    json->put("filename", config_data.file_name);
+    json->open("config");
 
     for ( const auto config_tree: config_data.config_trees )
-        dump_tree(json, config_tree);
+        dump_tree(*json, config_tree);
 
-    json.close();
-    json.close();
+    json->close();
+    json->close();
 }
 
 void JsonTopConfigOutput::dump(const ConfigData& config_data)

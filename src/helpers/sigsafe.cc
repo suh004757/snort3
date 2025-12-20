@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -264,9 +264,17 @@ void SigSafePrinter::printf(const char *format, ...)
     write_string(fmt_buf);
 }
 
+int SigSafePrinter::flush()
+{
+    if (fd >= 0)
+        return fsync(fd);
+    return 0;
+}
+
 #ifdef CATCH_TEST_BUILD
 
 #include <cinttypes>
+#include <iostream>
 
 #include "catch/catch.hpp"
 
@@ -391,6 +399,7 @@ TEST_CASE("sigsafe printer", "[SigsafePrinter]")
     SECTION("null string")
     {
         const char* nullstr = nullptr;
+        // cppcheck-suppress nullPointer
         snprintf(expected, sizeof(expected), "%s", nullstr);
         SigSafePrinter(actual, sizeof(actual)).printf("%s", nullstr);
         CHECK_THAT(expected, Equals(actual));
@@ -444,6 +453,19 @@ TEST_CASE("sigsafe printer", "[SigsafePrinter]")
         snprintf(expected + offset, sizeof(expected) - offset, "\n");
         SigSafePrinter(actual, sizeof(actual)).hex_dump(data, sizeof(data));
         CHECK_THAT(expected, Equals(actual));
+    }
+    SECTION("flush buffer")
+    {
+        snprintf(expected, sizeof(expected), "%32s", "test");
+        SigSafePrinter ssp(actual, sizeof(actual));
+        ssp.printf("%32s", "test");
+        ssp.flush();
+        CHECK_THAT(expected, Equals(actual));
+    }
+    SECTION("flush fd")
+    {
+        SigSafePrinter ssp(STDOUT_FILENO);
+        ssp.flush();
     }
 }
 

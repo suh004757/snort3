@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2018-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2018-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,6 +28,9 @@
 #define TP_SUPPORTED 1
 
 #include "tp_lib_handler.h"
+
+#include "profiler/profiler.h"
+
 #include "appid_config.h"
 #include "log_message_mock.h"
 
@@ -35,6 +38,7 @@
 #include <CppUTest/TestHarness.h>
 
 using namespace std;
+using namespace snort;
 
 static TPLibHandler* tph = nullptr;
 static AppIdConfig config;
@@ -43,7 +47,8 @@ static OdpContext stub_odp_ctxt(config, nullptr);
 OdpContext* AppIdContext::odp_ctxt = &stub_odp_ctxt;
 ThirdPartyAppIdContext* AppIdContext::tp_appid_ctxt = nullptr;
 
-snort::SearchTool::SearchTool(bool) { }
+snort::SearchTool::SearchTool(bool multi, const char*) : mpsegrp(nullptr), max_len(0), multi_match(multi)
+{ }
 snort::SearchTool::~SearchTool() = default;
 
 AppIdDiscovery::~AppIdDiscovery() = default;
@@ -59,15 +64,20 @@ DnsPatternMatchers::~DnsPatternMatchers() = default;
 EveCaPatternMatchers::~EveCaPatternMatchers() = default;
 HttpPatternMatchers::~HttpPatternMatchers() = default;
 SipPatternMatchers::~SipPatternMatchers() = default;
-SslPatternMatchers::~SslPatternMatchers() = default;
+HostPatternMatchers::~HostPatternMatchers() = default;
 AlpnPatternMatchers::~AlpnPatternMatchers() = default;
 CipPatternMatchers::~CipPatternMatchers() = default;
+UserDataMap::~UserDataMap() = default;
 AppIdConfig::~AppIdConfig() = default;
 OdpContext::OdpContext(const AppIdConfig&, snort::SnortConfig*) { }
 void ServiceDiscovery::initialize(AppIdInspector&) { }
 void ServiceDiscovery::reload() { }
 int ServiceDiscovery::add_service_port(AppIdDetector*, const ServiceDetectorPort&)
 { return 0; }
+void appid_log(const snort::Packet*, unsigned char, char const*, ...) { }
+
+THREAD_LOCAL ProfileStats tp_appid_perf_stats;
+THREAD_LOCAL bool TimeProfilerStats::enabled = false;
 
 TEST_GROUP(tp_lib_handler)
 {
@@ -81,6 +91,8 @@ TEST(tp_lib_handler, load_unload)
     tph = TPLibHandler::get();
     ThirdPartyAppIdContext* tp_appid_ctxt = TPLibHandler::create_tp_appid_ctxt(config, ctxt.get_odp_ctxt());
     CHECK_TRUE(tp_appid_ctxt != nullptr);
+
+    TPLibHandler::tp_mp_init(*tp_appid_ctxt);
 
     TpAppIdCreateSession asf = tph->tpsession_factory();
     ThirdPartyAppIdSession* tpsession = asf(*tp_appid_ctxt);
@@ -98,6 +110,21 @@ TEST(tp_lib_handler, tp_lib_handler_get)
     tph = TPLibHandler::get();
     TPLibHandler* tph2 = TPLibHandler::get();
     CHECK_EQUAL(tph, tph2);
+    TPLibHandler::pfini();
+}
+
+TEST(tp_lib_handler, tp_mp_init)
+{
+    config.tp_appid_path="./libtp_mock.so";
+    config.tp_appid_config="./tp.config";
+
+    tph = TPLibHandler::get();
+    ThirdPartyAppIdContext* tp_appid_ctxt = TPLibHandler::create_tp_appid_ctxt(config, ctxt.get_odp_ctxt());
+
+    TPLibHandler::tp_mp_init(*tp_appid_ctxt);
+    CHECK_TRUE(tp_appid_ctxt != nullptr);
+
+    delete tp_appid_ctxt;
     TPLibHandler::pfini();
 }
 

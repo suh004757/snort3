@@ -8,7 +8,7 @@ Snort 3 User Manual
 The Snort Team
 
 Revision History
-Revision 3.1.59.0 2023-04-06 17:16:09 EDT TST
+Revision 3.10.0.0 2025-11-24 15:32:37 EST TST
 
 ---------------------------------------------------------------------
 
@@ -72,11 +72,12 @@ Table of Contents
     5.15. Performance Monitor
     5.16. POP and IMAP
     5.17. Port Scan
-    5.18. Sensitive Data Filtering
-    5.19. SMTP
-    5.20. Telnet
-    5.21. Trace
-    5.22. Wizard
+    5.18. Advanced Logging
+    5.19. Sensitive Data Filtering
+    5.20. SMTP
+    5.21. Telnet
+    5.22. Trace
+    5.23. Wizard
 
 6. DAQ Configuration and Modules
 
@@ -433,6 +434,7 @@ the following order:
  2. Snort will try the directory containing the including file.
  3. Snort will try the directory containing the -c configuration
     file.
+ 4. Snort will try the current working directory.
 
 Some things to keep in mind:
 
@@ -734,6 +736,8 @@ Parameter limits:
   * max32 = 4294967295
   * max53 = 9007199254740992
   * maxSZ = 9007199254740992
+  * max63 = 9223372036854775807
+  * max64 = 18446744073709551615
 
 
 2.4. Plugins
@@ -748,8 +752,8 @@ objectives, including:
   * IpsOption - for detection in Snort rules
   * IpsAction - for custom actions
   * Logger - for handling events
-  * Mpse - for fast pattern matching
-  * So - for dynamic rules
+  * MPSE - for fast pattern matching
+  * SO - for dynamic rules
 
 The power of plugins is that they have a very focused purpose and can
 be created with relative ease. For example, you can extend the rule
@@ -955,17 +959,20 @@ balances speed and memory. For a faster search at the expense of
 significantly more memory, use ac_full. For best performance and
 reasonable memory, download the hyperscan source from Intel.
 
+Rule group summary is printed at start up under "port rule counts"
+and "service rule counts" sections.
+
 2.7.2. Fast Patterns
 
 Fast patterns are content strings that have the fast_pattern option
 or which have been selected by Snort automatically to be used as a
 fast pattern. Snort will by default choose the longest pattern in the
 rule since that is likely to be most unique. That is not always the
-case so add fast_pattern to the appropriate content option for best
-performance. The ideal fast pattern is one which, if found, is very
-likely to result in a rule match. Fast patterns that match frequently
-for unrelated traffic will cause Snort to work hard with little to
-show for it.
+case so add fast_pattern to the appropriate content or regex option
+for best performance. The ideal fast pattern is one which, if found,
+is very likely to result in a rule match. Fast patterns that match
+frequently for unrelated traffic will cause Snort to work hard with
+little to show for it.
 
 Certain contents are not eligible to be used as fast patterns.
 Specifically, if a content is negated, then if it is also relative to
@@ -979,6 +986,50 @@ left-to-right. Rule evaluation requires checking each detection
 option in a rule and is a fairly costly process which is why fast
 patterns are so important. Rule evaluation aborts on the first
 non-matching option.
+
+For a port-based rule, all components of the rule header have to
+match before the rule fires. For a service-based rule, evaluation of
+the header is skipped. A rule becomes service-based in the following
+cases:
+
+  * "service" IPS option is present in the rule body
+  * a service specific IPS option is present (like http_param,
+    file_data, dnp3_data)
+  * a service protocol is defined in the rule header
+
+Examples:
+
+# Port group - protocol and ports are evaluated in any case
+alert tcp any 90 -> any 5321 (msg: "Port group rule";)
+
+# "any" port group - protocol and ports are evaluated in any case
+alert tcp (msg: "Port group rule with default header";)
+
+# "service" option puts the rule to SMTP group and port group.
+# If the SMTP service is assigned on flow, "tcp" proto and port "90" have no effect.
+# In other case, header is evaluated - since matched as a part of port group
+alert tcp any 90 -> any any (service: smtp; msg: "SMTP and port group";)
+
+# DNP3 service is detected automatically, DNP3 group only.
+# In a fact, "tcp" proto and port "90" has no effect at all.
+alert tcp any 90 -> any any (dnp3_data; msg: "DNP3 group";)
+
+# Service protocol in the header puts the rule to DNP3 group.
+# In a fact, "tcp" proto and port "90" has no effect at all.
+alert dnp3 any 90 -> any any (msg: "DNP3 group";)
+
+Note that detection module can extend a rule with more services. For
+details, check detection.service_extension option.
+
+In case you need to match the service-based rule with regard to
+specific protocol, take a look at IPS option "ip_proto" - it
+guarantees that specified protocol is used.
+
+Example when such explicit check is required:
+
+# Since the rule is added to both "any" port-group and "igmp" service group,
+# to decrease false-positive due to "any" port-group, ip_proto:2 is used.
+alert ip ( ip_proto:2; content:"foo";  service:igmp; )
 
 When rule evaluation takes place, the fast pattern match will
 automatically be skipped if possible. Note that this differs from
@@ -1002,9 +1053,7 @@ Stateful evaluation is supported for the following buffers:
 
  1. pkt_data — as a sequence of TCP session bytes with respect to
     their direction (client-to-server, server-to-client)
- 2. js_data — normalized JavaScript text from the same data transfer
-    session
- 3. file_data — the same file bytes, e.g. flows from different files
+ 2. file_data — the same file bytes, e.g. flows from different files
     do not overlap
 
 
@@ -1025,7 +1074,7 @@ to figure out more advanced usage.
 
 Required:
 
-  * a compiler that supports the C++14 feature set
+  * a compiler that supports the C++17 feature set
   * cmake to build from source
   * daq from https://github.com/snort3/libdaq for packet IO
   * dnet from https://github.com/dugsong/libdnet.git for network
@@ -1037,7 +1086,7 @@ Required:
     signatures, the protected_content rule option, and SSL service
     detection
   * pcap from http://www.tcpdump.org for tcpdump style logging
-  * pcre from http://www.pcre.org for regular expression pattern
+  * pcre2 from http://www.pcre.org for regular expression pattern
     matching
   * pkgconfig from https://www.freedesktop.org/wiki/Software/
     pkg-config/ to locate build dependencies
@@ -1058,6 +1107,8 @@ Optional:
     their instructions for building it as a shared library.
   * iconv from https://ftp.gnu.org/pub/gnu/libiconv/ for converting
     UTF16-LE filenames to UTF8 (usually included in glibc)
+  * libml from https://github.com/snort3/libml to enable Snort ML,
+    Neural Network-based Exploit Detector
   * libunwind from https://www.nongnu.org/libunwind/ to attempt to
     dump a somewhat readable backtrace when a fatal signal is
     received
@@ -1371,7 +1422,6 @@ a restart:
   * attribute_table.max_hosts
   * attribute_table.max_services_per_host
   * daq.snaplen
-  * detection.asn1
   * file_id.max_files_cached
   * process.chroot
   * process.daemon
@@ -2572,6 +2622,128 @@ amount of bytes to be extracted from payload can be less than
 specified by user. This might happen when the buffer has fewer bytes
 (from the cursor position) than specified in the option.
 
+5.4.6. Connectors
+
+Connectors are a set of modules that are used to exchange
+message-oriented data among Snort threads and the external world. A
+typical use-case is HA (High Availability) message exchange.
+Connectors serve to decouple the message transport from the message
+creation/consumption. Connectors expose a common API for several
+forms of message transport.
+
+Connectors are a Snort plugin type.
+
+5.4.6.1. Connector (parent plugin class)
+
+Connectors may either be a simplex channel and perform unidirectional
+communications. Or may be duplex and perform bidirectional
+communications. The TcpConnector is duplex while the FileConnector is
+simplex.
+
+All subtypes of Connector have a direction configuration element and
+a connector element. The connector string is the key used to identify
+the element for client module configuration. The direction element
+may have a default value, for instance TcpConnector is duplex.
+
+Currently there are the following implementations of the Connector:
+
+  * TcpConnector - Exchange messages over a tcp channel.
+  * FileConnector - Write messages to files and read messages from
+    files.
+  * StdConnector - Exchange messages over a standard input/output.
+
+5.4.6.2. TcpConnector
+
+TcpConnector is a subclass of Connector and implements a DUPLEX type
+Connector, able to send and receive messages over a tcp session.
+
+TcpConnector adds a few session setup configuration elements:
+
+  * setup = call or answer - call is used to have TcpConnector
+    initiate the connection. answer is used to have TcpConnector
+    accept incoming connections.
+  * address = <addr> - used for call setup to specify the partner
+  * ports = "port port …" - used to pick a port number for call and 
+    answer modes. If the ports list contains more than one port, the
+    "per-thread" destination mode will be assumed. In this mode, each
+    thread will connect to a corresponding destination port by
+    selecting a port number from the list based on the instance_id.
+
+An example segment of TcpConnector configuration:
+
+tcp_connector =
+{
+    {
+        connector = 'tcp_1',
+        address = '127.0.0.1',
+        setup = 'call',
+        ports = "11000 11001 11002 11003",
+    },
+}
+
+5.4.6.3. FileConnector
+
+FileConnector implements a Connector that can either read from files
+or write to files. FileConnector’s are simplex and must be configured
+to be CONN_TRANSMIT or CONN_RECEIVE.
+
+FileConnector configuration adds two additional element:
+
+  * name = string - used as part of the message file name
+  * text_format = bool - FileConnector works in binary mode by
+    default, the option switches it to text mode
+
+The configured name string is used to construct the actual names as
+in:
+
+  * file_connector_NAME_transmit and file_connector_NAME_receive
+
+All messages for one Snort invocation are read and written to one
+file.
+
+In the case of a receive FileConnector, all messages are read from
+the file prior to the start of packet processing. This allows the
+messages to establish state information for all processed packets.
+
+An example segment of FileConnector configuration:
+
+file_connector =
+{
+    {
+        connector = 'file_tx_1',
+        direction = 'transmit',
+        text_format = true,
+        name = 'HA'
+    },
+    {
+        connector = 'file_rx_1',
+        direction = 'receive',
+        text_format = true,
+        name = 'HA'
+    },
+}
+
+5.4.6.4. StdConnector
+
+StdConnector is an implementation of a Connector that has the
+capability to read from the standard input and write to the standard
+output. Its principal purpose is testing.
+
+All messages transmitted through the stdout are automatically
+appended with a new line. Therefore, it is expected that each message
+read from the stdin will also be separated by a newline.
+
+The std_connector module automatically sets-up three default
+connectors on startup:
+
+  * stdout: the default transmit connector
+  * stdin: the default receive connector
+  * stdio: the default duplex connector.
+
+An example segment of a duplex StdConnector configuration:
+
+std_connector = { { connector = std_in_out, direction = duplex } }
+
 
 5.5. Consolidated Config
 
@@ -2588,6 +2760,10 @@ warnings and errors are still printed to stderr).
 The dump mode is activated by the following options:
 --dump-config-text, --dump-config=all, --dump-config=top. They are
 described in detail below.
+
+The --gen-dump-config <file> option enables Snort to dump
+configuration to a file with PID, timestamp, and config generation ID
+during startup and reload.
 
 The simple configuration is used in examples. The output contains
 applied configurations (defaults and configured). To simplify the
@@ -2868,6 +3044,18 @@ Example: snort -c snort.lua --dump-config=top | jq .
         "show_rebuilt_packets": true
     },
 }
+
+5.5.3. Configuration Dump Generation During Startup and Reload
+
+The --gen-dump-config <file> option dumps configuration in a file in
+JSON format, similar to the --dump-config=all option. It creates a
+file during startup and reload, with the specified name, timestamp
+and config generation ID appended.
+
+Example: snort -c snort.lua --gen-dump-config dump_output
+
+After execution, the "dump_output_<timestamp>_<config_gen_id>" file
+will be generated.
 
 
 5.6. DCE Inspectors
@@ -3329,25 +3517,29 @@ There are 3 steps to enable file processing:
 5.7.3. Pre-packaged File Magic Rules
 
 A set of file magic rules is packaged with Snort. They can be located
-at "lua/file_magic.lua". To use this feature, it is recommended that
-these pre-packaged rules are used; doing so requires that you include
-the file in your Snort configuration as such (already in snort.lua):
+at "lua/file_magic.rules". To use this feature, it is recommended
+that these pre-packaged rules are used; doing so requires that you
+include the file in your Snort configuration as such (already in
+snort.lua):
 
-dofile('magic.lua')
+file_id = { rules_file = 'file_magic.rules' }
 
 Example:
 
-{ type = "GIF", id = 62, category = "Graphics", rev = 1,
-  magic = { { content = "| 47 49 46 38 37 61 |",offset = 0 } } },
+file_id (msg:"GIF"; file_meta:type GIF, id 62, category "Graphics";
+  file_data; content:"| 47 49 46 38 37 61 |", depth 6, offset 0; gid:4; sid:56; rev:1;)
 
-{ type = "GIF", id = 63, category = "Graphics", rev = 1,
-  magic = { { content = "| 47 49 46 38 39 61 |",offset = 0 } } },
+file_id (msg:"GIF"; file_meta:type GIF, id 63, category 'Graphics";
+  file_data; content:"| 47 49 46 38 39 61 |", depth 6, offset 0; gid:4; sid:57; rev:1;)
 
 The previous two rules define GIF format, because two file magics are
 different. File magics are specified by content and offset, which
 look at content at particular file offset to identify the file type.
 In this case, two magics look at the beginning of the file. You can
 use character if it is printable or hex value in between "|".
+
+Note that file_meta and a fast-pattern option (content, regex) are
+required for each file_id rule.
 
 5.7.4. File Policy
 
@@ -3465,106 +3657,7 @@ message content. The stream HA content is always present in the
 messages while the ancillary module content is only present when
 requested via a status change request.
 
-5.8.2. Connector
-
-Connectors are a set of modules that are used to exchange
-message-oriented data among Snort threads and the external world. A
-typical use-case is HA (High Availability) message exchange.
-Connectors serve to decouple the message transport from the message
-creation/consumption. Connectors expose a common API for several
-forms of message transport.
-
-Connectors are a Snort plugin type.
-
-5.8.2.1. Connector (parent plugin class)
-
-Connectors may either be a simplex channel and perform unidirectional
-communications. Or may be duplex and perform bidirectional
-communications. The TcpConnector is duplex while the FileConnector is
-simplex.
-
-All subtypes of Connector have a direction configuration element and
-a connector element. The connector string is the key used to identify
-the element for sidechannel configuration. The direction element may
-have a default value, for instance TcpConnector’s are duplex.
-
-There are currently two implementations of Connectors:
-
-  * TcpConnector - Exchange messages over a tcp channel.
-  * FileConnector - Write messages to files and read messages from
-    files.
-
-5.8.2.2. TcpConnector
-
-TcpConnector is a subclass of Connector and implements a DUPLEX type
-Connector, able to send and receive messages over a tcp session.
-
-TcpConnector adds a few session setup configuration elements:
-
-  * setup = call or answer - call is used to have TcpConnector
-    initiate the connection. answer is used to have TcpConnector
-    accept incoming connections.
-  * address = <addr> - used for call setup to specify the partner
-  * base_port = port - used to construct the actual port number for 
-    call and answer modes. Actual port used is (base_port +
-    instance_id).
-
-An example segment of TcpConnector configuration:
-
-tcp_connector =
-{
-    {
-        connector = 'tcp_1',
-        address = '127.0.0.1',
-        setup = 'call',
-        base_port = 11000
-    },
-}
-
-5.8.2.3. FileConnector
-
-FileConnector implements a Connector that can either read from files
-or write to files. FileConnector’s are simplex and must be configured
-to be CONN_TRANSMIT or CONN_RECEIVE.
-
-FileConnector configuration adds two additional element:
-
-  * name = string - used as part of the message file name
-  * format = text or binary - FileConnector supports two file types
-
-The configured name string is used to construct the actual names as
-in:
-
-  * file_connector_NAME_transmit and file_connector_NAME_receive
-
-All messages for one Snort invocation are read and written to one
-file.
-
-In the case of a receive FileConnector, all messages are read from
-the file prior to the start of packet processing. This allows the
-messages to establish state information for all processed packets.
-
-Connectors are used solely by SideChannel
-
-An example segment of FileConnector configuration:
-
-file_connector =
-{
-    {
-        connector = 'file_tx_1',
-        direction = 'transmit',
-        format = 'text',
-        name = 'HA'
-    },
-    {
-        connector = 'file_rx_1',
-        direction = 'receive',
-        format = 'text',
-        name = 'HA'
-    },
-}
-
-5.8.3. Side Channel
+5.8.2. Side Channel
 
 SideChannel is a Snort module that uses Connectors to implement a
 messaging infrastructure that is used to communicate between Snort
@@ -3577,6 +3670,8 @@ SideChannel adds functionality onto the Connector as:
     direct message to/from various SideClass instancs.
   * application receive processing - handler for received messages on
     a specific port.
+  * message formatting - convert data to text format if configured to
+    do so
 
 SideChannel’s are always implement a duplex (bidirectional) messaging
 model and can map to separate transmit and receive Connectors.
@@ -3610,6 +3705,7 @@ side_channel =
                 connector = 'file_tx_1',
             }
         },
+        format = "text"
     },
 }
 
@@ -3618,13 +3714,13 @@ file_connector =
     {
         connector = 'file_tx_1',
         direction = 'transmit',
-        format = 'text',
+        text_format = true,
         name = 'HA'
     },
     {
         connector = 'file_rx_1',
         direction = 'receive',
-        format = 'text',
+        text_format = true,
         name = 'HA'
     },
 }
@@ -3998,7 +4094,33 @@ consumes somewhat more of the sensor’s resources.
 This feature is off by default. script_detection = true will activate
 it.
 
-5.10.3.4. gzip
+5.10.3.4. partial_depth_body and partial_depth_header
+
+Partial depth detection enables faster threat detection by
+immediately forwarding partial message data to the detection engine
+before the complete message arrives. This feature can be configured
+independently for HTTP request bodies (partial_depth_body) and
+headers and request line (partial_depth_header).
+
+Configuration options:
+0 (default):    Feature disabled
+-1 (unlimited): Enable for all partial messages regardless of size
+Positive value: Enable only when received bytes are below the specified threshold
+
+For HTTP request bodies only, the maximum configurable value is
+16,384 bytes. Use partial_depth_body = -1 when early detection is
+needed beyond this limit. HTTP headers have no such limitation.
+
+Partially inspected request lines are not parsed, the raw content is
+available in the http_raw_request buffer. Incomplete lines in
+partially inspected headers are not parsed. The raw content of the
+partial header is available in the http_raw_header buffer.
+
+This feature is turned off by default by setting partial_depth_body =
+0 and partial_depth_header = 0. To activate it, set the corresponding
+parameter to the desired value.
+
+5.10.3.5. gzip
 
 http_inspect by default decompresses deflate and gzip message bodies
 before inspecting them. This feature can be turned off by unzip =
@@ -4007,14 +4129,14 @@ improvement but at a very high price. It is unlikely that any
 meaningful inspection of message bodies will be possible. Effectively
 HTTP processing would be limited to the headers.
 
-5.10.3.5. normalize_utf
+5.10.3.6. normalize_utf
 
 http_inspect will decode utf-8, utf-7, utf-16le, utf-16be, utf-32le,
 and utf-32be in response message bodies based on the Content-Type
 header. This feature is on by default: normalize_utf = false will
 deactivate it.
 
-5.10.3.6. decompress_pdf
+5.10.3.7. decompress_pdf
 
 decompress_pdf = true will enable decompression of compressed
 portions of PDF files encountered in a message body. http_inspect
@@ -4023,7 +4145,7 @@ locate PDF streams with a single /FlateDecode filter. The compressed
 content is decompressed and made available through the file data rule
 option.
 
-5.10.3.7. decompress_swf
+5.10.3.8. decompress_swf
 
 decompress_swf = true will enable decompression of compressed SWF
 (Adobe Flash content) files encountered in a message body. The
@@ -4033,13 +4155,13 @@ LZMA. The compressed content is decompressed and made available
 through the file data rule option. The compressed SWF file signature
 is converted to FWS to indicate an uncompressed file.
 
-5.10.3.8. decompress_zip
+5.10.3.9. decompress_zip
 
 decompress_zip = true will enable decompression of compressed zip
 archives encountered in a message body. The compressed content is
 decompressed and made available through the file_data rule option.
 
-5.10.3.9. decompress_vba
+5.10.3.10. decompress_vba
 
 decompress_vba = true will enable decompression of RLE (Run Length
 Encoding) compressed vba (Visual Basic for Applications) macro data
@@ -4049,7 +4171,7 @@ Linking and Embedding) file embedded with the files containing RLE
 compressed vba macro data. The decompressed vba macro data is then
 made available through the vba_data ips rule option.
 
-5.10.3.10. max_mime_attach
+5.10.3.11. max_mime_attach
 
 HTTP request message bodies may be in MIME format. Each file
 attachment is separately incorporated in the file_data rule option.
@@ -4058,7 +4180,7 @@ may consume a lot of processing power. This parameter limits the
 number of files from one message that are inspected. The default
 value is 5.
 
-5.10.3.11. normalize_javascript
+5.10.3.12. normalize_javascript
 
 normalize_javascript = true will enable legacy normalizer of
 JavaScript within the HTTP response body. http_inspect looks for
@@ -4071,7 +4193,7 @@ http_inspect also replaces consecutive whitespaces with a single
 space and normalizes the plus by concatenating the strings. Such
 normalizations refer to basic JavaScript normalization.
 
-5.10.3.12. xff_headers
+5.10.3.13. xff_headers
 
 This configuration supports defining custom x-forwarded-for type
 headers. In a multi-vendor world, it is quite possible that the
@@ -4086,7 +4208,7 @@ they are defined, e.g "x-forwarded-for" will be preferred than
 "true-client-ip" if both headers are present in the stream. The
 header names should be delimited by a space.
 
-5.10.3.13. maximum_host_length
+5.10.3.14. maximum_host_length
 
 Setting maximum_host_length causes http_inspect to generate 119:25 if
 the Host header value including optional white space exceeds the
@@ -4094,7 +4216,7 @@ specified length. In the abnormal case of multiple Host headers, the
 total length of the combined values is used. The default value is -1,
 meaning do not perform this check.
 
-5.10.3.14. maximum_chunk_length
+5.10.3.15. maximum_chunk_length
 
 http_inspect strictly limits individual chunks within a chunked
 message body to be less than four gigabytes.
@@ -4102,17 +4224,17 @@ message body to be less than four gigabytes.
 A lower limit may be configured by setting maximum_chunk_length. Any
 chunk longer than maximum chunk length will generate a 119:16 alert.
 
-5.10.3.15. maximum_header_length
+5.10.3.16. maximum_header_length
 
 http_inspect generates 119:19 when the length of a header exceeds
 maximum_header_length = N {0 : 65535} (default 4096).
 
-5.10.3.16. maximum_headers
+5.10.3.17. maximum_headers
 
 http_inspect generates 119:20 when the number of headers exceeds
 maximum_headers = N {0 : 65535} (default 200).
 
-5.10.3.17. maximum_pipelined_requests
+5.10.3.18. maximum_pipelined_requests
 
 http_inspect generates 119:34 when the number of pipelined requests
 exceeds maximum_pipelined_requests = N {0 : 99} (default 99). This
@@ -4122,7 +4244,7 @@ the case of an alternating sequence of requests and responses. It
 will trigger the alert once the client issue a request before getting
 the response to a previous request.
 
-5.10.3.18. URI processing
+5.10.3.19. URI processing
 
 Normalization and inspection of the URI in the HTTP request message
 is a key aspect of what http_inspect does. The best way to normalize
@@ -4721,6 +4843,12 @@ concurrently in a single HTTP/2 flow. The default and minimum
 configurable value is 100. It can be configured up to a maximum of
 1000.
 
+5.11.2.2. settings_max_frame_size
+
+This sets the maximum allowed value for settings frame
+SETTINGS_MAX_FRAME_SIZE. The default and max value is 16777215. The
+minimum configurable value is 16384.
+
 5.11.3. Detection rules
 
 Since HTTP/2 traffic is processed through the HTTP inspector, all of
@@ -4749,6 +4877,72 @@ This feature makes it easy to add HTTP/2 inspection without modifying
 large numbers of existing rules. New rules should explicitly specify
 "service http,http2;" if that is the desired behavior. Eventually
 support for http implies http2 may be deprecated and removed.
+
+Occasionally one needs a rule that looks at the content of the raw
+HTTP/2 frame, for example to match some odd value for an identifier
+in a settings frame:
+
+alert http2 (
+    msg:"SETTINGS frame with odd max frame size";
+    flow:to_server,established;
+    http2_frame_header; content:"|04|",offset 3,depth 1;
+    http2_frame_data; content:"|00 05 12 34 56 78|";
+    sid:1;
+)
+
+Here http2_frame_header represents the 9 bytes of the HTTP/2 header
+of the frame, and http2_frame_data represents the data part of the
+same frame after any padding was removed.
+
+Support for http2_frame_header is limited to data, headers, settings
+and push promise frames, while support for http2_frame_data is
+limited to headers, settings, push promise and continuation frames.
+
+For frames that support both http2_frame_header and http2_frame_data
+the rule has to match both on the same frame as in the example above.
+
+When http2_frame_data is matching on a headers or push promise
+continuation frame, http2_frame_header will match on the header of
+the headers or push promise frame. In the example below the header
+string is matched on a continuation of a headers frame.
+
+alert http2 (
+    http2_frame_header; content:"|01|", offset 3, depth 1;
+    http2_frame_data; content:"header";
+    sid:1;
+)
+
+In the example below the header string is matched on a continuation
+of a push promise frame.
+
+alert http2 (
+    http2_frame_header; content:"|05|", offset 3, depth 1;
+    http2_frame_data; content:"header";
+    sid:1;
+)
+
+Matching http2_frame_header on a data frame may be mixed matching on
+its payload, and, as one would expect, the http2_frame_header is the
+one from the data frame that is matching the payload.
+
+alert http2 (
+    http2_frame_header; content:"|00|", offset 3, depth 1;
+    file_data; content:"response";
+    sid:1;
+)
+
+Mixing the two HTTP/2 frame options with HTTP options at the level of
+an HTTP transaction (where the two matches correspond to different
+HTTP/2 frames) is not recommended. This is an example that will not
+work, it tries to match on the header of a data frame and the payload
+of a headers frame.
+
+alert http2 (
+    msg:"DO NOT ATTEMPT - THIS RULE WILL NOT WORK";
+    http2_frame_header; content:"|00|", offset 3, depth 1;
+    http_method; content:"GET";
+    sid:1;
+)
 
 
 5.12. IEC104 Inspector
@@ -5250,8 +5444,8 @@ monitoring such data:
 The base tracker is used to gather running statistics about Snort and
 its running modules. All Snort modules gather, at the very least,
 counters for the number of packets reaching it. Most supplement these
-counts with those for domain specific functions, such as
-http_inspect’s number of GET requests seen.
+counts with those for domain specific functions, such as the number
+of GET requests seen by http_inspect.
 
 Statistics are gathered live and can be reported at regular
 intervals. The stats reported correspond only to the interval in
@@ -5657,7 +5851,351 @@ require the least tuning. The low sensitivity level does not catch
 filtered scans, since these are more prone to false positives.
 
 
-5.18. Sensitive Data Filtering
+5.18. Advanced Logging
+
+--------------
+
+Snort 3 can log IPS events with some meta data and dump packets.
+Advanced Logging feature extends that ability to log
+protocol-specific data, sniffing traffic alongside with normal
+inspection.
+
+5.18.1. Configurations
+
+The module’s configuration consists of two parts:
+
+  * global parameters
+
+      + formatting - log record format
+      + connector - Connector object through which logs will be sent.
+        See Connectors page for more details.
+      + time - timestamp format
+  * protocol-targeted parameters bind the targeted service and events
+    with filters and a set of fields to log
+
+      + service - protocol name
+      + tenant_id - a filter, apply the binding only for traffic
+        marked with the tenant ID
+      + on_events - events in a protocol session to be logged
+      + fields - data fields to log (if a field is not supported it
+        will be ignored)
+
+Configuration from different bindings do not interfere. Among other
+things it allows tenants to get independent logging configurations.
+
+extractor =
+{
+    formatting = 'csv',
+    connector = 'stdout',
+
+    protocols =
+    {
+        { service = 'http', on_events = 'eot', fields = 'ts, uri, host, method' },
+        { service = 'ftp', on_events = 'request', fields = 'ts, command, arg' },
+        { service = 'http', on_events = 'eot', fields = 'ts, uri' },
+        { service = 'conn', on_events = 'eof', fields = 'ts, uid, service' },
+        { service = 'dns', on_events = 'response', fields = 'ts, uid, query, answers' }
+        { service = 'weird', on_events = 'builtin', fields = 'ts, msg, gid, sid' }
+        { service = 'notice', on_events = 'ips_logging', fields = 'msg, sid, refs' }
+    }
+}
+
+5.18.2. Supported Parameters
+
+Timestamp formats:
+
+  * snort prints timestamp as in IPS events (see snort command line
+    options -U and -y) (string ts field)
+  * snort_yy same as above, but using YYYY-MM-DD format (string ts
+    field)
+  * unix prints UTC time in seconds (integer part) and microseconds
+    (fractional part) (floating ts field)
+  * unix_s prints UTC time in seconds (integer ts field)
+  * unix_us prints UTC time in microseconds (integer ts field)
+
+Services and their events:
+
+  * HTTP, HTTP2
+
+      + eot (request-response pair)
+  * FTP
+
+      + request
+      + response
+      + eot (a session defined by the following commands: APPE, DELE,
+        RETR, STOR, STOU, ACCT, PORT, PASV, EPRT, EPSV)
+  * SSL
+
+      + tls_metadata_event
+  * DNS
+
+      + response
+  * connection (conn)
+
+      + eof (end of flow)
+  * internal built-in checks which failed (weird)
+
+      + builtin (internally-detected infraction is queued for further
+        processing)
+  * triggered IPS rule, whether built-in or text or SO (notice)
+
+      + ips_logging (matched rules sent to IPS logging)
+      + context_logging (matched rule in an IPS logger)
+  * QUIC
+
+      + handshake (log on handshake completion)
+
+Common fields available for every service:
+
+  * ts - timestamp of the current packet, which triggers logging
+  * uid - connection id, to correlate log records related to the same
+    flow
+  * id.orig_h - client IP address
+  * id.orig_p - client TCP port
+  * id.resp_h - server IP address
+  * id.resp_p - server TCP port
+  * pkt_num - packet number
+  * tenant_id - tenant identifier
+
+Fields supported for HTTP:
+
+  * method - verb used in HTTP request
+  * host - Host header
+  * uri - URI from request
+  * user_agent - User-Agent header from client
+  * referrer - Referrer header
+  * origin - Origin header from client
+  * version - Version from request
+  * status_code - status code returned by server
+  * status_msg - status message returned by server
+  * trans_depth - number of request-response pairs seen in the
+    session
+  * request_body_len - length of the body, decompressed and
+    normalized, of the HTTP request
+  * response_body_len - length of the body, decompressed and
+    normalized, of the HTTP response
+  * info_code - last informational status code returned by the server
+  * info_msg - last informational reason phrase returned by the
+    server
+  * proxied - list with the headers associated with proxied requests
+  * orig_filenames - list with the names of the files sent by client
+  * resp_filenames - list with the names of the files sent by server
+  * orig_mime_types - list with the content types of the files sent
+    by client
+  * resp_mime_types - list with the content types of the files sent
+    by server
+
+Fields supported for FTP:
+
+  * command - last command seen in a session
+  * arg - request parameters
+  * user - user name set for a session
+  * reply_code - reply code from server in response to command
+  * reply_msg - reply message from server in response to command
+  * file_size - size of the file transferred
+  * data_channel.passive - data channel mode
+  * data_channel.orig_h - IP address of data channel originator
+  * data_channel.resp_h - IP address of data channel receiving point
+  * data_channel.resp_p - TCP port of data channel receiving point
+
+Fields supported for SSL:
+
+  * version - SSL/TLS version that the server chose
+  * server_name_identifier - Server Name Identifier ( SNI ) extracted
+    from Client Hello
+  * validation_status - result of certificate validation
+  * subject - RFC2253 formatted certificate subject information
+  * issuer - RFC2253 formatted certificate issuer information
+  * module_identifier - name of snort module that populated the event
+  * cipher - SSL/TLS cipher suite that the server chose
+  * curve - named elliptic curve the server chose
+
+Fields supported for DNS:
+
+  * proto - transport protocol for DNS connection
+  * trans_id - A 16 bit identifier assigned by the program that
+    generates the query
+  * query - The domain name that is the subject of this DNS
+    transaction
+  * qclass - A 16 bit integer that specifies the class of the query
+  * qclass_name - A descriptive name for the class of the query
+  * qtype - A 16 bit integer that specifies the type of the query
+  * qtype_name - A descriptive name for the type of the query
+  * rcode - A 16 bit integer that specifies the response code to the
+    query
+  * rcode_name - A descriptive name for the response code to the
+    query
+  * AA - A boolean, true when this is an Authoritative Answer to the
+    query
+  * TC - A boolean, true when the message was truncated due to UDP
+    PDU size limits
+  * RD - A boolean, true when the client asks the server to pursue
+    the query recursively
+  * RA - A boolean, denotes the availability of recursive query
+    support at the server
+  * Z - A 3 bit integer set to 0 unless DNSSEC is used (see RFC 2535)
+  * answers - The list of answers to the query
+  * TTLs - The list of caching intervals for the corresponding
+    answers
+  * rejected - A boolean, true when the server responds with an error
+    code and no query
+  * auth - The list of authoritative responses
+  * addl - The list of additional responses
+
+The answers, auth, and addl lists contain all the RRs found in the
+corresponding message sections. Each RR is represented by a summary
+of its decoding. For these RR types the decoding contains type
+specific information (ip addresses, domain names, etc.): A, AAAA,
+BIND9 signing, CNAME, DNSKEY, DS, LOC, MX, NS, NSEC, OPT, PTR, RRSIG,
+SOA, SPF, SRV, SSHFP, TXT. For these RR types: CAA, HINFO, HTTPS,
+NSEC3, NSEC3PARAM, SVCB, TKEY, TSIG, the decoding contains only the
+name of the RR type. This is also the default decoding applied to all
+RR types that don’t have a type specific decoder. When the name of
+the type is not known it is decoded as UNKNOWN-N, where N is RR type
+numeric value.
+
+Fields supported for QUIC:
+
+  * version - QUIC version
+  * client_initial_dcid - client initial destination connection ID
+  * client_scid - client source connection ID
+  * server_scid - server source connection ID
+  * server_name - server name indication (SNI) from client hello
+  * client_protocol - application protocol requested by client
+  * history - connection history string
+
+Fields supported for connection:
+
+  * duration - connection duration in seconds
+  * proto - transport layer protocol of the connection
+  * service - connection’s application protocol
+  * orig_pkts - number of packets client sent
+  * resp_pkts - number of packets server sent
+  * orig_bytes - tcp/udp payload bytes client sent
+  * resp_bytes - tcp/udp payload bytes server sent
+
+For TCP orig_bytes and resp_bytes are calculated using first seen
+sequence number and next expected sequence number. These are reset
+during TCP flow restart. For this case only bytes seen following the
+restart will be reported.
+
+  * conn_state - records the connection state, which varies depending
+    on the protocol (UDP, TCP, or others):
+
+UDP Connection States:
+
+  * CLT_SRV_UDP_SEEN: Packets were seen from both the client and
+    server.
+  * CLT_UDP_SEEN: Only client packets were observed.
+  * SRV_UDP_SEEN: Only server packets were observed.
+
+TCP Connection States:
+
+The TCP connection state tracks both client and server states, each
+prefixed with CLT_ (for the client) and SRV_ (for the server). These
+states follow the TCP state machine as defined by the RFC, with the
+addition of TCP_MID_STREAM_SENT and TCP_MID_STREAM_REC to handle
+mid-stream traffic and TCP_STATE_NONE.
+
+OTH (Other Traffic):
+
+The OTH state is used for all non-UDP and non-TCP traffic, as well as
+for error cases.
+
+  * history - a string that tracks the connection’s history. It uses
+    letters to represent events, with uppercase letters denoting
+    client-side events and lowercase letters for server-side events.
+    Each letter appears only once for each direction, regardless of
+    how many times the event occurs.
+
+UDP Events: d: Packet with payload.
+
+TCP Events: s: SYN, h: SYN-ACK, a: Pure ACK or PUSH, d: Packet with
+payload, f: FIN, r: Reset.
+
+Fields supported for weird and notice logs:
+
+  * sid - unique signature number of the rule
+  * gid - component ID which generated the event
+  * msg - rule message
+  * proto - transport protocol
+  * source - assigned inspector
+
+notice events for text rules also get the following fields:
+
+  * action - action of triggered event
+  * refs - references mentioned in a rule
+  * rev - particular revision number of the rule
+
+5.18.3. Example
+
+Adding the following lines to a default snort configuration (which
+supports FTP inspection) would print some FTP logs to standard output
+in CSV format.
+
+FTP sessions with basic fields:
+
+std_connector = { }
+
+extractor =
+{
+    formatting = csv',
+    connector = 'stdout',
+    protocols =
+    {
+        {service = 'ftp', on_events = 'eot', fields = 'ts, command, user'}
+    }
+}
+
+Output:
+
+#ts,command,user
+946684800.000014,PORT,ftptest
+946684800.000016,RETR,
+946684800.000034,PORT,anonymous
+946684800.000036,RETR,
+946684800.000053,PORT,sfuser
+946684800.000055,RETR,
+
+Or FTP requests with the same set of fields:
+
+std_connector = { }
+
+extractor =
+{
+    formatting = 'csv',
+    connector = 'stdout',
+    protocols =
+    {
+        {service = 'ftp', on_events = 'request', fields = 'ts, command, user'}
+    }
+}
+
+Output:
+
+#ts,command,user
+946684800.000005,USER,ftptest
+946684800.000007,PASS,
+946684800.000009,SYST,
+946684800.000011,TYPE,
+946684800.000013,PORT,
+946684800.000015,RETR,
+946684800.000018,QUIT,
+946684800.000027,USER,anonymous
+946684800.000029,PASS,
+946684800.000031,TYPE,
+946684800.000033,PORT,
+946684800.000035,RETR,
+946684800.000037,SYST,
+946684800.000039,QUIT,
+946684800.000048,USER,sfuser
+946684800.000050,PASS,
+946684800.000052,PORT,
+946684800.000054,RETR,
+946684800.000057,QUIT,
+
+
+5.19. Sensitive Data Filtering
 
 --------------
 
@@ -5667,21 +6205,21 @@ credit card numbers, U.S. Social Security numbers, phone numbers, and
 email addresses. A rich regular expression syntax is available for
 defining your own PII.
 
-5.18.1. Hyperscan
+5.19.1. Hyperscan
 
 The sd_pattern rule option is powered by the open source Hyperscan
 library from Intel. It provides a regex grammar which is mostly PCRE
 compatible. To learn more about Hyperscan see https://intel.github.io
 /hyperscan/dev-reference/
 
-5.18.2. Syntax
+5.19.2. Syntax
 
 Snort provides sd_pattern as IPS rule option with no additional
 inspector overhead. The Rule option takes the following syntax.
 
 sd_pattern: "<pattern>"[, threshold <count>];
 
-5.18.2.1. Pattern
+5.19.2.1. Pattern
 
 Pattern is the most important and is the only required parameter to
 sd_pattern. It supports 5 built-in patterns which are configured by
@@ -5731,7 +6269,7 @@ but would not match 1@ourdomain.com ab12@ourdomain.com or
 Note: This is just an example, this pattern is not suitable to detect
 many correctly formatted emails.
 
-5.18.2.2. Threshold
+5.19.2.2. Threshold
 
 Threshold is an optional parameter allowing you to change built-in
 default value (default value is 1). The following two instances are
@@ -5749,7 +6287,7 @@ This example requires 300 matches of the pattern "This is a string
 literal" to qualify as a positive match. That is, if the string only
 occurred 299 times in a packet, you will not see an event.
 
-5.18.2.3. Obfuscating built-in patterns
+5.19.2.3. Obfuscating built-in patterns
 
 Snort provides discreet logging for the built-in patterns
 "credit_card", "us_social", "us_social_nodashes", "us_phone", and
@@ -5762,7 +6300,7 @@ ips =
     obfuscate_pii = true
 }
 
-5.18.3. Examples
+5.19.3. Examples
 
 Complete Snort IPS rules with built-in sensitive data patterns.
 
@@ -5826,7 +6364,7 @@ Doesn’t match a rule like this.
 
 alert tcp (sid: 7; sd_pattern:"\b\w+@ourdomain\.com\b", threshold 2; msg: "Custom email")
 
-5.18.4. Caveats
+5.19.4. Caveats
 
  1. sd_pattern implementation relies on Hyperscan, regardless of the
     search engine specified in the config. So, Snort must be built
@@ -5842,13 +6380,13 @@ alert tcp (sid: 7; sd_pattern:"\b\w+@ourdomain\.com\b", threshold 2; msg: "Custo
     numbers.
 
 
-5.19. SMTP
+5.20. SMTP
 
 --------------
 
 SMTP inspector is a service inspector for SMTP protocol.
 
-5.19.1. Overview
+5.20.1. Overview
 
 The SMTP inspector examines SMTP connections looking for commands and
 responses. It also identifies the command, header and body sections,
@@ -5858,7 +6396,7 @@ identifies and whitelists the SMTP traffic.
 SMTP inspector logs the filename, email addresses, attachment names
 when configured.
 
-5.19.2. Configuration
+5.20.2. Configuration
 
 SMTP command lines can be normalized to remove extraneous spaces.
 TLS-encrypted traffic can be ignored, which improves performance. In
@@ -5867,7 +6405,7 @@ performance boost.
 
 The configuration options are described below:
 
-5.19.2.1. normalize and normalize_cmds
+5.20.2.1. normalize and normalize_cmds
 
 Normalization checks for more than one space character after a
 command. Space characters are defined as space (ASCII 0x20) or tab
@@ -5878,34 +6416,34 @@ example:
 
 smtp = { normalize = 'cmds', normalize_cmds = 'RCPT VRFY EXPN' }
 
-5.19.2.2. ignore_data
+5.20.2.2. ignore_data
 
 Set it to true to ignore data section of mail (except for mail
 headers) when processing rules.
 
-5.19.2.3. ignore_tls_data
+5.20.2.3. ignore_tls_data
 
 Set it to true to ignore TLS-encrypted data when processing rules.
 
-5.19.2.4. max_command_line_len
+5.20.2.4. max_command_line_len
 
 Alert if an SMTP command line is longer than this value. Absence of
 this option or a "0" means never alert on command line length. RFC
 2821 recommends 512 as a maximum command line length.
 
-5.19.2.5. max_header_line_len
+5.20.2.5. max_header_line_len
 
 Alert if an SMTP DATA header line is longer than this value. Absence
 of this option or a "0" means never alert on data header line length.
 RFC 2821 recommends 1024 as a maximum data header line length.
 
-5.19.2.6. max_response_line_len
+5.20.2.6. max_response_line_len
 
 Alert if an SMTP response line is longer than this value. Absence of
 this option or a "0" means never alert on response line length. RFC
 2821 recommends 512 as a maximum response line length.
 
-5.19.2.7. alt_max_command_line_len
+5.20.2.7. alt_max_command_line_len
 
 Overrides max_command_line_len for specific commands For example:
 
@@ -5921,11 +6459,11 @@ alt_max_command_line_len =
     },
 }
 
-5.19.2.8. invalid_cmds
+5.20.2.8. invalid_cmds
 
 Alert if this command is sent from client side.
 
-5.19.2.9. valid_cmds
+5.20.2.9. valid_cmds
 
 List of valid commands. We do not alert on commands in this list.
 
@@ -5935,36 +6473,36 @@ HELO HELP IDENT MAIL NOOP ONEX QUEU QUIT RCPT RSET SAML SEND SIZE
 STARTTLS SOML TICK TIME TURN TURNME VERB VRFY X-EXPS X-LINK2STATE
 XADR XAUTH XCIR XEXCH50 XGEN XLICENSE XQUE XSTA XTRN XUSR ]]
 
-5.19.2.10. data_cmds
+5.20.2.10. data_cmds
 
 List of commands that initiate sending of data with an end of data
 delimiter the same as that of the DATA command per RFC 5321 - "
 <CRLF>.<CRLF>".
 
-5.19.2.11. binary_data_cmds
+5.20.2.11. binary_data_cmds
 
 List of commands that initiate sending of data and use a length value
 after the command to indicate the amount of data to be sent, similar
 to that of the BDAT command per RFC 3030.
 
-5.19.2.12. auth_cmds
+5.20.2.12. auth_cmds
 
 List of commands that initiate an authentication exchange between
 client and server.
 
-5.19.2.13. xlink2state
+5.20.2.13. xlink2state
 
 Enable/disable xlink2state alert, options are {disable | alert |
 drop}. See CVE-2005-0560 for a description of the vulnerability.
 
-5.19.2.14. MIME processing depth parameters
+5.20.2.14. MIME processing depth parameters
 
 These four MIME processing depth parameters are identical to their
 POP and IMAP counterparts. See that section for further details.
 
 b64_decode_depth qp_decode_depth bitenc_decode_depth uu_decode_depth
 
-5.19.2.15. Log Options
+5.20.2.15. Log Options
 
 Following log options allow SMTP inspector to log email addresses and
 filenames. Please note, this is logged only with the unified2 output
@@ -6007,7 +6545,7 @@ This option specifies the depth for logging email headers. The
 allowed range for this option is 0 - 20480. A value of 0 will disable
 email headers logging. The default value for this option is 1464.
 
-5.19.3. Example
+5.20.3. Example
 
 smtp =
 {
@@ -6060,7 +6598,7 @@ smtp =
 }
 
 
-5.20. Telnet
+5.21. Telnet
 
 --------------
 
@@ -6070,7 +6608,7 @@ command sequences per RFC 854. It will also determine when a telnet
 connection is encrypted, per the use of the telnet encryption option
 per RFC 2946.
 
-5.20.1. Configuring the inspector to block exploits and attacks
+5.21.1. Configuring the inspector to block exploits and attacks
 
 ayt_attack_thresh number
 
@@ -6079,7 +6617,7 @@ the threshold number specified. This addresses a few specific
 vulnerabilities relating to bsd-based implementations of telnet.
 
 
-5.21. Trace
+5.22. Trace
 
 --------------
 
@@ -6092,7 +6630,7 @@ enable debug tracing, Snort must be configured at build time with
 wizard and snort.inspector_manager) are providing non-debug trace
 messages in normal production builds.
 
-5.21.1. Trace module
+5.22.1. Trace module
 
 The trace module is responsible for configuring traces and supports
 the following parameters:
@@ -6132,7 +6670,7 @@ The trace module supports config reloading. Also, it’s possible to
 set or clear modules traces and packet filter constraints via the
 control channel command.
 
-5.21.2. Trace module - configuring traces
+5.22.2. Trace module - configuring traces
 
 The trace module has the modules option - a table with trace
 configuration for specific modules. The following lines placed in
@@ -6214,7 +6752,7 @@ trace =
     }
 }
 
-5.21.3. Trace module - configuring packet filter constraints for
+5.22.3. Trace module - configuring packet filter constraints for
 packet related trace messages
 
 There is a capability to filter traces by the packet constraints. The
@@ -6269,7 +6807,7 @@ trace =
     }
 }
 
-5.21.4. Trace module - configuring trace output method
+5.22.4. Trace module - configuring trace output method
 
 There is a capability to configure the output method for trace
 messages. The trace module has the output option with two acceptable
@@ -6298,7 +6836,7 @@ trace =
 As a result, each trace message will be printed into syslog (the
 Snort run-mode will be ignored).
 
-5.21.5. Configuring traces via control channel command
+5.22.5. Configuring traces via control channel command
 
 There is a capability to configure module trace options and packet
 constraints via the control channel command by using a Snort shell.
@@ -6333,7 +6871,7 @@ trace.set({modules = {...}}) - set only module trace options keeping old filteri
 
 trace.set({}) - disable traces and constraints (set to empty)
 
-5.21.6. Trace messages format
+5.22.6. Trace messages format
 
 Each tracing message has a standard format:
 
@@ -6382,7 +6920,7 @@ m – minutes
 s – seconds
 S – milliseconds
 
-5.21.7. Example - Debugging rules using detection trace
+5.22.7. Example - Debugging rules using detection trace
 
 The detection engine is responsible for rule evaluation. Turning on
 the trace for it can help with debugging new rules.
@@ -6510,7 +7048,7 @@ detection:rule_eval:1: Matched rule gid:sid:rev 1:3:0
 detection:rule_vars:1: Rule options variables: var[0]=1 var[1]=10 var[2]=0
 04/22-20:21:40.905630, 1, TCP, raw, 56, C2S, 127.0.0.1:1234, 127.0.0.1:5678, 1:3:0, allow
 
-5.21.8. Example - Protocols decoding trace
+5.22.8. Example - Protocols decoding trace
 
 Turning on decode trace will print out information about the packets
 decoded protocols. Can be useful in case of tunneling.
@@ -6534,7 +7072,7 @@ decode:all:1: Codec ipv6 (protocol_id: 1) ip header starts at: 0x7f70800110f0, l
 decode:all:1: Codec icmp4 (protocol_id: 256) ip header starts at: 0x7f70800110f0, length is 8
 decode:all:1: Codec unknown (protocol_id: 256) ip header starts at: 0x7f70800110f0, length is 0
 
-5.21.9. Example - Track the time packet spends in each inspector
+5.22.9. Example - Track the time packet spends in each inspector
 
 There is a capability to track which inspectors evaluate a packet,
 and how much time the inspector consumes doing so. These trace
@@ -6575,7 +7113,7 @@ snort:inspector_manager:1: post detection inspection, raw, packet 1, context 1
 snort:inspector_manager:1: end inspection, raw, packet 1, context 1, total time: 0 usec
 snort:main:1: [0] Destroying completed command RUN
 
-5.21.10. Example - trace filtering by packet constraints:
+5.22.10. Example - trace filtering by packet constraints:
 
 In snort.lua, the following lines were added:
 
@@ -6637,7 +7175,7 @@ detection:rule_eval:1: packet 4 UNK 10.1.1.2:200 10.2.1.1:100 (non-fast-patterns
 The trace messages for two last packets (numbers 5 and 6) weren’t
 printed.
 
-5.21.11. Example - configuring traces via trace.set() command
+5.22.11. Example - configuring traces via trace.set() command
 
 In snort.lua, the following lines were added:
 
@@ -6720,7 +7258,7 @@ The new configuration was applied. decode:all:1 messages aren’t
 filtered because they don’t include a packet (a packet isn’t
 well-formed at the point when the message is printing).
 
-5.21.12. Other available traces
+5.22.12. Other available traces
 
 There are more trace options supported by detection:
 
@@ -6747,7 +7285,7 @@ developer. Some are for corner cases, others for complex data
 structures.
 
 
-5.22. Wizard
+5.23. Wizard
 
 --------------
 
@@ -6760,7 +7298,7 @@ the session can be handed off to the appropriate inspector. The
 wizard is still under development; if you find you need to tweak the
 defaults please let us know.
 
-5.22.1. Wizard patterns
+5.23.1. Wizard patterns
 
 Wizard supports 3 kinds of patterns:
 
@@ -6786,7 +7324,7 @@ looks at the first arriving packet from the meta-flow. If no pattern
 matches that packet or wizard’s max_search_depth is reached, the
 meta-flow is abandoned by wizard.
 
-5.22.2. Wizard patterns - Spells
+5.23.2. Wizard patterns - Spells
 
 Spell is a text based pattern. The best area of usage - text
 protocols: http, smtp, sip, etc. Spells are:
@@ -6822,7 +7360,7 @@ contain following options:
         to_client = { '220*SMTP', '220*MAIL' }
       }
 
-5.22.3. Wizard patterns - Hexes
+5.23.3. Wizard patterns - Hexes
 
 Hexes can be used to match binary protocols: dnp3, http2, ssl, etc.
 Hexes use hexadecimal representation of the data for pattern
@@ -6846,7 +7384,7 @@ Example of a hex definition in Lua:
     to_client = { '|05 64|' }
   }
 
-5.22.4. Wizard patterns - Curses
+5.23.4. Wizard patterns - Curses
 
 Curses are internal algorithms of service identification. They are
 implemented as state machines in C++ code and can have their own
@@ -6858,7 +7396,7 @@ A list of available services can be obtained using snort
 A configuration which enables some curses:
   curses = {'dce_udp', 'dce_tcp', 'dce_smb', 'sslv2'}
 
-5.22.5. Additional Details:
+5.23.5. Additional Details:
 
   * Note that usually more specific patterns have higher precedence.
 

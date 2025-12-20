@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -24,13 +24,16 @@
 #include "analyzer_command.h"
 
 #include <cassert>
+#include <sys/time.h>
 
 #include "control/control.h"
 #include "framework/module.h"
 #include "log/messages.h"
 #include "managers/module_manager.h"
+#include "packet_io/sfdaq_instance.h"
 #include "protocols/packet_manager.h"
 #include "target_based/host_attributes.h"
+#include "time/packet_time.h"
 #include "utils/stats.h"
 
 #include "analyzer.h"
@@ -38,9 +41,33 @@
 #include "reload_tuner.h"
 #include "snort.h"
 #include "snort_config.h"
+#include "thread_config.h"
 #include "swapper.h"
 
 using namespace snort;
+
+static THREAD_LOCAL timeval report_time{};
+static const timeval report_period = {10, 0};
+
+static void tuner_next(ReloadResourceTuner* tuner)
+{
+    LogMessage("ReloadResourceTuner[%u] running %s\n", get_instance_id(), tuner->name());
+
+    timeval now;
+    packet_gettimeofday(&now);
+    timeradd(&now, &report_period, &report_time);
+}
+
+static void tuner_update(ReloadResourceTuner* tuner)
+{
+    timeval now;
+    packet_gettimeofday(&now);
+    if (timercmp(&now, &report_time, >))
+    {
+        timeradd(&now, &report_period, &report_time);
+        tuner->report_progress();
+    }
+}
 
 void AnalyzerCommand::log_message(ControlConn* ctrlcon, const char* format, va_list& ap)
 {
@@ -139,6 +166,10 @@ ACResetStats::ACResetStats(clear_counter_type_t requested_type_l) : requested_ty
 
 bool ACSwap::execute(Analyzer& analyzer, void** ac_state)
 {
+    if (analyzer.get_state() != Analyzer::State::PAUSED and
+        analyzer.get_state() != Analyzer::State::RUNNING)
+        return false;
+
     if (ps)
     {
         ps->apply(analyzer);
@@ -150,6 +181,7 @@ bool ACSwap::execute(Analyzer& analyzer, void** ac_state)
 
             if ( !*ac_state )
             {
+                LogMessage("ReloadResourceTuner[%u] start\n", get_instance_id());
                 reload_tuners = new std::list<ReloadResourceTuner*>(sc->get_reload_resource_tuners());
                 std::list<ReloadResourceTuner*>::iterator rtt = reload_tuners->begin();
                 while ( rtt != reload_tuners->end() )
@@ -160,6 +192,8 @@ bool ACSwap::execute(Analyzer& analyzer, void** ac_state)
                         rtt = reload_tuners->erase(rtt);
                 }
                 *ac_state = reload_tuners;
+                if (!reload_tuners->empty())
+                    tuner_next(reload_tuners->front());
             }
             else
                 reload_tuners = (std::list<ReloadResourceTuner*>*)*ac_state;
@@ -167,21 +201,21 @@ bool ACSwap::execute(Analyzer& analyzer, void** ac_state)
             if ( !reload_tuners->empty() )
             {
                 auto rrt = reload_tuners->front();
-                if ( analyzer.is_idling() )
+                bool tuning_complete = analyzer.is_idling() ? rrt->tune_idle_context() : rrt->tune_packet_context();
+                if (tuning_complete)
                 {
-                    if ( rrt->tune_idle_context() )
-                        reload_tuners->pop_front();
+                    reload_tuners->pop_front();
+                    if (!reload_tuners->empty())
+                        tuner_next(reload_tuners->front());
                 }
                 else
-                {
-                    if ( rrt->tune_packet_context() )
-                        reload_tuners->pop_front();
-                }
+                    tuner_update(rrt);
             }
 
             // check for empty again and free list instance if we are done
             if ( reload_tuners->empty() )
             {
+                LogMessage("ReloadResourceTuner[%d] complete\n", get_instance_id());
                 delete reload_tuners;
                 ps->finish(analyzer);
                 return true;
@@ -252,4 +286,114 @@ ACScratchUpdate::~ACScratchUpdate()
 SFDAQInstance* AnalyzerCommand::get_daq_instance(Analyzer& analyzer)
 {
     return analyzer.get_daq_instance();
+}
+
+ACShowSnortCPU::~ACShowSnortCPU()
+{
+    double cpu_usage_30s = 0.0;
+    double cpu_usage_120s = 0.0;
+    double cpu_usage_300s = 0.0;
+    int instance = 0;
+
+    for (const auto& cu : cpu_usage) 
+    {
+        LogRespond(ctrlcon, "%-3d \t%-6d \t%.1f%% \t%.1f%% \t%.1f%%\n",
+            instance, ThreadConfig::get_instance_tid(instance), cu.cpu_usage_30s,
+            cu.cpu_usage_120s, cu.cpu_usage_300s);
+
+        cpu_usage_30s += cu.cpu_usage_30s;
+        cpu_usage_120s += cu.cpu_usage_120s;
+        cpu_usage_300s += cu.cpu_usage_300s;
+		instance++;
+    }
+
+    if (instance)
+        LogRespond(ctrlcon, "\nSummary \t%.1f%% \t%.1f%% \t%.1f%%\n",
+            cpu_usage_30s/instance, cpu_usage_120s/instance,
+            cpu_usage_300s/instance);
+}
+
+bool ACShowSnortCPU::execute(Analyzer& analyzer, void**)
+{
+    DIOCTL_GetCpuProfileData get_data = {};
+
+    SFDAQInstance* instance = get_daq_instance(analyzer);
+    if (!instance)
+        return true;
+    
+    int instance_id = get_instance_id();
+
+    int status = instance->ioctl((DAQ_IoctlCmd)DIOCTL_GET_CPU_PROFILE_DATA,
+        (void *)(&get_data), sizeof(DIOCTL_GetCpuProfileData));
+
+    if (DAQ_SUCCESS != status)
+    {
+        LogRespond(ctrlcon, "Fetching profile data failed from DAQ instance %d\n", instance_id);
+        return true; 
+    }
+
+    auto& stat = cpu_usage[instance_id];
+    stat.cpu_usage_30s = static_cast<double>(get_data.cpu_usage_percent_30s);
+    stat.cpu_usage_120s = static_cast<double>(get_data.cpu_usage_percent_120s);
+    stat.cpu_usage_300s = static_cast<double>(get_data.cpu_usage_percent_300s); 
+ 
+    return true;
+}
+
+ACShowSnortPacketLatencyData::~ACShowSnortPacketLatencyData()
+{
+    const std::array<const char*, 3> protocol_names = { "TCP", "UDP", "Others" };
+    int instance = 0;
+
+    LogRespond(ctrlcon, "%-3s \t%-6s \t%-8s \t%-12s \t%-12s \t%-12s \t%-20s \t%-15s \t%-12s\n", 
+        "Id", "Tid", "Proto", "Max_pkt(us)", "Pkt_count", "Sum_time(us)", 
+        "Conn_meta_null", "Avg Packet Time(us)", "Max Latency(us)");
+
+    for (auto& ld: latency_data)
+    {   
+        for (size_t i = 0; i < protocol_names.size(); i++)
+        {
+            auto& latency_data_proto = ld.snort_latency_data[i];
+            double average_pkt_time = latency_data_proto.pkt_count > 0 ? 
+            (latency_data_proto.sum_time*1.0 / latency_data_proto.pkt_count / 1000.0) : 0.0;
+
+            LogRespond(ctrlcon, "%-3d \t%-6d \t%-8s \t%-12lu \t%-12lu \t%-12lu \t%-20lu \t%-15.3f \t%-12lu\n",
+                instance, ThreadConfig::get_instance_tid(instance),
+                protocol_names[i],
+                latency_data_proto.snort_up_max_pkt_time/1000, 
+                latency_data_proto.pkt_count,
+                latency_data_proto.sum_time/1000,
+                latency_data_proto.conn_meta_null_counters, 
+                average_pkt_time,
+                latency_data_proto.max_pkt_time/1000);
+        }
+        LogRespond(ctrlcon, "----------------------------------------------------\n");
+		instance++;
+    }
+}
+
+bool ACShowSnortPacketLatencyData::execute(Analyzer& analyzer, void**)
+{
+    DIOCTL_GetSnortLatencyData latency_data_array = {};
+
+    SFDAQInstance* instance = get_daq_instance(analyzer);
+    if (!instance){
+        LogRespond(ctrlcon, "Fetching latency data failed from DAQ instance\n");
+        return true;
+    }
+    int instance_id = get_instance_id();
+    int status = instance->ioctl(
+                    (DAQ_IoctlCmd)DIOCTL_GET_SNORT_LATENCY_DATA,
+                    (void *)(&latency_data_array),
+                    sizeof(DIOCTL_GetSnortLatencyData));
+
+    if (DAQ_SUCCESS != status)
+    {
+        LogRespond(ctrlcon, "Fetching latency data failed from DAQ instance\n");
+        return true;
+    }
+
+    auto& stat = latency_data[instance_id];
+    stat = latency_data_array;
+    return true;
 }

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -36,6 +36,7 @@
 #include "appid_session_api.h"
 #include "app_info_table.h"
 #include "service_plugins/service_ssl.h"
+#include "pub_sub/shadowtraffic_aggregator.h"
 #include "tp_appid_session_api.h"
 
 using namespace snort;
@@ -137,77 +138,65 @@ bool AppIdApi::ssl_app_group_id_lookup(Flow* flow, const char* server_name,
             return false;
 
         AppidChangeBits change_bits;
-        SslPatternMatchers& ssl_matchers = asd->get_odp_ctxt().get_ssl_matchers();
         if (!asd->tsession)
             asd->tsession = new TlsSession();
-        else if (sni_mismatch)
-            asd->tsession->set_tls_host(nullptr, 0, change_bits);
-
+        
         if (sni_mismatch)
-            asd->scan_flags |= SCAN_SPOOFED_SNI_FLAG;
-
-        if (server_name and !sni_mismatch)
         {
-            asd->tsession->set_tls_host(server_name, strlen(server_name), change_bits);
-            ssl_matchers.scan_hostname((const uint8_t*)server_name, strlen(server_name),
-                client_id, payload_id);
-            if (client_id != APP_ID_NONE or payload_id != APP_ID_NONE)
-                asd->tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_HOST);
+            asd->tsession->process_sni_mismatch();
+            asd->scan_flags |= SCAN_SPOOFED_SNI_FLAG;
+        }   
+
+        if (org_unit)
+        {
+            auto org_unit_len = strlen(org_unit);
+            if (org_unit_len > 0)
+            {
+                asd->tsession->set_tls_org_unit(org_unit, org_unit_len);
+                asd->scan_flags |= SCAN_SSL_ORG_UNIT_FLAG;
+            }
+        }
+
+        if (server_name)
+        {
+            auto sni_len = strlen(server_name);
+            if (sni_len > 0)
+            {
+                asd->tsession->set_tls_sni(server_name, sni_len);
+                if (!sni_mismatch)
+                    asd->scan_flags |= SCAN_SSL_HOST_FLAG;
+            }
         }
 
         if (first_alt_name)
         {
-            asd->tsession->set_tls_first_alt_name(first_alt_name, strlen(first_alt_name), change_bits);
-            if (client_id == APP_ID_NONE and payload_id == APP_ID_NONE)
+            auto first_alt_name_len = strlen(first_alt_name);
+            if (first_alt_name_len > 0)
             {
-                ssl_matchers.scan_hostname((const uint8_t*)first_alt_name, strlen(first_alt_name),
-                    client_id, payload_id);
-                if (client_id != APP_ID_NONE or payload_id != APP_ID_NONE)
-                    asd->tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_FIRST_SAN);
+                asd->tsession->set_tls_first_alt_name(first_alt_name, first_alt_name_len);
+                asd->scan_flags |= SCAN_SSL_ALT_NAME;
             }
         }
 
         if (common_name)
         {
-            asd->tsession->set_tls_cname(common_name, strlen(common_name), change_bits);
-            if (client_id == APP_ID_NONE and payload_id == APP_ID_NONE)
+            auto common_name_len = strlen(common_name);
+            if (common_name_len > 0)
             {
-                ssl_matchers.scan_cname((const uint8_t*)common_name, strlen(common_name),
-                    client_id, payload_id);
-                if (client_id != APP_ID_NONE or payload_id != APP_ID_NONE)
-                    asd->tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_CNAME);
-            }
-        }
-
-        if (org_unit)
-        {
-            asd->tsession->set_tls_org_unit(org_unit, strlen(org_unit));
-            if (client_id == APP_ID_NONE and payload_id == APP_ID_NONE)
-            {
-                ssl_matchers.scan_cname((const uint8_t*)org_unit, strlen(org_unit),
-                    client_id, payload_id);
-                if (client_id != APP_ID_NONE or payload_id != APP_ID_NONE)
-                    asd->tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_ORG_UNIT);
+                asd->tsession->set_tls_cname(common_name, common_name_len);
+                asd->scan_flags |= SCAN_SSL_CERTIFICATE_FLAG;
+                asd->tsession->set_tls_handshake_done();
             }
         }
 
         asd->scan_flags |= SCAN_CERTVIZ_ENABLED_FLAG;
 
-        service_id = asd->get_api().get_service_app_id();
-
-        if (asd->use_eve_client_app_id())
-            client_id = asd->get_eve_client_app_id();
-        else if (client_id == APP_ID_NONE)
-            client_id = asd->get_api().get_client_app_id();
-        else
-            asd->set_client_id(client_id);
-
-        if (payload_id == APP_ID_NONE)
-            payload_id = asd->get_api().get_payload_app_id();
-        else
-            asd->set_payload_id(payload_id);
-
-        asd->set_tls_host(change_bits);
+        asd->examine_ssl_metadata(change_bits, true);
+        service_id = asd->pick_service_app_id();
+        client_id = asd->pick_ss_client_app_id();
+        payload_id = asd->pick_ss_payload_app_id();
+        
+        asd->set_ss_application_ids(client_id, payload_id, change_bits);
 
         Packet* p = DetectionEngine::get_current_packet();
         assert(p);
@@ -215,23 +204,23 @@ bool AppIdApi::ssl_app_group_id_lookup(Flow* flow, const char* server_name,
     }
     else
     {
-        SslPatternMatchers& ssl_matchers = pkt_thread_odp_ctxt->get_ssl_matchers();
+        HostPatternMatchers& host_matchers = pkt_thread_odp_ctxt->get_host_matchers();
 
         if (server_name and !sni_mismatch)
-            ssl_matchers.scan_hostname((const uint8_t*)server_name, strlen(server_name),
+            host_matchers.scan_hostname((const uint8_t*)server_name, strlen(server_name),
                 client_id, payload_id);
         if (first_alt_name and client_id == APP_ID_NONE and payload_id == APP_ID_NONE)
-            ssl_matchers.scan_hostname((const uint8_t*)first_alt_name, strlen(first_alt_name),
+            host_matchers.scan_hostname((const uint8_t*)first_alt_name, strlen(first_alt_name),
                 client_id, payload_id);
         if (common_name and client_id == APP_ID_NONE and payload_id == APP_ID_NONE)
-            ssl_matchers.scan_cname((const uint8_t*)common_name, strlen(common_name), client_id,
+            host_matchers.scan_cname((const uint8_t*)common_name, strlen(common_name), client_id,
                 payload_id);
         if (org_unit and client_id == APP_ID_NONE and payload_id == APP_ID_NONE)
-            ssl_matchers.scan_cname((const uint8_t*)org_unit, strlen(org_unit), client_id,
+            host_matchers.scan_cname((const uint8_t*)org_unit, strlen(org_unit), client_id,
                 payload_id);
     }
 
-    if (client_id != APP_ID_NONE or payload_id != APP_ID_NONE)
+    if (service_id != APP_ID_NONE or client_id != APP_ID_NONE or payload_id != APP_ID_NONE)
     {
         return true;
     }
@@ -241,24 +230,19 @@ bool AppIdApi::ssl_app_group_id_lookup(Flow* flow, const char* server_name,
 
 const AppIdSessionApi* AppIdApi::get_appid_session_api(const Flow& flow) const
 {
-    AppIdSession* asd = (AppIdSession*)flow.get_flow_data(AppIdSession::inspector_id);
-
-    if (asd)
-        return &asd->get_api();
-
-    return nullptr;
+    StashGenericObject* item;
+    return flow.get_attr(STASH_APPID_DATA, item) ? static_cast<AppIdSessionApi*>(item) : nullptr;
 }
 
 bool AppIdApi::is_inspection_needed(const Inspector& inspector) const
 {
-    AppIdInspector* appid_inspector = (AppIdInspector*) InspectorManager::get_inspector(MOD_NAME,
-        true);
+    AppIdInspector* appid_inspector = (AppIdInspector*)InspectorManager::get_inspector(MOD_NAME, true);
 
     if (!appid_inspector)
         return false;
 
     SnortProtocolId id = inspector.get_service();
-    const AppIdConfig& config = appid_inspector->get_ctxt().config;
+    const AppIdConfig& config = appid_inspector->get_config();
     if (id == config.snort_proto_ids[PROTO_INDEX_HTTP2] or id == config.snort_proto_ids[PROTO_INDEX_SSH]
 	    or id == config.snort_proto_ids[PROTO_INDEX_CIP])
         return true;
@@ -268,9 +252,36 @@ bool AppIdApi::is_inspection_needed(const Inspector& inspector) const
 
 const char* AppIdApi::get_appid_detector_directory() const
 {
-    AppIdInspector* inspector = (AppIdInspector*) InspectorManager::get_inspector(MOD_NAME, true);
+    AppIdInspector* inspector = (AppIdInspector*)InspectorManager::get_inspector(MOD_NAME, true);
     if (!inspector)
         return "";
 
     return inspector->get_config().app_detector_dir;
+}
+
+void AppIdApi::reset_appid_cpu_profiler_stats()
+{
+    AppIdInspector* inspector = (AppIdInspector*) InspectorManager::get_inspector(MOD_NAME);
+    if (!inspector)
+        return;
+    const AppIdContext& ctxt = inspector->get_ctxt();
+    OdpContext& odp_ctxt = ctxt.get_odp_ctxt();
+    odp_ctxt.get_appid_cpu_profiler_mgr().cleanup_appid_cpu_profiler_table();
+}
+
+void AppIdApi::update_shadow_traffic_status(bool status)
+{
+   AppIdInspector* inspector = (AppIdInspector*) InspectorManager::get_inspector(MOD_NAME);
+    if (!inspector)
+        return;
+    const AppIdContext& ctxt = inspector->get_ctxt();
+    OdpContext& odp_ctxt = ctxt.get_odp_ctxt();
+    odp_ctxt.set_appid_shadow_traffic_status(status);
+}
+
+void AppIdApi::set_ssl_certificate_key(const Flow& flow, const std::string& cert_key)
+{
+    AppIdSession* asd = get_appid_session(flow);
+    if (asd != nullptr and asd->get_odp_ctxt().get_appid_shadow_traffic_status() and !cert_key.empty())
+        asd->set_cert_key(cert_key);
 }

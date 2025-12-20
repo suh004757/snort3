@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,15 +27,21 @@
 #include "hash/hash_defs.h"
 #include "hash/xhash.h"
 #include "log/messages.h"
+#include "managers/inspector_manager.h"
 #include "main/snort_config.h"
 #include "main/thread_config.h"
 #include "packet_io/active.h"
-#include "packet_tracer/packet_tracer.h"
+#include "packet_io/packet_tracer.h"
+#include "pub_sub/file_events.h"
 #include "time/packet_time.h"
 
 #include "file_flows.h"
+#include "file_inspect.h"
+#include "file_module.h"
 #include "file_service.h"
 #include "file_stats.h"
+
+#define DEFAULT_FILE_LOOKUP_TIMEOUT_CACHED_ITEM 3600    // 1 hour
 
 using namespace snort;
 
@@ -124,7 +130,6 @@ void FileCache::set_max_files(int64_t max)
 
 FileContext* FileCache::find_add(const FileHashKey& hashKey, int64_t timeout)
 {
-
     if ( !fileHash->get_num_nodes() )
         return nullptr;
 
@@ -159,7 +164,7 @@ FileContext* FileCache::find_add(const FileHashKey& hashKey, int64_t timeout)
     return node->file;
 }
 
-FileContext* FileCache::add(const FileHashKey& hashKey, int64_t timeout)
+FileContext* FileCache::add(const FileHashKey& hashKey, int64_t timeout, bool &cache_full, int64_t& cache_expire, bool cache_sync)
 {
     FileNode new_node;
     /*
@@ -174,39 +179,47 @@ FileContext* FileCache::add(const FileHashKey& hashKey, int64_t timeout)
     struct timeval time_to_add = { static_cast<time_t>(timeout), 0 };
     timeradd(&now, &time_to_add, &new_node.cache_expire_time);
 
-    new_node.file = new FileContext;
-
     std::lock_guard<std::mutex> lock(cache_mutex);
-
     FileContext* file = find_add(hashKey, timeout);
 
-    if (!file) {
-        if (fileHash->insert((void*)&hashKey, &new_node) != HASH_OK)
+    if (!file)
+    {
+        new_node.file = new FileContext;
+        int ret = fileHash->insert((void*)&hashKey, &new_node);
+        cache_expire = new_node.cache_expire_time.tv_sec;
+
+        if (ret != HASH_OK)
         {
-            /* Uh, shouldn't get here...
-             * There is already a node or couldn't alloc space
-             * for key.  This means bigger problems, but fail
-             * gracefully.
+            /* There is already a node or couldn't alloc space for key or cache is full.
+             * We would retry the packet in case of HASH_NOMEM and fail gracefully in other cases.
              */
-            FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_CRITICAL_LEVEL, GET_CURRENT_PACKET,
-                "add:Insert failed in file cache, returning\n");
+            if (ret == HASH_NOMEM)
+            {
+                if (PacketTracer::is_active())
+                    PacketTracer::log("add:Insert failed in file cache, returning\n");
+                cache_full = true;
+            }
+
+            if (!cache_sync)
+                FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_CRITICAL_LEVEL, GET_CURRENT_PACKET,
+                    "add:Insert failed in file cache, returning\n");
             file_counts.cache_add_fails++;
             delete new_node.file;
             return nullptr;
         }
+
         return new_node.file;
     }
     else
     {
-        FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_CRITICAL_LEVEL, GET_CURRENT_PACKET,
-            "add:file already found in file cache, returning\n");
-        file_counts.cache_add_fails++;
-        delete new_node.file;
+        if (!cache_sync)
+            FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_CRITICAL_LEVEL, GET_CURRENT_PACKET,
+                "add:file already found in file cache, returning\n");
         return file;
     }
 }
 
-FileContext* FileCache::find(const FileHashKey& hashKey, int64_t timeout)
+FileContext* FileCache::find(const FileHashKey& hashKey, int64_t timeout, int64_t& cache_expire)
 {
     std::lock_guard<std::mutex> lock(cache_mutex);
 
@@ -226,7 +239,6 @@ FileContext* FileCache::find(const FileHashKey& hashKey, int64_t timeout)
 
     struct timeval now;
     packet_gettimeofday(&now);
-
     if ( timercmp(&node->cache_expire_time, &now, <) )
     {
         fileHash->release_node(hash_node);
@@ -241,11 +253,12 @@ FileContext* FileCache::find(const FileHashKey& hashKey, int64_t timeout)
     if (timercmp(&node->cache_expire_time, &next_expire_time, <))
         node->cache_expire_time = next_expire_time;
 
+    cache_expire = node->cache_expire_time.tv_sec;
     return node->file;
 }
 
 FileContext* FileCache::get_file(Flow* flow, uint64_t file_id, bool to_create,
-    int64_t timeout)
+    int64_t timeout, bool using_cache_entry, bool &cache_full, int64_t& cache_expire)
 {
     FileHashKey hashKey;
     hashKey.dip = flow->client_ip;
@@ -255,20 +268,38 @@ FileContext* FileCache::get_file(Flow* flow, uint64_t file_id, bool to_create,
     hashKey.file_id = file_id;
     hashKey.asid = flow->key->addressSpaceId;
     hashKey.padding[0] = hashKey.padding[1] = hashKey.padding[2] = 0;
-    FileContext* file = find(hashKey, timeout);
-    if (to_create and !file)
-        file = add(hashKey, timeout);
+    
+    FileContext* file = nullptr;
+    if (using_cache_entry)
+        file = find(hashKey, DEFAULT_FILE_LOOKUP_TIMEOUT_CACHED_ITEM, cache_expire);
+    else
+        file = find(hashKey, timeout, cache_expire);
 
+    if (to_create and !file)
+        file = add(hashKey, timeout, cache_full, cache_expire);
+
+    if (file and !file->get_config() and !file->get_inspector())
+    {
+        FileInspect *inspector = (FileInspect*)InspectorManager::acquire_file_inspector();
+        if (inspector)
+        {
+            FileConfig *fc = inspector->config;
+            file->set_config(fc);
+            file->set_inspector(inspector);
+        }
+    }
     return file;
 }
 
-FileContext* FileCache::get_file(Flow* flow, uint64_t file_id, bool to_create)
+FileContext* FileCache::get_file(Flow* flow, uint64_t file_id, bool to_create, bool using_cache_entry)
 {
-    return get_file(flow, file_id, to_create, lookup_timeout);
+    bool cache_full = false;
+    int64_t cache_expire = 0;
+    return get_file(flow, file_id, to_create, lookup_timeout, using_cache_entry, cache_full, cache_expire);
 }
 
 FileVerdict FileCache::check_verdict(Packet* p, FileInfo* file,
-    FilePolicyBase* policy)
+    FilePolicyBase* policy, const uint8_t* current_data, uint32_t current_data_len)
 {
     assert(file);
 
@@ -284,9 +315,10 @@ FileVerdict FileCache::check_verdict(Packet* p, FileInfo* file,
         verdict = FILE_VERDICT_UNKNOWN;
     }
 
-    if ( file->get_file_sig_sha256() and verdict == FILE_VERDICT_UNKNOWN )
+    if ( file->get_file_sig_sha256() and verdict <= FILE_VERDICT_LOG )
     {
         file->user_file_data_mutex.lock();
+        file->set_capture_file_data(current_data, current_data_len);
         verdict = policy->signature_lookup(p, file);
         file->user_file_data_mutex.unlock();
     }
@@ -296,10 +328,34 @@ FileVerdict FileCache::check_verdict(Packet* p, FileInfo* file,
     return verdict;
 }
 
-int FileCache::store_verdict(Flow* flow, FileInfo* file, int64_t timeout)
+void FileCache::publish_file_cache_event(Flow* flow, FileInfo* file, int64_t timeout)
+{
+    if (SnortConfig::get_conf()->mp_dbus)
+    {	    
+        FileHashKey hashkey;
+        hashkey.dip = flow->client_ip;
+        hashkey.sip = flow->server_ip;
+        hashkey.dgroup = flow->client_group;
+        hashkey.sgroup = flow->server_group;
+        hashkey.file_id = file->get_file_id();
+        hashkey.asid = flow->key->addressSpaceId;
+        hashkey.padding[0] = hashkey.padding[1] = hashkey.padding[2] = 0;
+
+
+        std::shared_ptr<FileMPEvent> fe = std::make_shared<FileMPEvent>(hashkey, timeout, *file);
+        unsigned file_pub_id = MPDataBus::get_id(file_pub_key);
+        MPDataBus::publish(file_pub_id, FileMPEvents::FILE_SHARE_SYNC, fe);
+
+        FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, GET_CURRENT_PACKET,
+            "File Cache Sharing: Publish event with file_id %lu\n", hashkey.file_id);
+    }
+}
+
+int FileCache::store_verdict(Flow* flow, FileInfo* file, int64_t timeout, bool &cache_full, bool is_cacheable)
 {
     assert(file);
     uint64_t file_id = file->get_file_id();
+    int64_t cache_expire = 0;
 
     if (!file_id)
     {
@@ -308,10 +364,14 @@ int FileCache::store_verdict(Flow* flow, FileInfo* file, int64_t timeout)
         return 0;
     }
 
-    FileContext* file_got = get_file(flow, file_id, true, timeout);
+    FileContext* file_got = get_file(flow, file_id, true, timeout, false, cache_full, cache_expire);
     if (file_got)
     {
+        publish_file_cache_event(flow, file, cache_expire);
         *((FileInfo*)(file_got)) = *file;
+
+        if (file != file_got and not is_cacheable)
+            file_got->set_not_cacheable();
 
         if (FILE_VERDICT_PENDING == file->verdict and file != file_got)
         {
@@ -343,6 +403,7 @@ bool FileCache::apply_verdict(Packet* p, FileContext* file_ctx, FileVerdict verd
     Active* act = p->active;
     struct timeval now = {0, 0};
     struct timeval add_time;
+    bool cache_full = false;
 
     if (verdict != FILE_VERDICT_PENDING)
         timerclear(&file_ctx->pending_expire_time);
@@ -357,7 +418,10 @@ bool FileCache::apply_verdict(Packet* p, FileContext* file_ctx, FileVerdict verd
         return false;
     case FILE_VERDICT_LOG:
         if (resume)
+        {
+            file_ctx->log_file_event(flow, policy);
             policy->log_file_action(flow, file_ctx, FILE_RESUME_LOG);
+        }
         return false;
     case FILE_VERDICT_BLOCK:
         // can't block session inside a session
@@ -435,7 +499,7 @@ bool FileCache::apply_verdict(Packet* p, FileContext* file_ctx, FileVerdict verd
 
                     FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_INFO_LEVEL, p,
                         "File signature lookup adding packet to retry queue"
-                        "Resume=%d, Waited %" PRIi64 "ms.\n", resume,	
+                        "Resume=%d, Waited %" PRIi64 "ms.\n", resume,
                         time_elapsed_ms(&now, &file_ctx->pending_expire_time, lookup_timeout));
                 }
             }
@@ -451,21 +515,27 @@ bool FileCache::apply_verdict(Packet* p, FileContext* file_ctx, FileVerdict verd
 
             if (resume)
                 policy->log_file_action(flow, file_ctx, FILE_RESUME_BLOCK);
-            else if (store_verdict(flow, file_ctx, lookup_timeout) != 0)
+            else if (store_verdict(flow, file_ctx, lookup_timeout, cache_full, file_ctx->is_cacheable()) != 0)
+            {
+                if (cache_full)
+                {
+                    act->set_delayed_action(Active::ACT_RETRY, true);
+                    if (PacketTracer::is_active())
+                    {
+                        PacketTracer::log("apply_verdict:FILE_VERDICT_PENDING with action retry\n");
+                    }
+                }
+                else
+                {
+                    act->set_delayed_action(Active::ACT_DROP, true);
+                    FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, p,
+                        "apply_verdict:FILE_VERDICT_PENDING with action drop\n");
+                }
+            }
+            else if (files)
             {
                 FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, p,
-                    "apply_verdict:FILE_VERDICT_PENDING with action drop\n");
-                act->set_delayed_action(Active::ACT_DROP, true);
-            }
-            else
-            {
-                FileFlows* files = FileFlows::get_file_flows(flow);
-                if (files)
-                {
-                    files->add_pending_file(file_ctx->get_file_id());
-                    FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, p,
-                        "apply_verdict:Adding file id to pending\n");
-                }
+                    "apply_verdict:Adding file id to pending\n");
             }
         }
         return true;
@@ -480,18 +550,27 @@ bool FileCache::apply_verdict(Packet* p, FileContext* file_ctx, FileVerdict verd
         file_ctx->log_file_event(flow, policy);
         policy->log_file_action(flow, file_ctx, FILE_RESUME_BLOCK);
     }
-    else if (file_ctx->is_cacheable())
+    else if (bool is_cacheable = file_ctx->is_cacheable())
     {
-        store_verdict(flow, file_ctx, block_timeout);
-        FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, p,
+        if (store_verdict(flow, file_ctx, block_timeout, cache_full, is_cacheable) != 0)
+        {
+            if (PacketTracer::is_active())
+            {
+                PacketTracer::log("apply_verdict:storing the file verdict failed\n");
+            }
+        }
+        else
+        {
+            FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, p,
             "apply_verdict:storing the file verdict\n");
+        }
     }
 
     return true;
 }
 
 FileVerdict FileCache::cached_verdict_lookup(Packet* p, FileInfo* file,
-    FilePolicyBase* policy)
+    FilePolicyBase* policy, const uint8_t* current_data, uint32_t current_data_len)
 {
     Flow* flow = p->flow;
     FileVerdict verdict = FILE_VERDICT_UNKNOWN;
@@ -505,17 +584,17 @@ FileVerdict FileCache::cached_verdict_lookup(Packet* p, FileInfo* file,
         return verdict;
     }
 
-    FileContext* file_found = get_file(flow, file_id, false);
+    FileContext* file_found = get_file(flow, file_id, false, false);
 
     if (file_found)
     {
         /*Query the file policy in case verdict has been changed*/
-        verdict = check_verdict(p, file_found, policy);
+        verdict = check_verdict(p, file_found, policy, current_data, current_data_len);
         FILE_DEBUG(file_trace, DEFAULT_TRACE_OPTION_ID, TRACE_DEBUG_LEVEL, p,
             "cached_verdict_lookup:Verdict received from cached_verdict_lookup %d\n", verdict);
         apply_verdict(p, file_found, verdict, true, policy);
         // Update the current file context from cached context
-        *file = *(FileInfo*)file_found;
+        file->copy(*(FileInfo*)file_found, false);
     }
 
     return verdict;

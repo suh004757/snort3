@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -42,6 +42,8 @@ static const char UDP_BIT_COMMON_END[] = "1:y1:";
 #define UDP_BIT_COMMON_END_LEN (sizeof(UDP_BIT_COMMON_END)-1)
 #define UDP_BIT_END_LEN (UDP_BIT_COMMON_END_LEN+2)
 
+namespace
+{
 enum  BITState
 {
     BIT_STATE_BANNER = 0,
@@ -59,12 +61,16 @@ enum BITType
     BIT_TYPE_ERROR
 };
 
-struct ClientBITData
+class ClientBITData : public AppIdFlowData
 {
-    BITState state;
-    BITType type;
-    unsigned pos;
+public:
+    ~ClientBITData() override = default;
+
+    BITState state = BIT_STATE_BANNER;
+    BITType type = {};
+    unsigned pos = 0;
 };
+} // anonymous
 
 BitTrackerClientDetector::BitTrackerClientDetector(ClientDiscovery* cdm)
 {
@@ -92,21 +98,17 @@ BitTrackerClientDetector::BitTrackerClientDetector(ClientDiscovery* cdm)
 
 int BitTrackerClientDetector::validate(AppIdDiscoveryArgs& args)
 {
-    ClientBITData* fd;
-    uint16_t offset;
-
     if (args.size < (UDP_BIT_FIRST_LEN + UDP_BIT_END_LEN + 3))
         return APPID_EINVALID;
 
-    fd = (ClientBITData*)data_get(args.asd);
+    ClientBITData* fd = (ClientBITData*)data_get(args.asd);
     if (!fd)
     {
-        fd = (ClientBITData*)snort_calloc(sizeof(ClientBITData));
-        data_add(args.asd, fd, &snort_free);
-        fd->state = BIT_STATE_BANNER;
+        fd = new ClientBITData;
+        data_add(args.asd, fd);
     }
 
-    offset = 0;
+    uint16_t offset = 0;
     while (offset < args.size)
     {
         switch (fd->state)

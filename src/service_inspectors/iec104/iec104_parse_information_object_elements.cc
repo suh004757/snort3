@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2021-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2021-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -27,7 +27,6 @@
 #include <cmath>
 
 #include "detection/detection_engine.h"
-#include "events/event_queue.h"
 #include "protocols/packet.h"
 
 #include "iec104.h"
@@ -191,7 +190,7 @@ void parseIec104Afq(const Iec104AfqType* afq)
     }
 }
 
-uint32_t parseIec104Vsq(const Iec104ApciI* apci)
+uint32_t parseIec104Vsq(const Iec104ApciI* apci, const uint16_t& data_size)
 {
     // number of elements == 0 is caught in check apdu
 
@@ -548,7 +547,7 @@ uint32_t parseIec104Vsq(const Iec104ApciI* apci)
     if (informationObjectSubgroupSize)
     {
         uint32_t reported_msg_len = apci->header.length;
-        if (reported_msg_len >= IEC104_APCI_TYPE_I_MIN_LEN) {
+        if (reported_msg_len >= IEC104_APCI_TYPE_I_MIN_LEN and reported_msg_len <= data_size) {
             if (apci->asdu.variableStructureQualifier.sq == 0)
             {
                 uint32_t informationObjectGroupSize = informationObjectSubgroupSize + sizeof(const Iec104InformationObjectAddressThreeOctetType);
@@ -1075,6 +1074,11 @@ void parseIec104Lof(const Iec104LofType* lof)
 // LOS: Length of Segment Structure
 bool parseIec104Los(const Iec104LosType* los, uint16_t apduSize)
 {
+    if (!los)
+    {
+        DetectionEngine::queue_event(GID_IEC104, IEC104_NULL_LOS_VALUE);
+        return false;
+    }
     // flag to prevent debug parsing of the segments when an alert is thrown
     // doing this via a flag so that the debug messages for the LOS field still print
     bool losValid = true;

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2009-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -80,7 +80,7 @@ int RateFilter_Create(
 #ifdef RF_DBG
     printf(
         "THRESHOLD: gid=%u, sid=%u, tracking=%d, count=%u, seconds=%u \n",
-        thdx->gid, thdx->sid, thdx->tracking, thdx->count, thdx->seconds);
+        thdx->gid, thdx->sid, thdx->tracking, unsigned(thdx->count), thdx->seconds);
 #endif
 
     /* Add the object to the table - */

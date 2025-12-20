@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -30,12 +30,14 @@
 #include "main/snort_config.h"
 #include "managers/action_manager.h"
 #include "profiler/profiler.h"
+#include "packet_io/packet_tracer.h"
 #include "protocols/tcp.h"
 #include "pub_sub/active_events.h"
 #include "stream/stream.h"
 #include "utils/dnet_header.h"
 
 #include "active_action.h"
+#include "active_counts.h"
 #include "sfdaq.h"
 #include "sfdaq_instance.h"
 #include "sfdaq_module.h"
@@ -67,10 +69,11 @@ const char* Active::act_str[Active::ACT_MAX][Active::AST_MAX] =
     { "reset", "cant_reset", "would_reset", "force_reset" },
 };
 
-THREAD_LOCAL uint8_t Active::s_attempts = 0;
-THREAD_LOCAL bool Active::s_suspend = false;
-THREAD_LOCAL Active::ActiveSuspendReason Active::s_suspend_reason = Active::ASP_NONE;
-THREAD_LOCAL Active::Counts snort::active_counts;
+static THREAD_LOCAL uint8_t s_attempts = 0;
+static THREAD_LOCAL bool s_suspend = false;
+static THREAD_LOCAL Active::ActiveSuspendReason s_suspend_reason = Active::ASP_NONE;
+
+static THREAD_LOCAL Active::Counts active_counts;
 
 typedef int (* send_t) (
     DAQ_Msg_h msg, int rev, const uint8_t* buf, uint32_t len);
@@ -83,6 +86,9 @@ static ResetAction default_reset;
 static int default_drop_reason_id = -1;
 
 static std::unordered_map<std::string, uint8_t> drop_reason_id_map;
+
+PegCount* get_active_counts()
+{ return (PegCount*)&active_counts; }
 
 //--------------------------------------------------------------------
 // helpers
@@ -212,6 +218,49 @@ void Active::thread_term()
 }
 
 //--------------------------------------------------------------------
+static void add_trace_log(EncodeFlags ef, bool direct_inject, bool success,
+    const char* prefix, const char* pkt_type, uint32_t payload_len)
+{
+    if ( not prefix or not pkt_type)
+        return;
+
+    bool forward_direction = ef & ENC_FLAG_FWD;
+    const char *direction = "reverse";
+    const char *inject_type = "injection";
+    const char *status = "failed";
+    if ( forward_direction )
+        direction = "forward";
+
+    if ( success )
+        status = "successful";
+
+    if ( direct_inject )
+        inject_type = "direct injection";
+
+    if ( payload_len )
+        PacketTracer::log("%s: %s %s of %s (length %u) in %s direction\n", prefix, status, inject_type, pkt_type, payload_len, direction);
+    else
+        PacketTracer::log("%s: %s %s of %s in %s direction\n", prefix, status, inject_type, pkt_type, direction);
+}
+
+void Active::add_reset_trace_log(EncodeFlags ef, bool direct_inject, bool success, const char* prefix)
+{
+    add_trace_log(ef, direct_inject, success, prefix, "RST packet", 0);
+}
+void Active::add_fin_trace_log(EncodeFlags ef, bool direct_inject, bool success, const char* prefix)
+{
+    add_trace_log(ef, direct_inject, success, prefix, "FIN packet", 0);
+}
+
+void Active::add_unreach_trace_log(EncodeFlags ef, bool direct_inject, bool success, const char* prefix)
+{
+    add_trace_log(ef, direct_inject, success, prefix, "packet unreachable", 0);
+}
+
+void Active::add_payload_trace_log(EncodeFlags ef, bool direct_inject, bool success, const char* prefix, uint32_t payload_len)
+{
+    add_trace_log(ef, direct_inject, success, prefix, "payload packet", payload_len);
+}
 
 void Active::send_reset(Packet* p, EncodeFlags ef)
 {
@@ -231,10 +280,14 @@ void Active::send_reset(Packet* p, EncodeFlags ef)
             if ( ret != DAQ_SUCCESS )
             {
                 active_counts.failed_direct_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(ef, true, false, "send_reset");
                 return;
             }
 
             active_counts.direct_injects++;
+            if (PacketTracer::is_active())
+                add_reset_trace_log(ef, true, true, "send_reset");
         }
         else
         {
@@ -247,14 +300,24 @@ void Active::send_reset(Packet* p, EncodeFlags ef)
             if ( !rej )
             {
                 active_counts.failed_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(ef, false, false, "send_reset failed to encode");
                 return;
             }
 
             int ret = s_send(p->daq_msg, !(ef & ENC_FLAG_FWD), rej, len);
             if ( ret )
+            {
                 active_counts.failed_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(ef, false, false, "send_reset");
+            }
             else
+            {
                 active_counts.injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(ef, false, true, "send_reset");
+            }
         }
     }
 }
@@ -272,14 +335,24 @@ void Active::send_unreach(Packet* p, UnreachResponse type)
     if ( !rej )
     {
         active_counts.failed_injects++;
+        if (PacketTracer::is_active())
+            add_unreach_trace_log(flags, false, false, "send_unreach failed to encode");
         return;
     }
 
     int ret = s_send(p->daq_msg, 1, rej, len);
     if ( ret )
+    {
         active_counts.failed_injects++;
+        if (PacketTracer::is_active())
+            add_unreach_trace_log(flags, false, false, "send_unreach");
+    }
     else
+    {
         active_counts.injects++;
+        if (PacketTracer::is_active())
+            add_unreach_trace_log(flags, false, true, "send_unreach");
+    }
 }
 
 uint32_t Active::send_data(
@@ -308,10 +381,14 @@ uint32_t Active::send_data(
             if ( ret != DAQ_SUCCESS )
             {
                 active_counts.failed_direct_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(tmp_flags, true, false, "send_data to originator");
                 return 0;
             }
 
             active_counts.direct_injects++;
+            if (PacketTracer::is_active())
+                add_reset_trace_log(tmp_flags, true, true, "send_data to originator");
         }
         else
         {
@@ -322,12 +399,24 @@ uint32_t Active::send_data(
             {
                 ret = s_send(p->daq_msg, !(tmp_flags & ENC_FLAG_FWD), seg, plen);
                 if ( ret )
+                {
                     active_counts.failed_injects++;
+                    if (PacketTracer::is_active())
+                        add_reset_trace_log(tmp_flags, false, false, "send_data to originator");
+                }
                 else
+                {
                     active_counts.injects++;
+                    if (PacketTracer::is_active())
+                        add_reset_trace_log(tmp_flags, false, true, "send_data to originator");
+                }
             }
             else
+            {
                 active_counts.failed_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(tmp_flags, false, false, "send_data to originator failed to encode");
+            }
         }
     }
     flags |= ENC_FLAG_SEQ;
@@ -352,11 +441,15 @@ uint32_t Active::send_data(
             if ( ret != DAQ_SUCCESS )
             {
                 active_counts.failed_direct_injects++;
+                if (PacketTracer::is_active())
+                    add_payload_trace_log(flags, true, false, "send_data", blen);
                 return 0;
             }
 
             sent = blen;
             active_counts.direct_injects++;
+            if (PacketTracer::is_active())
+                add_payload_trace_log(flags, true, true, "send_data", blen);
         }
         else
         {
@@ -365,6 +458,7 @@ uint32_t Active::send_data(
             if (maxPayload)
             {
                 uint32_t toSend;
+                bool success = true;
                 do
                 {
                     plen = 0;
@@ -376,12 +470,17 @@ uint32_t Active::send_data(
                     if ( !seg )
                     {
                         active_counts.failed_injects++;
+                        if (PacketTracer::is_active())
+                            add_payload_trace_log(flags, false, false, "send_data failed to encode", blen);
                         return sent;
                     }
 
                     ret = s_send(p->daq_msg, !(flags & ENC_FLAG_FWD), seg, plen);
                     if ( ret )
+                    {
                         active_counts.failed_injects++;
+                        success = false;
+                    }
                     else
                         active_counts.injects++;
 
@@ -389,6 +488,9 @@ uint32_t Active::send_data(
                     buf += toSend;
                 }
                 while (blen -= toSend);
+
+                if (PacketTracer::is_active())
+                    add_payload_trace_log(flags, false, success, "send_data", sent);
             }
         }
     }
@@ -404,14 +506,24 @@ uint32_t Active::send_data(
         if ( !seg )
         {
             active_counts.failed_injects++;
+            if (PacketTracer::is_active())
+                add_fin_trace_log(flags, false, false, "send_data failed to encode");
             return sent;
         }
 
         ret = s_send(p->daq_msg, !(flags & ENC_FLAG_FWD), seg, plen);
         if ( ret )
+        {
             active_counts.failed_injects++;
+            if (PacketTracer::is_active())
+                add_fin_trace_log(flags, false, false, "send_data");
+        }
         else
+        {
             active_counts.injects++;
+            if (PacketTracer::is_active())
+                add_fin_trace_log(flags, false, true, "send_data");
+        }
 
         // Sending a FIN requires that we bump the seq by 1.
         sent++;
@@ -430,10 +542,14 @@ uint32_t Active::send_data(
             if ( ret != DAQ_SUCCESS )
             {
                 active_counts.failed_direct_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(flags, true, false, "send_data");
                 return sent;
             }
 
             active_counts.direct_injects++;
+            if (PacketTracer::is_active())
+                add_reset_trace_log(flags, true, true, "send_data");
         }
         else
         {
@@ -444,12 +560,24 @@ uint32_t Active::send_data(
             {
                 ret = s_send(p->daq_msg, !(flags & ENC_FLAG_FWD), seg, plen);
                 if ( ret )
+                {
                     active_counts.failed_injects++;
+                    if (PacketTracer::is_active())
+                        add_reset_trace_log(flags, false, false, "send_data");
+                }
                 else
+                {
                     active_counts.injects++;
+                    if (PacketTracer::is_active())
+                        add_reset_trace_log(flags, false, true, "send_data");
+                }
             }
             else
+            {
                 active_counts.failed_injects++;
+                if (PacketTracer::is_active())
+                    add_reset_trace_log(flags, false, false, "send_data failed to encode");
+            }
         }
     }
 
@@ -472,14 +600,24 @@ void Active::inject_data(
     if ( !seg )
     {
         active_counts.failed_injects++;
+        if (PacketTracer::is_active())
+            add_payload_trace_log(flags, false, false, "inject_data failed to encode", blen);
         return;
     }
 
     int ret = s_send(p->daq_msg, !(flags & ENC_FLAG_FWD), seg, plen);
     if ( ret )
+    {
         active_counts.failed_injects++;
+        if (PacketTracer::is_active())
+            add_payload_trace_log(flags, false, false, "inject_data", blen);
+    }
     else
+    {
         active_counts.injects++;
+        if (PacketTracer::is_active())
+            add_payload_trace_log(flags, false, true, "inject_data", blen);
+    }
 }
 
 //--------------------------------------------------------------------
@@ -544,6 +682,43 @@ void Active::update_status_actionable(const Packet* p)
         active_status = AST_WOULD;
         active_would_reason = WHD_INTERFACE_IDS;
     }
+}
+
+void Active::suspend(ActiveSuspendReason suspend_reason)
+{
+    s_suspend = true;
+    s_suspend_reason = suspend_reason;
+}
+
+bool Active::is_suspended()
+{ return s_suspend; }
+
+void Active::resume()
+{
+    s_suspend = false;
+    s_suspend_reason = ASP_NONE;
+}
+
+bool Active::can_partial_block_session() const
+{ return active_status == AST_CANT and s_suspend_reason > ASP_NONE and s_suspend_reason != ASP_TIMEOUT; }
+
+bool Active::keep_pruned_flow() const
+{ return ( s_suspend_reason == ASP_PRUNE ) or ( s_suspend_reason == ASP_RELOAD ); }
+
+bool Active::keep_timedout_flow() const
+{ return ( s_suspend_reason == ASP_TIMEOUT ); }
+
+Active::ActiveWouldReason Active::get_whd_reason_from_suspend_reason()
+{
+    switch ( s_suspend_reason )
+    {
+    case ASP_NONE: return WHD_NONE;
+    case ASP_PRUNE: return WHD_PRUNE;
+    case ASP_TIMEOUT: return WHD_TIMEOUT;
+    case ASP_RELOAD: return WHD_RELOAD;
+    case ASP_EXIT: return WHD_EXIT;
+    }
+    return WHD_NONE;
 }
 
 void Active::update_status(const Packet* p, bool force)
@@ -682,6 +857,9 @@ void Active::block_session(Packet* p, bool force)
 
     if ( force or (p->context->conf->ips_inline_mode() and SFDAQ::forwarding_packet(p->pkth)))
         Stream::block_flow(p);
+
+    if ( force and p->flow )
+        p->flow->set_state(Flow::FlowState::BLOCK);
 
     p->disable_inspect = true;
 }

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2004-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -53,6 +53,7 @@
 #define FTPP_PORT_ATTACK        9
 
 #define FTPP_INVALID_SESSION    10
+#define FTPP_AYT_FOUND          11
 
 #define FTPP_OR_FOUND           100
 #define FTPP_OPT_END_FOUND      101

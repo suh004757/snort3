@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -24,18 +24,25 @@
 
 #include "tcp_connector_module.h"
 
+#include <sstream>
+#include <string>
+
+#include "log/messages.h"
+#include "main/thread_config.h"
+
 using namespace snort;
+using namespace std;
 
 static const Parameter tcp_connector_params[] =
 {
     { "connector", Parameter::PT_STRING, nullptr, nullptr,
       "connector name" },
 
-    { "address", Parameter::PT_STRING, nullptr, nullptr,
-      "address" },
+    { "address", Parameter::PT_ADDR, nullptr, nullptr,
+      "address of the remote end-point" },
 
-    { "base_port", Parameter::PT_PORT, nullptr, nullptr,
-      "base port number" },
+    { "ports", Parameter::PT_INT_LIST, "65535", nullptr,
+      "list of ports of the remote end-point" },
 
     { "setup", Parameter::PT_ENUM, "call | answer", nullptr,
       "stream establishment" },
@@ -58,21 +65,19 @@ extern THREAD_LOCAL ProfileStats tcp_connector_perfstats;
 
 TcpConnectorModule::TcpConnectorModule() :
     Module(TCP_CONNECTOR_NAME, TCP_CONNECTOR_HELP, tcp_connector_params, true)
-{
-    config = nullptr;
-    config_set = new TcpConnectorConfig::TcpConnectorConfigSet;
-}
-
-TcpConnectorModule::~TcpConnectorModule()
-{
-    if ( config )
-        delete config;
-    if ( config_set )
-        delete config_set;
-}
+{ }
 
 ProfileStats* TcpConnectorModule::get_profile() const
 { return &tcp_connector_perfstats; }
+
+static void fill_ports(vector<string>& ports, const string& s)
+{
+    string port;
+    stringstream ss(s);
+
+    while ( ss >> port )
+        ports.push_back(port);
+}
 
 bool TcpConnectorModule::set(const char*, Value& v, SnortConfig*)
 {
@@ -82,8 +87,8 @@ bool TcpConnectorModule::set(const char*, Value& v, SnortConfig*)
     else if ( v.is("address") )
         config->address = v.get_string();
 
-    else if ( v.is("base_port") )
-        config->base_port = v.get_uint16();
+    else if ( v.is("ports") )
+        fill_ports(config->ports, v.get_string());
 
     else if ( v.is("setup") )
     {
@@ -99,24 +104,23 @@ bool TcpConnectorModule::set(const char*, Value& v, SnortConfig*)
             return false;
         }
     }
+
     return true;
 }
 
-// clear my working config and hand-over the compiled list to the caller
-TcpConnectorConfig::TcpConnectorConfigSet* TcpConnectorModule::get_and_clear_config()
+ConnectorConfig::ConfigSet TcpConnectorModule::get_and_clear_config()
 {
-    TcpConnectorConfig::TcpConnectorConfigSet* temp_config = config_set;
-    config = nullptr;
-    config_set = nullptr;
-    return temp_config;
+    return std::move(config_set);
 }
 
 bool TcpConnectorModule::begin(const char*, int, SnortConfig*)
 {
     if ( !config )
     {
-        config = new TcpConnectorConfig;
+        config = std::make_unique<TcpConnectorConfig>();
+        config->direction = Connector::CONN_DUPLEX;
     }
+
     return true;
 }
 
@@ -124,8 +128,14 @@ bool TcpConnectorModule::end(const char*, int idx, SnortConfig*)
 {
     if (idx != 0)
     {
-        config_set->emplace_back(config);
-        config = nullptr;
+        if ( config->ports.size() > 1 and config->ports.size() < ThreadConfig::get_instance_max() )
+        {
+            ParseError("The number of ports specified is insufficient to cover all threads. "
+                "Number of threads: %d.", ThreadConfig::get_instance_max());
+            return false;
+        }
+
+        config_set.emplace_back(std::move(config));
     }
 
     return true;

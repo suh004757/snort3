@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -26,7 +26,6 @@
 #include "service_snmp.h"
 
 #include "detection/ips_context.h"
-#include "log/messages.h"
 #include "protocols/packet.h"
 
 #include "app_info_table.h"
@@ -58,8 +57,13 @@ enum SNMPState
     SNMP_STATE_ERROR
 };
 
-struct ServiceSNMPData
+class ServiceSNMPData : public AppIdFlowData
 {
+public:
+    explicit ServiceSNMPData(SNMPState state) : state(state)
+    { }
+    ~ServiceSNMPData() override = default;
+
     SNMPState state;
 };
 
@@ -162,7 +166,7 @@ static int snmp_verify_packet(const uint8_t** const data,
         return -1;
     if (snmp_ans1_length(data, end, &overall_length))
         return -1;
-    if (overall_length < 3 || (int)overall_length > end-(*data))
+    if (overall_length < 3 || (*data >= end) || overall_length > static_cast<uint32_t>(end - *data))
         return -1;
     if (**data != 0x02)
         return -1;
@@ -389,29 +393,28 @@ static int snmp_verify_packet(const uint8_t** const data,
 
 int SnmpServiceDetector::validate(AppIdDiscoveryArgs& args)
 {
-    ServiceSNMPData* sd = nullptr;
-    ServiceSNMPData* tmp_sd = nullptr;
+    if (!args.size)
+    {
+        service_inprocess(args.asd, args.pkt, args.dir);
+        return APPID_INPROCESS;
+    }
+
+    ServiceSNMPData* sd = (ServiceSNMPData*)data_get(args.asd);
+    if (!sd)
+    {
+        sd = new ServiceSNMPData(SNMP_STATE_CONNECTION);
+        data_add(args.asd, sd);
+    }
+
     uint8_t pdu = 0;
     uint8_t version = 0;
     const char* version_str = nullptr;
     const uint8_t* data = args.data;
     uint16_t size = args.size;
 
-    if (!size)
-        goto inprocess;
-
-    sd = (ServiceSNMPData*)data_get(args.asd);
-    if (!sd)
-    {
-        sd = (ServiceSNMPData*)snort_calloc(sizeof(ServiceSNMPData));
-        data_add(args.asd, sd, &snort_free);
-        sd->state = SNMP_STATE_CONNECTION;
-    }
-
     if (snmp_verify_packet(&data, data+size, &pdu, &version))
     {
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s SNMP payload verify failed\n", appidDebug->get_debug_session());
+        APPID_LOG(args.pkt, TRACE_DEBUG_LEVEL, "SNMP payload verify failed\n");
         if (args.asd.get_session_flags(APPID_SESSION_UDP_REVERSED))
         {
             if (args.dir == APP_ID_FROM_RESPONDER)
@@ -428,8 +431,7 @@ int SnmpServiceDetector::validate(AppIdDiscoveryArgs& args)
         }
     }
 
-    if (appidDebug->is_active())
-        LogMessage("AppIdDbg %s SNMP state %d\n", appidDebug->get_debug_session(), sd->state);
+    APPID_LOG(args.pkt, TRACE_DEBUG_LEVEL, "SNMP state %d\n", sd->state);
 
     switch (sd->state)
     {
@@ -473,9 +475,8 @@ int SnmpServiceDetector::validate(AppIdDiscoveryArgs& args)
 
         if (pf)
         {
-            tmp_sd = (ServiceSNMPData*)snort_calloc(sizeof(ServiceSNMPData));
-            tmp_sd->state = SNMP_STATE_RESPONSE;
-            data_add(*pf, tmp_sd, &snort_free);
+            ServiceSNMPData* tmp_sd = new ServiceSNMPData(SNMP_STATE_RESPONSE);
+            data_add(*pf, tmp_sd);
             if (pf->add_flow_data_id(args.pkt->ptrs.dp, this))
             {
                 pf->set_session_flags(APPID_SESSION_SERVICE_DETECTED);
@@ -537,7 +538,6 @@ int SnmpServiceDetector::validate(AppIdDiscoveryArgs& args)
             goto bail;
     }
 
-inprocess:
     service_inprocess(args.asd, args.pkt, args.dir);
     return APPID_INPROCESS;
 

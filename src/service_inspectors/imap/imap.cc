@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,6 +23,7 @@
 #endif
 
 #include "imap.h"
+#include <random>
 
 #include "detection/detection_engine.h"
 #include "js_norm/js_pdf_norm.h"
@@ -39,6 +40,13 @@
 #include "imap_paf.h"
 
 using namespace snort;
+
+// Indices in the buffer array exposed by InspectApi
+// Must remain synchronized with imap_bufs
+enum ImapBufId
+{
+    IMAP_FILE_DATA_ID = 1, IMAP_VBA_DATA_ID, IMAP_JS_DATA_ID
+};
 
 THREAD_LOCAL ProfileStats imapPerfStats;
 THREAD_LOCAL ImapStats imapstats;
@@ -105,14 +113,27 @@ IMAPToken imap_resps[] =
     { "RECENT",          6, RESP_RECENT },
     { "EXPUNGE",         7, RESP_EXPUNGE },
     { "FETCH",           5, RESP_FETCH },
+    { "LOGIN",           5, RESP_LOGIN },
+    { "LOGOUT",          6, RESP_LOGOUT },
+    { "SELECT",          6, RESP_SELECT },
+    { "EXAMINE",         7, RESP_EXAMINE },
+    { "CREATE",          6, RESP_CREATE },
+    { "DELETE",          6, RESP_DELETE },
+    { "RENAME",          6, RESP_RENAME },
+    { "SUBSCRIBE",       9, RESP_SUBSCRIBE },
+    { "UNSUBSCRIBE",    11, RESP_UNSUBSCRIBE },
+    { "APPEND",          6, RESP_APPEND },
+    { "COPY",            4, RESP_COPY },
     { "BAD",             3, RESP_BAD },
     { "BYE",             3, RESP_BYE },
     { "NO",              2, RESP_NO },
     { "OK",              2, RESP_OK },
     { "PREAUTH",         7, RESP_PREAUTH },
     { "ENVELOPE",        8, RESP_ENVELOPE },
+    { "NAMESPACE",       9, RESP_NAMESPACE },
     { "UID",             3, RESP_UID },
-    { nullptr,   0,  0 }
+
+    { nullptr,           0, 0 }
 };
 
 SearchTool* imap_resp_search_mpse = nullptr;
@@ -148,7 +169,6 @@ const PegInfo imap_peg_names[] =
 
 ImapFlowData::ImapFlowData() : FlowData(inspector_id)
 {
-    memset(&session, 0, sizeof(session));
     imapstats.concurrent_sessions++;
     if(imapstats.max_concurrent_sessions < imapstats.concurrent_sessions)
         imapstats.max_concurrent_sessions = imapstats.concurrent_sessions;
@@ -173,32 +193,47 @@ static IMAPData* get_session_data(Flow* flow)
 
 static inline PDFJSNorm* acquire_js_ctx(IMAPData& imap_ssn, const void* data, size_t len)
 {
-    if (imap_ssn.jsn)
+    auto reload_id = SnortConfig::get_conf()->get_reload_id();
+
+    if (imap_ssn.jsn and imap_ssn.jsn->get_generation_id() == reload_id)
         return imap_ssn.jsn;
+
+    delete imap_ssn.jsn;
+    imap_ssn.jsn = nullptr;
 
     JSNormConfig* cfg = get_inspection_policy()->jsn_config;
     if (cfg and PDFJSNorm::is_pdf(data, len))
     {
-        imap_ssn.jsn = new PDFJSNorm(cfg);
+        imap_ssn.jsn = new PDFJSNorm(cfg, reload_id);
         ++imapstats.js_pdf_scripts;
     }
 
     return imap_ssn.jsn;
 }
 
+static uint64_t get_imap_base_file_id()
+{    
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<> distrib(IMAP_MIN_BASE_FILE_ID, IMAP_MAX_BASE_FILE_ID);
+    uint64_t randomId = distrib(gen);   
+    return randomId;
+}
+
 static IMAPData* SetNewIMAPData(IMAP_PROTO_CONF* config, Packet* p)
 {
     IMAPData* imap_ssn;
     ImapFlowData* fd = new ImapFlowData;
+    uint64_t base_file_id = get_imap_base_file_id();
 
     p->flow->set_flow_data(fd);
     imap_ssn = &fd->session;
 
     imapstats.sessions++;
-    imap_ssn->mime_ssn= new ImapMime(p, &(config->decode_conf), &(config->log_config));
+    imap_ssn->mime_ssn= new ImapMime(p, &(config->decode_conf), &(config->log_config), base_file_id);
     imap_ssn->mime_ssn->set_mime_stats(&(imapstats.mime_stats));
 
-    if (p->packet_flags & SSNFLAG_MIDSTREAM)
+    if (Stream::is_midstream(p->flow))
         imap_ssn->state = STATE_UNKNOWN;
 
     imap_ssn->body_read = imap_ssn->body_len = 0;
@@ -758,6 +793,7 @@ public:
     bool get_buf(InspectionBuffer::Type, Packet*, InspectionBuffer&) override;
     bool get_fp_buf(snort::InspectionBuffer::Type ibt, snort::Packet* p,
         snort::InspectionBuffer& b) override;
+    bool get_buf(unsigned id, snort::Packet* p, snort::InspectionBuffer& b) override;
 
 private:
     IMAP_PROTO_CONF* config;
@@ -774,9 +810,9 @@ Imap::~Imap()
         delete config;
 }
 
-bool Imap::configure(SnortConfig*)
+bool Imap::configure(SnortConfig* sc)
 {
-    config->decode_conf.sync_all_depths();
+    config->decode_conf.sync_all_depths(sc);
 
     if (config->decode_conf.get_file_depth() > -1)
         config->log_config.log_filename = true;
@@ -793,6 +829,7 @@ void Imap::show(const SnortConfig*) const
 
 void Imap::eval(Packet* p)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(imapPerfStats);
 
     // precondition - what we registered for
@@ -852,6 +889,21 @@ bool Imap::get_fp_buf(InspectionBuffer::Type ibt, Packet* p, InspectionBuffer& b
 {
     // Fast pattern buffers only supplied at specific times
     return get_buf(ibt, p, b);
+}
+
+bool Imap::get_buf(unsigned id, snort::Packet* p, snort::InspectionBuffer& b)
+{
+    switch (id)
+    {
+    case IMAP_FILE_DATA_ID:
+        return false;
+    case IMAP_VBA_DATA_ID:
+        return get_buf(InspectionBuffer::IBT_VBA, p, b);
+    case IMAP_JS_DATA_ID:
+        return get_buf(InspectionBuffer::IBT_JS_DATA, p, b);
+    default:
+        return false;
+    }
 }
 
 //-------------------------------------------------------------------------

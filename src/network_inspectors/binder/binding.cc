@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -107,6 +107,7 @@ void Binding::configure(const SnortConfig* sc)
     {
         const char* name = use.name.c_str();
         Inspector* ins = InspectorManager::get_inspector(name, use.global_type, sc);
+
         if (ins)
         {
             switch (ins->get_api()->type)
@@ -563,7 +564,11 @@ inline bool Binding::check_tenant(const Flow& flow) const
     if (!when.has_criteria(BindWhen::Criteria::BWC_TENANTS))
         return true;
 
-    return when.tenants.count(flow.tenant) != 0;
+#ifndef DISABLE_TENANT_ID
+    return when.tenants.count(flow.key->tenant_id) != 0;
+#else
+    return when.tenants.count(0) != 0;
+#endif
 }
 
 inline bool Binding::check_tenant(const Packet* p) const
@@ -598,6 +603,11 @@ inline bool Binding::check_service(const char* service) const
 inline bool Binding::check_service() const
 {
     return when.has_criteria(BindWhen::Criteria::BWC_SVC) ? false : true;
+}
+
+inline bool Binding::check_inspector(const Flow& flow) const
+{
+    return !(use.inspector and use.inspector->can_decrypt() and flow.flags.do_not_decrypt);
 }
 
 bool Binding::check_all(const Flow& flow, const char* service) const
@@ -648,6 +658,9 @@ bool Binding::check_all(const Flow& flow, const char* service) const
         return false;
 
     if (!check_tenant(flow))
+        return false;
+
+    if (!check_inspector(flow))
         return false;
 
     return true;

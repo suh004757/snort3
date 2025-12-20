@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2017-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2017-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -24,6 +24,8 @@
 #ifndef CONTROL_MGMT_H
 #define CONTROL_MGMT_H
 
+#include <string>
+
 class ControlConn;
 struct lua_State;
 
@@ -42,6 +44,7 @@ public:
     static void socket_term();
 
     static ControlConn* find_control(const lua_State*);
+    static bool send_command_to_socket(const std::string& command);
 
     static bool service_users();
 };

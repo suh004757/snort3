@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2020-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2020-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,7 +28,7 @@ public:
     ConfigOutput() = default;
     virtual ~ConfigOutput() = default;
 
-    void dump_config(ConfigData&);
+    void dump_config(ConfigData&, bool to_clear = true);
 
 private:
     virtual void dump(const ConfigData&) = 0;

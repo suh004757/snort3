@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -25,8 +25,6 @@
 
 #include "service_ssl.h"
 
-#include <openssl/x509.h>
-
 #include "app_info_table.h"
 #include "protocols/packet.h"
 #include "protocols/ssl.h"
@@ -46,10 +44,6 @@ enum SSLContentType
 #define SSL2_SERVER_HELLO 4
 #define PCT_SERVER_HELLO 2
 
-#define FIELD_SEPARATOR "/"
-#define COMMON_NAME_STR "/CN="
-#define ORG_NAME_STR "/O="
-
 enum SSLState
 {
     SSL_STATE_INITIATE,    // Client initiates.
@@ -57,26 +51,24 @@ enum SSLState
     SSL_STATE_HEADER,
 };
 
-struct ServiceSSLData
+class ServiceSSLData : public AppIdFlowData
 {
-    SSLState state;
-    int pos;
-    int length;
-    int tot_length;
+public:
+    ~ServiceSSLData() override;
+
+    SSLState state = SSL_STATE_INITIATE;
+    int pos = 0;
+    int length = 0;
+    int tot_length = 0;
     /* From client: */
     SSLV3ClientHelloData client_hello;
-    /* While collecting certificates: */
-    unsigned certs_len;   // (Total) length of certificate(s).
-    uint8_t* certs_data;  // Certificate(s) data (each proceeded by length (3 bytes)).
-    int in_certs;         // Currently collecting certificates?
-    int certs_curr_len;   // Current amount of collected certificate data.
-    /* Data collected from certificates afterwards: */
-    char* common_name;
-    int common_name_strlen;
-    char* org_name;
-    int org_name_strlen;
-    uint8_t* cached_data;
-    uint16_t cached_len;
+    /* From server: */
+    SSLV3ServerCertData server_cert = {};
+    int in_certs = 0;         // Currently collecting certificates?
+    int certs_curr_len = 0;   // Current amount of collected certificate data.
+    uint8_t* cached_data = nullptr;
+    uint16_t cached_len = 0;
+    bool cached_client_data = false;
 };
 
 #pragma pack(1)
@@ -87,19 +79,6 @@ struct ServiceSSLV3Hdr
     uint8_t type;
     uint16_t version;
     uint16_t len;
-};
-
-/* Usually referred to as a Certificate Handshake. */
-struct ServiceSSLV3CertsRecord
-{
-    uint8_t type;
-    uint8_t length_msb;
-    uint16_t length;
-    uint8_t certs_len[3];  // 3-byte length, network byte order.
-    /* Certificate(s) follow.
-     * For each:
-     *  - Length: 3 bytes
-     *  - Data  : "Length" bytes */
 };
 
 struct ServiceSSLPCTHdr
@@ -136,12 +115,6 @@ struct ServiceSSLV2Hdr
 };
 
 #pragma pack()
-
-/* Convert 3-byte lengths in TLS headers to integers. */
-#define ntoh3(msb_ptr) \
-    ((uint32_t)((uint32_t)(((const uint8_t*)(msb_ptr))[0] << 16) \
-    + (uint32_t)(((const uint8_t*)(msb_ptr))[1] << 8) \
-    + (uint32_t)(((const uint8_t*)(msb_ptr))[2])))
 
 static const uint8_t SSL_PATTERN_PCT[] = { 0x02, 0x00, 0x80, 0x01 };
 static const uint8_t SSL_PATTERN3_0[] = { 0x16, 0x03, 0x00 };
@@ -211,155 +184,60 @@ static void ssl_cache_free(uint8_t*& ssl_cache, uint16_t& len)
         snort_free(ssl_cache);
         ssl_cache = nullptr;
     }
-        
+
     len = 0;
 }
 
-static void ssl_free(void* ss)
+ServiceSSLData::~ServiceSSLData()
 {
-    ServiceSSLData* ss_tmp = (ServiceSSLData*)ss;
-    snort_free(ss_tmp->certs_data);
-    snort_free(ss_tmp->common_name);
-    ss_tmp->client_hello.clear();
-    snort_free(ss_tmp->org_name);
-    ssl_cache_free(ss_tmp->cached_data, ss_tmp->cached_len);
-    snort_free(ss_tmp);
+    client_hello.clear();
+    server_cert.clear();
+    ssl_cache_free(cached_data, cached_len);
 }
 
-static void parse_client_initiation(const uint8_t* data, uint16_t size, ServiceSSLData* ss)
+static ParseHelloResult parse_client_initiation(const uint8_t* data, uint16_t size, ServiceSSLData* ss)
 {
     const ServiceSSLV3Hdr* hdr3;
     uint16_t ver;
 
     /* Sanity check header stuff. */
     if (size < sizeof(ServiceSSLV3Hdr))
-        return;
+        return ParseHelloResult::FAILURE;
     hdr3 = (const ServiceSSLV3Hdr*)data;
     ver = ntohs(hdr3->version);
     if (hdr3->type != SSL_HANDSHAKE || (ver != 0x0300 && ver != 0x0301 && ver != 0x0302 &&
         ver != 0x0303))
     {
-        return;
+        return ParseHelloResult::FAILURE;
     }
     data += sizeof(ServiceSSLV3Hdr);
     size -= sizeof(ServiceSSLV3Hdr);
 
-    parse_client_hello_data(data, size, &ss->client_hello);
-}
-
-static bool parse_certificates(ServiceSSLData* ss)
-{
-    bool success = false;
-    if (ss->certs_data and ss->certs_len)
-    {
-        char* common_name = nullptr;
-        char* org_name = nullptr;
-        const uint8_t* data = ss->certs_data;
-        int len = ss->certs_len;
-        int common_name_tot_len = 0;
-        int org_name_tot_len  = 0;
-        success = true;
-
-        while (len > 0 and !(common_name and org_name))
-        {
-            X509* cert = nullptr;
-            char* cert_name = nullptr;
-            char* start = nullptr;
-
-            int cert_len = ntoh3(data);
-            data += 3;
-            len -= 3;
-            if (len < cert_len)
-            {
-                success = false;
-                break;
-            }
-            /* d2i_X509() increments the data ptr for us. */
-            cert = d2i_X509(nullptr, (const unsigned char**)&data, cert_len);
-            len -= cert_len;
-            if (!cert)
-            {
-                success = false;
-                break;
-            }
-
-            /* only look for common name or org name if we don't already have one */
-            if (!common_name or !org_name)
-            {
-                if ((cert_name = X509_NAME_oneline(X509_get_subject_name(cert), nullptr, 0)))
-                {
-                    if (!common_name)
-                    {
-                        if ((start = strstr(cert_name, COMMON_NAME_STR)))
-                        {
-                            int length = 0;
-                            start += strlen(COMMON_NAME_STR);
-                            length = strlen(start);
-                            if (length > 2 and *start == '*' and *(start+1) == '.')
-                            {
-                                start += 2; // remove leading *.
-                                length -= 2;
-                            }
-                            common_name = snort_strndup(start, length);
-                            common_name_tot_len += length;
-                            start = nullptr;
-                        }
-                    }
-                    if (!org_name)
-                    {
-                        if ((start = strstr(cert_name, COMMON_NAME_STR)))
-                        {
-                            int length;
-                            start += strlen(COMMON_NAME_STR);
-                            length = strlen(start);
-                            if (length > 2 and *start == '*' and *(start+1) == '.')
-                            {
-                                start += 2; // remove leading *.
-                                length -= 2;
-                            }
-                            org_name = snort_strndup(start, length);
-                            org_name_tot_len += length;
-                            start = nullptr;
-                        }
-                    }
-                    free(cert_name);
-                    cert_name = nullptr;
-                }
-            }
-            X509_free(cert);
-        }
-
-        if (common_name)
-        {
-            ss->common_name = common_name;
-            ss->common_name_strlen = common_name_tot_len;
-        }
-
-        if (org_name)
-        {
-            ss->org_name = org_name;
-            ss->org_name_strlen = org_name_tot_len;
-        }
-
-        /* No longer need entire certificates. We have what we came for. */
-        snort_free(ss->certs_data);
-        ss->certs_data = nullptr;
-        ss->certs_len = 0;
-    }
-
-    return success;
+    return parse_client_hello_data(data, size, &ss->client_hello);
 }
 
 static void save_ssl_cache(ServiceSSLData* ss, uint16_t size, const uint8_t* data)
 {
     ss->cached_data = (uint8_t*)snort_calloc(size, sizeof(uint8_t));
     memcpy(ss->cached_data, data, size);
-    ss->cached_len = size;               
+    ss->cached_len = size;
 }
 
 int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
 {
-    ServiceSSLData* ss;
+    if (!args.size)
+    {
+        service_inprocess(args.asd, args.pkt, args.dir);
+        return APPID_INPROCESS;
+    }
+
+    ServiceSSLData* ss = (ServiceSSLData*)data_get(args.asd);
+    if (!ss)
+    {
+        ss = new ServiceSSLData;
+        data_add(args.asd, ss);
+    }
+
     const ServiceSSLPCTHdr* pct;
     const ServiceSSLV2Hdr* hdr2;
     const ServiceSSLV3Hdr* hdr3;
@@ -377,20 +255,49 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
     if (!ss)
     {
         ss = (ServiceSSLData*)snort_calloc(sizeof(ServiceSSLData));
-        data_add(args.asd, ss, &ssl_free);
+        data_add(args.asd, ss);
         ss->state = SSL_STATE_INITIATE;
         ss->cached_data = nullptr;
         ss->cached_len = 0;
     }
 
-    if (ss->cached_len and ss->cached_data and (args.dir == APP_ID_FROM_RESPONDER))
+    if ( args.asd.get_session_flags(APPID_SESSION_OOO)
+         and ss->state == SSL_STATE_INITIATE
+         and args.dir == APP_ID_FROM_INITIATOR
+         and !(args.asd.scan_flags & SCAN_CERTVIZ_ENABLED_FLAG))
     {
-        reallocated_data = (uint8_t*)snort_calloc(ss->cached_len + size, sizeof(uint8_t));
-        memcpy(reallocated_data, ss->cached_data, ss->cached_len);
-        memcpy(reallocated_data + ss->cached_len, args.data, args.size);
-        size = ss->cached_len + args.size;
-        ssl_cache_free(ss->cached_data, ss->cached_len);
-        data = reallocated_data;
+        if (ss->cached_data)
+        {
+            reallocated_data = (uint8_t*)snort_calloc(ss->cached_len + size, sizeof(uint8_t));
+            if (reallocated_data == nullptr)
+                goto inprocess;
+            memcpy(reallocated_data, args.data, args.size);
+            memcpy(reallocated_data + args.size, ss->cached_data, ss->cached_len);
+            size = ss->cached_len + args.size;
+            ssl_cache_free(ss->cached_data, ss->cached_len);
+            data = reallocated_data;
+        }
+        else
+        {
+            save_ssl_cache(ss, size, data);
+            ss->cached_client_data = true;
+            goto inprocess;
+        }
+    }
+
+    if (ss->cached_len and ss->cached_data)
+    {
+        if ( (ss->cached_client_data and (args.dir == APP_ID_FROM_INITIATOR)) or (!ss->cached_client_data and (args.dir == APP_ID_FROM_RESPONDER)) )
+        {
+            reallocated_data = (uint8_t*)snort_calloc(ss->cached_len + size, sizeof(uint8_t));
+            if (reallocated_data == nullptr)
+                goto inprocess;
+            memcpy(reallocated_data, ss->cached_data, ss->cached_len);
+            memcpy(reallocated_data + ss->cached_len, args.data, args.size);
+            size = ss->cached_len + args.size;
+            ssl_cache_free(ss->cached_data, ss->cached_len);
+            data = reallocated_data;
+        }
     }
     /* Start off with a Client Hello from client to server. */
     if (ss->state == SSL_STATE_INITIATE)
@@ -400,8 +307,18 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
         if (!(args.asd.scan_flags & SCAN_CERTVIZ_ENABLED_FLAG) and
             args.dir == APP_ID_FROM_INITIATOR)
         {
-            parse_client_initiation(data, size, ss);
-            goto inprocess;
+            auto parse_status = parse_client_initiation(data, size, ss);
+            if (parse_status == ParseHelloResult::FRAGMENTED_PACKET)
+            {
+                save_ssl_cache(ss, size, data);
+                ss->cached_client_data = true;
+                ss->state = SSL_STATE_INITIATE;
+                goto inprocess;
+            }
+            else if (parse_status == ParseHelloResult::FAILURE)
+            {
+                goto inprocess;
+            }
         }
     }
 
@@ -479,9 +396,10 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
                     if (size < sizeof(ServiceSSLV3Hdr))
                     {
                         save_ssl_cache(ss, size, data);
+                        ss->cached_client_data = false;
                         goto inprocess;
                     }
-                    
+
                     hdr3 = (const ServiceSSLV3Hdr*)data;
                     ver = ntohs(hdr3->version);
                     if ((hdr3->type != SSL_HANDSHAKE &&
@@ -504,6 +422,7 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
                 if (size < offsetof(ServiceSSLV3Record, version))
                 {
                     save_ssl_cache(ss, size, data);
+                    ss->cached_client_data = false;
                     goto inprocess;
                 }
 
@@ -516,26 +435,29 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
                 {
                 case SSLV3RecordType::CERTIFICATE:
                     /* Start pulling out certificates. */
-                    if (!ss->certs_data)
+                    if (!ss->server_cert.certs_data)
                     {
+                        if (size < sizeof(ServiceSSLV3CertsRecord))
+                            goto fail;
+
                         certs_rec = (const ServiceSSLV3CertsRecord*)data;
-                        ss->certs_len = ntoh3(certs_rec->certs_len);
-                        ss->certs_data = (uint8_t*)snort_alloc(ss->certs_len);
-                        if ((size - sizeof(ServiceSSLV3CertsRecord)) < ss->certs_len)
+                        ss->server_cert.certs_len = ntoh3(certs_rec->certs_len);
+                        ss->server_cert.certs_data = (uint8_t*)snort_alloc(ss->server_cert.certs_len);
+                        if ((size - sizeof(ServiceSSLV3CertsRecord)) < ss->server_cert.certs_len)
                         {
                             /* Will have to get more next time around. */
                             ss->in_certs = 1;
                             /* Skip over header to data */
                             ss->certs_curr_len = size - sizeof(ServiceSSLV3CertsRecord);
-                            memcpy(ss->certs_data, data + sizeof(ServiceSSLV3CertsRecord),
+                            memcpy(ss->server_cert.certs_data, data + sizeof(ServiceSSLV3CertsRecord),
                                 ss->certs_curr_len);
                         }
                         else
                         {
                             /* Can get it all this time. */
                             ss->in_certs       = 0;
-                            ss->certs_curr_len = ss->certs_len;
-                            memcpy(ss->certs_data, data + sizeof(ServiceSSLV3CertsRecord),
+                            ss->certs_curr_len = ss->server_cert.certs_len;
+                            memcpy(ss->server_cert.certs_data, data + sizeof(ServiceSSLV3CertsRecord),
                                 ss->certs_curr_len);
                             break;
                         }
@@ -561,8 +483,6 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
                     }
                     break;
                 case SSLV3RecordType::SERVER_HELLO_DONE:
-                    if (size < offsetof(ServiceSSLV3Record, version))
-                        goto success;
                     if (rec->length)
                         goto fail;
                     if (ss->tot_length != offsetof(ServiceSSLV3Record, version))
@@ -575,22 +495,22 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
             else
             {
                 /* See if there's more certificate data to grab. */
-                if (ss->in_certs && ss->certs_data)
+                if (ss->in_certs && ss->server_cert.certs_data)
                 {
-                    if (size < (ss->certs_len - ss->certs_curr_len))
+                    if (size < (ss->server_cert.certs_len - ss->certs_curr_len))
                     {
                         /* Will have to get more next time around. */
-                        memcpy(ss->certs_data + ss->certs_curr_len, data, size);
+                        memcpy(ss->server_cert.certs_data + ss->certs_curr_len, data, size);
                         ss->in_certs = 1;
                         ss->certs_curr_len += size;
                     }
                     else
                     {
                         /* Can get it all this time. */
-                        memcpy(ss->certs_data + ss->certs_curr_len, data,
-                            ss->certs_len - ss->certs_curr_len);
+                        memcpy(ss->server_cert.certs_data + ss->certs_curr_len, data,
+                            ss->server_cert.certs_len - ss->certs_curr_len);
                         ss->in_certs = 0;
-                        ss->certs_curr_len = ss->certs_len;
+                        ss->certs_curr_len = ss->server_cert.certs_len;
                     }
                 }
 
@@ -614,67 +534,68 @@ int SslServiceDetector::validate(AppIdDiscoveryArgs& args)
 
 inprocess:
     if (reallocated_data)
+    {
         snort_free(reallocated_data);
+        reallocated_data = nullptr;
+    }
     service_inprocess(args.asd, args.pkt, args.dir);
     return APPID_INPROCESS;
 
 fail:
     if (reallocated_data)
+    {
         snort_free(reallocated_data);
-    snort_free(ss->certs_data);
+        reallocated_data = nullptr;
+    }
     ss->client_hello.clear();
-    snort_free(ss->common_name);
-    snort_free(ss->org_name);
-    ss->certs_data = nullptr;
-    ss->common_name = ss->org_name = nullptr;
+    ss->server_cert.clear();
     fail_service(args.asd, args.pkt, args.dir);
     return APPID_NOMATCH;
 
 success:
-    if (reallocated_data)
-        snort_free(reallocated_data);
-        
-    if (ss->certs_data && ss->certs_len)
+    if (ss->server_cert.certs_data && ss->server_cert.certs_len)
     {
         if (!(args.asd.scan_flags & SCAN_CERTVIZ_ENABLED_FLAG) and
-            (!parse_certificates(ss)))
+            (!parse_server_certificates(&ss->server_cert)))
         {
             goto fail;
         }
     }
 
-    args.asd.set_session_flags(APPID_SESSION_SSL_SESSION);
-    if (ss->client_hello.host_name || ss->common_name || ss->org_name)
+    if (reallocated_data)
     {
-        if (!args.asd.tsession)
-            args.asd.tsession = new TlsSession();
+        snort_free(reallocated_data);
+        reallocated_data = nullptr;
+    }
 
+    args.asd.set_session_flags(APPID_SESSION_SSL_SESSION);
+    if (!args.asd.tsession)
+            args.asd.tsession = new TlsSession();
+    if (ss->client_hello.host_name || ss->server_cert.common_name || ss->server_cert.org_unit)
+    {
         /* TLS Host */
         if (ss->client_hello.host_name)
         {
-            args.asd.tsession->set_tls_host(ss->client_hello.host_name, 0, args.change_bits);
-            args.asd.scan_flags |= SCAN_SSL_HOST_FLAG;
-        }
-        else if (ss->common_name)
-        {
-            /* Use common name (from server) if we didn't get host name (from client). */
-            args.asd.tsession->set_tls_host(ss->common_name, ss->common_name_strlen, args.change_bits);
+            args.asd.tsession->set_tls_sni(ss->client_hello.host_name, 0);
             args.asd.scan_flags |= SCAN_SSL_HOST_FLAG;
         }
 
         /* TLS Common Name */
-        if (ss->common_name)
+        if (ss->server_cert.common_name)
         {
-            args.asd.tsession->set_tls_cname(ss->common_name, 0, args.change_bits);
+            args.asd.tsession->set_tls_cname(ss->server_cert.common_name, 0);
             args.asd.scan_flags |= SCAN_SSL_CERTIFICATE_FLAG;
         }
         /* TLS Org Unit */
-        if (ss->org_name)
-            args.asd.tsession->set_tls_org_unit(ss->org_name, 0);
+        if (ss->server_cert.org_unit)
+        {
+            args.asd.tsession->set_tls_org_unit(ss->server_cert.org_unit, 0);
+            args.asd.scan_flags |= SCAN_SSL_ORG_UNIT_FLAG;
+        }   
 
-        ss->client_hello.host_name = ss->common_name = ss->org_name = nullptr;
-        args.asd.tsession->set_tls_handshake_done();
+        ss->client_hello.host_name = ss->server_cert.common_name = ss->server_cert.org_unit = nullptr;
     }
+    args.asd.tsession->set_tls_handshake_done();
     return add_service(args.change_bits, args.asd, args.pkt, args.dir,
         getSslServiceAppId(args.pkt->ptrs.sp));
 }
@@ -741,8 +662,11 @@ bool is_service_over_ssl(AppId appId)
     case APP_ID_MSFT_GC_SSL:
     case APP_ID_SF_APPLIANCE_MGMT:
     case APP_ID_SSL:
+    case APP_ID_QUIC:
+    case APP_ID_HTTP3:
         return true;
     }
 
     return false;
 }
+

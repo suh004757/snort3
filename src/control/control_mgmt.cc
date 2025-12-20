@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2017-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2017-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -31,11 +31,14 @@
 #include <sys/un.h>
 
 #include <cassert>
+#include <chrono>
 #include <unordered_map>
 
 #include "log/messages.h"
+#include "main.h"
 #include "main/shell.h"
 #include "main/snort_config.h"
+#include "main/thread.h"
 #include "utils/stats.h"
 #include "utils/util.h"
 #include "utils/util_cstring.h"
@@ -45,10 +48,14 @@
 using namespace snort;
 
 static constexpr unsigned MAX_CONTROL_FDS = 16;
+#ifndef REG_TEST
 static constexpr unsigned MAX_CONTROL_IDLE_TIME = 60;
+#else
+static constexpr unsigned MAX_CONTROL_IDLE_TIME = 5;
+#endif
 
 static int listener = -1;
-static socklen_t sock_addr_size = 0;
+static socklen_t sock_addr_size = 0, my_sock_addr_size = 0;
 static struct sockaddr* sock_addr = nullptr;
 static struct sockaddr_in in_addr;
 static struct sockaddr_un unix_addr;
@@ -56,7 +63,9 @@ static std::unordered_map<int, ControlConn*> controls;
 
 #define READY 1
 #define DEAD  2
-struct FdEvents{
+
+struct FdEvents
+{
     int fd;
     unsigned flag;
 };
@@ -214,21 +223,24 @@ static bool poll_control_fds(FdEvents ready[MAX_CONTROL_FDS], unsigned& nready)
             ErrorMessage("Failed to poll control descriptors: %s\n", get_error(errno));
         return false;
     }
-    nready = ret;
-    for (unsigned i = 0; i < ret; i++)
+    nready = 0;
+    for (unsigned i = 0; i < npfds; i++)
     {
         struct pollfd* pfd = &pfds[i];
         int fd = pfd->fd;
-        ready[i].fd = fd;
-        ready[i].flag = 0;
+        ready[nready].fd = fd;
+        ready[nready].flag = 0;
         if (pfd->revents & (POLLHUP | POLLERR | POLLNVAL))
         {
             if (pfd->revents & (POLLERR | POLLNVAL))
                 ErrorMessage("Failed to poll control descriptor %d!\n", fd);
-            ready[i].flag |= DEAD;
+            ready[nready].flag |= DEAD;
         }
         if (pfd->revents & POLLIN)
-            ready[i].flag |= READY;
+            ready[nready].flag |= READY;
+
+        if (ready[nready].flag)
+            ++nready;
     }
     return true;
 }
@@ -332,6 +344,35 @@ static void delete_control(int fd)
         delete_control(iter);
 }
 
+static int execute_control_commands(ControlConn *ctrlcon)
+{
+    int executed = 0;
+    if (!ctrlcon)
+        return executed;
+
+    executed = ctrlcon->execute_commands();
+    if (executed > 0)
+    {
+        if (ctrlcon->is_local())
+            proc_stats.local_commands += executed;
+        else
+            proc_stats.remote_commands += executed;
+    }
+    return executed;
+}
+
+static void process_pending_control_commands()
+{
+    for (auto it : controls)
+    {
+        if (it.second->has_pending_command())
+        {
+            ControlConn* ctrlcon = it.second;
+            execute_control_commands(ctrlcon);
+        }
+    }
+}
+
 static bool process_control_commands(int fd)
 {
     const auto iter = controls.find(fd);
@@ -348,14 +389,7 @@ static bool process_control_commands(int fd)
         return false;
     }
 
-    int executed = ctrlcon->execute_commands();
-    if (executed > 0)
-    {
-        if (ctrlcon->is_local())
-            proc_stats.local_commands += executed;
-        else
-            proc_stats.remote_commands += executed;
-    }
+    int executed = execute_control_commands(ctrlcon);
 
     if (ctrlcon->is_closed())
         delete_control(iter);
@@ -454,7 +488,7 @@ int ControlMgmt::socket_init(const SnortConfig* sc)
     // FIXIT-M want to disable time wait
     int on = 1;
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-
+    my_sock_addr_size = sock_addr_size;
     if (bind(listener, sock_addr, sock_addr_size) < 0)
         FatalError("Failed to bind control listener: %s\n", get_error(errno));
 
@@ -466,6 +500,82 @@ int ControlMgmt::socket_init(const SnortConfig* sc)
 
     return 0;
 }
+
+// Helper function to wait for the prompt with a timeout
+static bool wait_for_prompt(int fd, const std::string& prompt, int timeout_ms)
+{
+    char buffer[1024];
+    std::string response;
+    auto start_time = std::chrono::steady_clock::now();
+
+    while (true)
+    {
+        ssize_t bytes = read(fd, buffer, sizeof(buffer) - 1);
+        if (bytes < 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                // Check if the timeout has been exceeded
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start_time);
+                if (elapsed.count() >= timeout_ms)
+                {
+                    return false; // Timeout
+                }
+                continue; // Retry
+            }
+            else
+            {
+                ErrorMessage("Failed to read response: %s\n", get_error(errno));
+                return false;
+            }
+        }
+        else if (bytes == 0)
+        {
+            return false; // Connection closed
+        }
+
+        buffer[bytes] = '\0';
+        response += buffer;
+
+        // Check if the prompt is found in the response
+        if (response.find(prompt) != std::string::npos)
+        {
+            return true;
+        }
+    }
+}
+
+bool ControlMgmt::send_command_to_socket(const std::string& command)
+{
+    std::string prompt = get_prompt();
+    if (listener < 0)
+    {
+        ErrorMessage("Listener is not initialized.\n");
+        return false;
+    }
+
+    int fd = socket(sock_addr->sa_family, SOCK_STREAM, 0);
+    if (fd < 0)
+    {
+        ErrorMessage("Failed to create socket: %s\n", get_error(errno));
+        return false;
+    }
+
+    if (connect(fd, sock_addr, my_sock_addr_size) >= 0 && wait_for_prompt(fd, prompt, 30) &&
+        write(fd, command.c_str(), command.size()) >= 0)
+    {
+        // Wait for the prompt again to ensure the command was processed
+        if (wait_for_prompt(fd, prompt, 90))
+        {
+            close(fd);
+            return true;
+        }
+    }
+    close(fd);
+    return false;
+}
+
 
 void ControlMgmt::socket_term()
 {
@@ -484,6 +594,8 @@ bool ControlMgmt::service_users()
 {
     static FdEvents event[MAX_CONTROL_FDS];
     unsigned nevent;
+
+    process_pending_control_commands();
 
     if (!poll_control_fds(event, nevent))
         return false;
@@ -514,3 +626,76 @@ bool ControlMgmt::service_users()
     return (serviced > 0);
 }
 
+
+// -----------------------------------------------------------------------------
+// unit tests
+// -----------------------------------------------------------------------------
+
+
+#ifdef UNIT_TEST
+#include "catch/snort_catch.h"
+#include "main/ac_shell_cmd.h"
+
+class ACExample : public AnalyzerCommand
+{
+    bool execute(Analyzer &, void **) override { return true; }
+    const char * stringify() override { return "ACExample"; }
+    ~ACExample() override {}
+};
+
+TEST_CASE("Do not delete ctrlcon if its in use by another ACShellCmd")
+{
+    int pipefd[2];
+    pipe(pipefd);
+
+    ControlConn* ctrlcon = new ControlConn(pipefd[1], false);
+
+    auto iter = controls.insert({pipefd[1], ctrlcon});
+
+    ACShellCmd* acshell1 = new ACShellCmd(ctrlcon, new ACExample());
+    ACShellCmd* acshell2 = new ACShellCmd(ctrlcon, new ACExample());
+
+    delete_control(iter.first);
+
+    delete acshell1;
+
+    CHECK((ctrlcon->is_blocked() == true));
+    CHECK((ctrlcon->is_closed() == false));
+
+    delete acshell2;
+
+    close(pipefd[0]);
+    close(pipefd[1]);
+
+};
+
+TEST_CASE("Do not unblock ctrlcon if its in use by another ACShellCmd")
+{
+    int pipefd[2];
+    pipe(pipefd);
+
+    ControlConn* ctrlcon = new ControlConn(pipefd[1], false);
+
+    auto iter = controls.insert({pipefd[1], ctrlcon});
+
+    ACShellCmd* acshell1 = new ACShellCmd(ctrlcon, new ACExample());
+    ACShellCmd* acshell2 = new ACShellCmd(ctrlcon, new ACExample());
+
+    CHECK((ctrlcon->is_blocked() == true));
+
+    delete acshell1;
+
+    CHECK((ctrlcon->is_blocked() == true));
+
+    delete acshell2;
+
+    CHECK((ctrlcon->is_blocked() == false));
+
+    delete_control(iter.first);
+
+    close(pipefd[0]);
+    close(pipefd[1]);
+
+};
+
+#endif

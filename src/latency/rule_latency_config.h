@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -41,6 +41,7 @@ struct RuleLatencyConfig
 #endif
         return max_time > 0_ticks;
     }
+
     bool allow_reenable() const { return max_suspend_time > 0_ticks; }
 };
 

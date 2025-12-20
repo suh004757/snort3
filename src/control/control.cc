@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2017-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2017-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -35,6 +35,7 @@
 using namespace snort;
 
 std::vector<std::string> ControlConn::log_exclusion_list;
+unsigned ControlConn::pending_cmds_count = 0;
 
 ControlConn* ControlConn::query_from_lua(const lua_State* L)
 {
@@ -78,33 +79,35 @@ void ControlConn::configure() const
     ModuleManager::load_commands(shell);
 }
 
-void ControlConn::log_command(const std::string& command, bool log) 
+void ControlConn::log_command(const std::string& command, bool log)
 {
-    if(command.empty())
+    if (command.empty())
         return;
-    
+
     auto it = std::find(log_exclusion_list.begin(), log_exclusion_list.end(), command);
-    if (log) 
+    if (log)
     {
-        if (it != log_exclusion_list.end()) 
+        if (it != log_exclusion_list.end())
             log_exclusion_list.erase(it);
-    } else 
+    }
+    else
     {
-        if (it == log_exclusion_list.end()) 
+        if (it == log_exclusion_list.end())
             log_exclusion_list.push_back(command);
     }
 }
 
 bool ControlConn::loggable(const std::string& command)
 {
-    if(log_exclusion_list.empty() or command.empty())
+    if (log_exclusion_list.empty() or command.empty())
         return true;
-    
-    for (const auto& m : log_exclusion_list) 
+
+    for (const auto& m : log_exclusion_list)
     {
         if (command.find(m) != std::string::npos)
             return false;
     }
+
     return true;
 }
 
@@ -122,13 +125,14 @@ int ControlConn::read_commands()
         while ((nl = strchr(p, '\n')) != nullptr)
         {
             next_command.append(buf, nl - p);
-            if(loggable(next_command))
+            if (loggable(next_command))
                 LogMessage("Control: received command, %s\n", next_command.c_str());
             pending_commands.push(std::move(next_command));
             next_command.clear();
             p = nl + 1;
             commands_found++;
         }
+
         if (*p != '\0')
             next_command.append(p);
         else if (local)
@@ -145,14 +149,19 @@ int ControlConn::read_commands()
         ErrorMessage("Error reading from control descriptor: %s\n", get_error(errno));
         return -1;
     }
+
     if (n == 0 && commands_found == 0)
         return -1;
+
     touch();
+
     return commands_found;
 }
 
 void ControlConn::set_user_network_policy()
-{ shell->set_user_network_policy(); }
+{
+    shell->set_user_network_policy();
+}
 
 int ControlConn::execute_commands()
 {
@@ -160,6 +169,8 @@ int ControlConn::execute_commands()
     while (!is_closed() && !blocked && !pending_commands.empty())
     {
         const std::string& command = pending_commands.front();
+        if (pending_cmds_count && !ModuleManager::is_parallel_cmd(command))
+            break;
         std::string rsp;
         shell->execute(command.c_str(), rsp);
         if (!rsp.empty())
@@ -175,7 +186,7 @@ int ControlConn::execute_commands()
 
 void ControlConn::block()
 {
-    blocked = true;
+    blocked++;
 }
 
 void ControlConn::remove()
@@ -185,19 +196,19 @@ void ControlConn::remove()
 
 void ControlConn::touch()
 {
-    touched = time(nullptr);
+    touched.store(time(nullptr), std::memory_order_relaxed);
 }
 
 time_t ControlConn::get_touched() const
 {
-    return touched;
+    return touched.load(std::memory_order_relaxed);
 }
 
 void ControlConn::unblock()
 {
     if (blocked)
     {
-        blocked = false;
+        blocked--;
         execute_commands();
         if (!blocked && !show_prompt())
             shutdown();
@@ -212,10 +223,19 @@ bool ControlConn::show_prompt()
 
 bool ControlConn::respond(const char* format, va_list& ap)
 {
+    if (is_closed() or is_removed())
+        return false;
+
     char buf[STD_BUF];
     int response_len = vsnprintf(buf, sizeof(buf), format, ap);
-    if (response_len < 0 || response_len == sizeof(buf))
+
+    if (response_len < 0 || (size_t)response_len >= sizeof(buf))
+    {
+        LogMessage("ControlConn::respond: Unable to create response buffer. buf_size=%zu,"
+            " response_len=%d, format=%s\n", sizeof(buf), response_len, format);
         return false;
+    }
+
     buf[response_len] = '\0';
 
     int bytes_written = 0;
@@ -227,12 +247,14 @@ bool ControlConn::respond(const char* format, va_list& ap)
             if (errno != EAGAIN && errno != EINTR)
             {
                 shutdown();
+                ErrorMessage("ControlConn: Error in writing response, closing the connection: %s, buf: %s\n", get_error(errno), buf);
                 return false;
             }
         }
         else
             bytes_written += n;
     }
+
     touch();
     return true;
 }

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -49,7 +49,7 @@ bool Ttl::convert(std::istringstream& stream)
         std::string new_val;
 
         if ( arg.find('-') == std::string::npos )
-            new_val = arg;
+            new_val = std::move(arg);
         else
         {
             if ( arg.find('-') != arg.rfind('-') )
@@ -79,6 +79,7 @@ bool Ttl::convert(std::istringstream& stream)
                     arg_stream >> low;
                     arg_stream.ignore(1);
                     arg_stream >> high;
+                    // coverity[tainted_scalar]
                     new_val = std::to_string(low) + "<=>" + std::to_string(high);
                 }
             }

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -43,30 +43,27 @@ bool TcpStateEstablished::syn_sent(TcpSegmentDescriptor& tsd, TcpStreamTracker& 
 bool TcpStateEstablished::syn_recv(TcpSegmentDescriptor& tsd, TcpStreamTracker& trk)
 {
     trk.session->check_for_repeated_syn(tsd);
-    trk.normalizer.ecn_tracker(tsd.get_tcph(), trk.session->tcp_config->require_3whs());
+    trk.normalizer.ecn_tracker(tsd.get_tcph());
     return true;
 }
 
 bool TcpStateEstablished::syn_ack_sent(TcpSegmentDescriptor& tsd, TcpStreamTracker& trk)
 {
-    if ( trk.session->tcp_config->midstream_allowed(tsd.get_pkt()) )
+    // FIXIT-M there may be an issue when syn/ack from server is seen
+    // after ack from client which causes some tracker state variables to
+    // not be initialized... update_tracker_ack_sent may fix that but needs
+    // more testing
+    //trk.update_tracker_ack_sent( tsd );
+    Flow* flow = tsd.get_flow();
+    if ( !(flow->session_state & STREAM_STATE_ESTABLISHED) )
     {
-        // FIXIT-M there may be an issue when syn/ack from server is seen
-        // after ack from client which causes some tracker state variables to
-        // not be initialized... update_tracker_ack_sent may fix that but needs
-        // more testing
-        //trk.update_tracker_ack_sent( tsd );
-        Flow* flow = tsd.get_flow();
-        if ( !(flow->session_state & STREAM_STATE_ESTABLISHED) )
-        {
-            /* SYN-ACK from server */
-            if (flow->session_state != STREAM_STATE_NONE)
-                trk.session->update_perf_base_state(TcpStreamTracker::TCP_ESTABLISHED);
-        }
+        /* SYN-ACK from server */
+        if (flow->session_state != STREAM_STATE_NONE)
+            trk.session->update_perf_base_state(TcpStreamTracker::TCP_ESTABLISHED);
     }
 
     if ( trk.is_server_tracker() )
-        trk.normalizer.ecn_tracker(tsd.get_tcph(), trk.session->tcp_config->require_3whs() );
+        trk.normalizer.ecn_tracker(tsd.get_tcph());
 
     return true;
 }
@@ -103,7 +100,7 @@ bool TcpStateEstablished::data_seg_recv(TcpSegmentDescriptor& tsd, TcpStreamTrac
 bool TcpStateEstablished::fin_sent(TcpSegmentDescriptor& tsd, TcpStreamTracker& trk)
 {
     trk.update_on_fin_sent(tsd);
-    trk.session->flow->call_handlers(tsd.get_pkt(), true);
+    trk.session->flow->call_handlers(tsd.get_pkt(), FlowDataStore::HANDLER_EOF);
     trk.set_tcp_state(TcpStreamTracker::TCP_FIN_WAIT1);
     return true;
 }
@@ -125,16 +122,10 @@ bool TcpStateEstablished::fin_recv(TcpSegmentDescriptor& tsd, TcpStreamTracker& 
 
 bool TcpStateEstablished::rst_recv(TcpSegmentDescriptor& tsd, TcpStreamTracker& trk)
 {
-    if ( trk.update_on_rst_recv(tsd) )
-    {
-        trk.session->update_session_on_rst(tsd, false);
-        trk.session->update_perf_base_state(TcpStreamTracker::TCP_CLOSING);
-        trk.session->set_pkt_action_flag(ACTION_RST);
-    }
-
-    // FIXIT-L might be good to create alert specific to RST with data
     if ( tsd.is_data_segment() )
         trk.session->tel.set_tcp_event(EVENT_DATA_AFTER_RST_RCVD);
+
+    trk.handle_rst_packet(tsd, false);
 
     return true;
 }

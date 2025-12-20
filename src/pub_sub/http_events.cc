@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -45,6 +45,12 @@ const uint8_t* HttpEvent::get_header(unsigned id, uint64_t sub_id, int32_t& leng
         length = 0;
         return nullptr;
     }
+}
+
+// Returns all HTTP headers plus cookies.
+const uint8_t* HttpEvent::get_all_raw_headers(int32_t& length)
+{
+    return get_header(HttpEnums::HTTP_BUFFER_RAW_HEADER, 0, length);
 }
 
 const uint8_t* HttpEvent::get_content_type(int32_t& length)
@@ -98,6 +104,11 @@ const uint8_t* HttpEvent::get_uri_host(int32_t &length)
     }
 }
 
+const uint8_t* HttpEvent::get_uri_query(int32_t& length)
+{
+    return get_header(HttpEnums::HTTP_BUFFER_URI, HttpEnums::UC_QUERY, length);
+}
+
 const uint8_t* HttpEvent::get_location(int32_t& length)
 {
     return get_header(HttpEnums::HTTP_BUFFER_HEADER, HttpEnums::HEAD_LOCATION,
@@ -108,6 +119,11 @@ const uint8_t* HttpEvent::get_referer(int32_t& length)
 {
     return get_header(HttpEnums::HTTP_BUFFER_HEADER, HttpEnums::HEAD_REFERER,
         length);
+}
+
+const uint8_t*  HttpEvent::get_response_phrase(int32_t &length)
+{
+    return get_header(HttpEnums::HTTP_BUFFER_STAT_MSG, 0, length);
 }
 
 int32_t HttpEvent::get_response_code()
@@ -159,6 +175,11 @@ const uint8_t* HttpEvent::get_x_working_with(int32_t& length)
         HttpEnums::HEAD_X_WORKING_WITH, length);
 }
 
+const uint8_t* HttpEvent::get_method(int32_t& length)
+{
+    return get_header(HttpEnums::HTTP_BUFFER_METHOD, 0, length);
+}
+
 bool HttpEvent::contains_webdav_method()
 {
     HttpEnums::MethodId method = http_msg_header->get_method_id();
@@ -175,3 +196,9 @@ int64_t HttpEvent::get_httpx_stream_id() const
 {
     return httpx_stream_id;
 }
+
+bool HttpEvent::has_supported_encoding() const
+{
+    return http_msg_header->has_supported_encoding();
+}
+

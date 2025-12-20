@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2002-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -250,12 +250,13 @@ bool MplsCodec::encode(const uint8_t* const raw_in, const uint16_t raw_len,
     const uint8_t* hdr_start = raw_in;
     if (pflow)
     {
-        Layer mpls_lyr = pflow->get_mpls_layer_per_dir(enc.forward());
+        Layer* mpls_lyr = pflow->get_mpls_layer_per_dir(enc.forward());
 
-        if (mpls_lyr.length)
+        if (mpls_lyr && mpls_lyr->length)
         {
-            hdr_len = mpls_lyr.length;
-            hdr_start = mpls_lyr.start;
+            hdr_len = mpls_lyr->length;
+            hdr_start = mpls_lyr->start;
+            assert(hdr_start);
         }
 
     }

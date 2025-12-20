@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -20,10 +20,14 @@
 #ifndef ANALYZER_COMMANDS_H
 #define ANALYZER_COMMANDS_H
 
+#include <daq_common.h>
+
 #include <cstdarg>
 #include <vector>
+#include <mutex>
 
 #include "main/snort_types.h"
+#include "main/thread_config.h"
 
 class Analyzer;
 class ControlConn;
@@ -74,13 +78,15 @@ public:
 
 typedef enum clear_counter_type
 {
-    TYPE_UNKNOWN=-1,
+    TYPE_INVALID=-1,
     TYPE_DAQ=0,
     TYPE_MODULE,
     TYPE_APPID,
     TYPE_FILE_ID,
     TYPE_SNORT,
-    TYPE_HA
+    TYPE_HA,
+    TYPE_MESSAGING,
+	TYPE_ALL
 } clear_counter_type_t;
 
 // FIXIT-M Will replace this vector with an unordered map of
@@ -93,7 +99,8 @@ static std::vector<const char*> clear_counter_type_string_map
     "appid",
     "file_id",
     "snort",
-    "high_availability"
+    "high_availability",
+    "mp_data_bus"
 };
 
 class ACResetStats : public snort::AnalyzerCommand
@@ -200,6 +207,39 @@ public:
 private:
     snort::SnortConfig* sc;
     std::vector<snort::ScratchAllocator*>& handlers;
+};
+
+class ACShowSnortCPU : public snort::AnalyzerCommand
+{
+public:
+    explicit ACShowSnortCPU(ControlConn* conn) 
+        : AnalyzerCommand(conn), cpu_usage(snort::ThreadConfig::get_instance_max())
+    { }
+    bool execute(Analyzer&, void**) override;
+    const char* stringify() override { return "SHOW_SNORT_CPU"; }
+    ~ACShowSnortCPU() override;
+
+private:
+    struct CpuUsage
+    {
+       double cpu_usage_30s;
+       double cpu_usage_120s;
+       double cpu_usage_300s;
+    };
+    std::vector<CpuUsage> cpu_usage;
+};
+
+class ACShowSnortPacketLatencyData : public snort::AnalyzerCommand
+{
+public:
+    explicit ACShowSnortPacketLatencyData(ControlConn* conn)
+         : AnalyzerCommand(conn), latency_data(snort::ThreadConfig::get_instance_max()) 
+    { }
+    bool execute(Analyzer&, void**) override;
+    const char* stringify() override { return "SHOW_SNORT_PACKET_LATENCY_DATA"; }
+    ~ACShowSnortPacketLatencyData() override;
+private:
+    std::vector<DIOCTL_GetSnortLatencyData> latency_data;
 };
 
 namespace snort

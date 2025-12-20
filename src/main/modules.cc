@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -26,11 +26,14 @@
 
 #include <sys/resource.h>
 
+#include "actions/actions_module.h"
 #include "codecs/codec_module.h"
 #include "detection/detection_module.h"
 #include "detection/fp_config.h"
 #include "detection/rules.h"
 #include "detection/tag.h"
+#include "events/event_queue.h"
+#include "file_api/file_policy.h"
 #include "file_api/file_service.h"
 #include "filters/detection_filter.h"
 #include "filters/rate_filter.h"
@@ -38,26 +41,29 @@
 #include "filters/sfthd.h"
 #include "filters/sfthreshold.h"
 #include "flow/ha_module.h"
-#include "framework/file_policy.h"
 #include "framework/module.h"
 #include "host_tracker/host_tracker_module.h"
 #include "host_tracker/host_cache_module.h"
 #include "js_norm/js_norm_module.h"
 #include "latency/latency_module.h"
+#include "log/batched_logger.h"
 #include "log/messages.h"
+#include "lua/lua.h"
 #include "managers/module_manager.h"
 #include "managers/plugin_manager.h"
 #include "memory/memory_module.h"
 #include "packet_io/active.h"
+#include "packet_io/active_counts.h"
+#include "packet_io/packet_tracer_module.h"
 #include "packet_io/sfdaq_module.h"
-#include "packet_tracer/packet_tracer_module.h"
 #include "parser/config_file.h"
 #include "parser/parse_conf.h"
 #include "parser/parse_ip.h"
 #include "parser/parser.h"
+#include "parser/var_dependency.h"
 #include "parser/vars.h"
 #include "payload_injector/payload_injector_module.h"
-#include "profiler/profiler.h"
+#include "profiler/profiler_module.h"
 #include "search_engines/pat_stats.h"
 #include "side_channel/side_channel_module.h"
 #include "sfip/sf_ipvar.h"
@@ -191,11 +197,10 @@ static const Parameter search_engine_params[] =
     { "offload_search_method", Parameter::PT_DYNAMIC, (void*)&get_search_methods, nullptr,
       "set fast pattern offload algorithm - choose available search engine" },
 
+#ifdef HAVE_HYPERSCAN
     { "rule_db_dir", Parameter::PT_STRING, nullptr, nullptr,
-      "deserialize rule databases from given directory" },
-
-    { "show_fast_patterns", Parameter::PT_BOOL, nullptr, "false",
-      "print fast pattern info for each rule" },
+      "directory for reading / writing rule group databases" },
+#endif
 
     { "split_any_any", Parameter::PT_BOOL, nullptr, "true",
       "evaluate any-any rules separately to save memory" },
@@ -223,7 +228,6 @@ const PegInfo mpse_pegs[] =
     { CountType::SUM, "total_unique", "total unique fast pattern hits" },
     { CountType::SUM, "non_qualified_events", "total non-qualified events" },
     { CountType::SUM, "qualified_events", "total qualified events" },
-    { CountType::SUM, "searched_bytes", "total bytes searched" },
     { CountType::END, nullptr, nullptr }
 };
 
@@ -294,8 +298,10 @@ bool SearchEngineModule::set(const char*, Value& v, SnortConfig* sc)
     else if ( v.is("detect_raw_tcp") )
         fp->set_stream_insert(v.get_bool());
 
+#ifdef HAVE_HYPERSCAN
     else if ( v.is("rule_db_dir") )
         fp->set_rule_db_dir(v.get_string());
+#endif
 
     else if ( v.is("search_method") )
     {
@@ -307,8 +313,6 @@ bool SearchEngineModule::set(const char*, Value& v, SnortConfig* sc)
         if ( !fp->set_offload_search_method(v.get_string()) )
             return false;
     }
-    else if ( v.is("show_fast_patterns") )
-        fp->set_debug_print_fast_patterns(v.get_bool());
 
     else if ( v.is("split_any_any") )
         fp->set_split_any_any(v.get_bool());
@@ -317,165 +321,6 @@ bool SearchEngineModule::set(const char*, Value& v, SnortConfig* sc)
         fp->set_queue_limit(v.get_uint32());
 
     return true;
-}
-
-// -----------------------------------------------------------------------------
-// profiler module
-// -----------------------------------------------------------------------------
-
-static const Parameter profiler_time_params[] =
-{
-    { "show", Parameter::PT_BOOL, nullptr, "true",
-      "show module time profile stats" },
-
-    { "count", Parameter::PT_INT, "0:max32", "0",
-      "limit results to count items per level (0 = no limit)" },
-
-    { "sort", Parameter::PT_ENUM,
-      "none | checks | avg_check | total_time ",
-      "total_time", "sort by given field" },
-
-    { "max_depth", Parameter::PT_INT, "-1:255", "-1",
-      "limit depth to max_depth (-1 = no limit)" },
-
-    { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
-};
-
-static const Parameter profiler_memory_params[] =
-{
-    { "show", Parameter::PT_BOOL, nullptr, "true",
-      "show module memory profile stats" },
-
-    { "count", Parameter::PT_INT, "0:max32", "0",
-      "limit results to count items per level (0 = no limit)" },
-
-    { "sort", Parameter::PT_ENUM,
-      "none | allocations | total_used | avg_allocation ",
-      "total_used", "sort by given field" },
-
-    { "max_depth", Parameter::PT_INT, "-1:255", "-1",
-      "limit depth to max_depth (-1 = no limit)" },
-
-    { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
-};
-
-static const Parameter profiler_rule_params[] =
-{
-    { "show", Parameter::PT_BOOL, nullptr, "true",
-      "show rule time profile stats" },
-
-    { "count", Parameter::PT_INT, "0:max32", "0",
-      "print results to given level (0 = all)" },
-
-    { "sort", Parameter::PT_ENUM,
-      "none | checks | avg_check | total_time | matches | no_matches | "
-      "avg_match | avg_no_match",
-      "total_time", "sort by given field" },
-
-    { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
-};
-
-static const Parameter profiler_params[] =
-{
-    { "modules", Parameter::PT_TABLE, profiler_time_params, nullptr,
-      "module time profiling" },
-
-    { "memory", Parameter::PT_TABLE, profiler_memory_params, nullptr,
-      "module memory profiling" },
-
-    { "rules", Parameter::PT_TABLE, profiler_rule_params, nullptr,
-      "rule time profiling" },
-
-    { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
-};
-
-#define profiler_help \
-    "configure profiling of rules and/or modules"
-
-template<typename T>
-static bool s_profiler_module_set_max_depth(T& config, Value& v)
-{ config.max_depth = v.get_int16(); return true; }
-
-static bool s_profiler_module_set_max_depth(RuleProfilerConfig&, Value&)
-{ return false; }
-
-template<typename T>
-static bool s_profiler_module_set(T& config, Value& v)
-{
-    if ( v.is("count") )
-        config.count = v.get_uint32();
-
-    else if ( v.is("show") )
-        config.show = v.get_bool();
-
-    else if ( v.is("sort") )
-        config.sort = static_cast<typename T::Sort>(v.get_uint8());
-
-    else if ( v.is("max_depth") )
-        return s_profiler_module_set_max_depth(config, v);
-
-    else
-        return false;
-
-    return true;
-}
-
-class ProfilerModule : public Module
-{
-public:
-    ProfilerModule() : Module("profiler", profiler_help, profiler_params) { }
-
-    bool set(const char*, Value&, SnortConfig*) override;
-    bool end(const char*, int, SnortConfig*) override;
-
-    ProfileStats* get_profile(unsigned, const char*&, const char*&) const override;
-
-    Usage get_usage() const override
-    { return GLOBAL; }
-};
-
-bool ProfilerModule::set(const char* fqn, Value& v, SnortConfig* sc)
-{
-    const char* spt = "profiler.modules";
-    const char* spm = "profiler.memory";
-    const char* spr = "profiler.rules";
-
-    if ( !strncmp(fqn, spt, strlen(spt)) )
-        return s_profiler_module_set(sc->profiler->time, v);
-
-    else if ( !strncmp(fqn, spm, strlen(spm)) )
-        return s_profiler_module_set(sc->profiler->memory, v);
-
-    else if ( !strncmp(fqn, spr, strlen(spr)) )
-        return s_profiler_module_set(sc->profiler->rule, v);
-
-    return false;
-}
-
-bool ProfilerModule::end(const char*, int, SnortConfig* sc)
-{
-    TimeProfilerStats::set_enabled(sc->profiler->time.show);
-    RuleContext::set_enabled(sc->profiler->rule.show);
-    RuleContext::set_start_time(get_time_curr());
-    return true;
-}
-
-ProfileStats* ProfilerModule::get_profile(
-    unsigned index, const char*& name, const char*& parent) const
-{
-    switch ( index )
-    {
-    case 0:
-        name = "total";
-        parent = nullptr;
-        return &totalPerfStats;
-
-    case 1:
-        name = "other";
-        parent = nullptr;
-        return &otherPerfStats;
-    }
-    return nullptr;
 }
 
 //-------------------------------------------------------------------------
@@ -517,7 +362,7 @@ public:
 private:
     string name;
     string text;
-    unsigned priority;
+    unsigned priority = 0;
 };
 
 bool ClassificationsModule::begin(const char*, int, SnortConfig*)
@@ -547,6 +392,199 @@ bool ClassificationsModule::set(const char*, Value& v, SnortConfig*)
         text = v.get_string();
 
     return true;
+}
+
+//-------------------------------------------------------------------------
+// multiprocess data bus module
+//-------------------------------------------------------------------------
+
+static const Parameter mp_data_bus_params[] =
+{
+    { "max_eventq_size", Parameter::PT_INT, "100:65535", "1000",
+      "maximum events to queue" },
+
+    { "transport", Parameter::PT_STRING, nullptr, nullptr,
+      "transport to use for inter-process communication" },
+
+    { "debug", Parameter::PT_BOOL, nullptr, "false",
+      "enable debugging" },
+#ifdef REG_TEST
+    { "hold_events", Parameter::PT_BOOL, nullptr, "false",
+      "hold events from publishing" },
+#endif
+
+    { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
+};
+
+static int dump_mp_stats(lua_State* L)
+{
+    if (!L)
+        return 0;
+
+    ControlConn* ctrlconn = ControlConn::query_from_lua(L);
+    
+    auto mod_name = luaL_optstring(L, 1, nullptr);
+
+    if (mod_name and strlen(mod_name) == 0)
+        mod_name = nullptr;
+
+    if(SnortConfig::get_conf()->mp_dbus)
+        SnortConfig::get_conf()->mp_dbus->dump_stats(ctrlconn, mod_name);
+
+    return 0;
+}
+
+static int dump_mp_events(lua_State* L)
+{
+    if (!L)
+        return 0;
+
+    ControlConn* ctrlconn = ControlConn::query_from_lua(L);
+    
+    auto mod_name = luaL_optstring(L, 1, nullptr);
+
+    if (mod_name and strlen(mod_name) == 0)
+        mod_name = nullptr;
+
+    if(SnortConfig::get_conf()->mp_dbus)
+        SnortConfig::get_conf()->mp_dbus->dump_events(ctrlconn, mod_name);
+
+    return 0;
+}
+
+static int show_mp_channel_status(lua_State* L)
+{
+    ControlConn* ctrlconn = ControlConn::query_from_lua(L);
+
+    if(SnortConfig::get_conf()->mp_dbus)
+        SnortConfig::get_conf()->mp_dbus->show_channel_status(ctrlconn);
+
+    return 0;
+}
+
+static int enable_debug(lua_State*)
+{
+    if(SnortConfig::get_conf()->mp_dbus)
+        SnortConfig::get_conf()->mp_dbus->set_debug_enabled(true);
+
+    return 0;
+}
+
+static int disable_debug(lua_State*)
+{
+    if(SnortConfig::get_conf()->mp_dbus)
+        SnortConfig::get_conf()->mp_dbus->set_debug_enabled(false);
+
+    return 0;
+}
+
+static const Command mp_dbus_cmds[] =
+{
+    {"enable", enable_debug, nullptr, "enable multiprocess data bus debugging"},
+    {"disable", disable_debug, nullptr, "disable multiprocess data bus debugging"},
+    { "dump_stats", dump_mp_stats, nullptr, "dump multiprocess data bus statistics" },
+    { "dump_events", dump_mp_events, nullptr, "dump multiprocess data bus events" },
+    { "show_channel_status", show_mp_channel_status, nullptr, "show multiprocess data bus channel status" },
+    {nullptr, nullptr, nullptr, nullptr}
+};
+
+#define mp_data_bus_help \
+    "configure multiprocess data bus"
+
+class MPDataBusModule : public Module
+{
+public:
+    MPDataBusModule() :
+        Module("mp_data_bus", mp_data_bus_help, mp_data_bus_params) { }
+
+    bool set(const char*, Value&, SnortConfig*) override;
+    bool begin(const char*, int, SnortConfig*) override;
+    bool end(const char*, int, SnortConfig*) override;
+    const Command* get_commands() const override;
+    const PegInfo* get_pegs() const override;
+    PegCount* get_counts() const override;
+    void reset_stats() override;
+    void sum_stats(bool dump_stats) override;
+
+    Usage get_usage() const override
+    { return GLOBAL; }
+};
+
+bool MPDataBusModule::begin(const char*, int, SnortConfig*)
+{
+    return true;
+}
+
+bool MPDataBusModule::end(const char*, int, SnortConfig*)
+{
+    return true;
+}
+
+bool MPDataBusModule::set(const char*, Value& v, SnortConfig*)
+{
+    if ( v.is("max_eventq_size") )
+    {
+        MPDataBus::mp_max_eventq_size = v.get_uint32();
+    }
+    else if ( v.is("transport") )
+    {
+        MPDataBus::transport = v.get_string();
+    }
+    else if ( v.is("debug") )
+    {
+        MPDataBus::enable_debug = v.get_bool();
+    }
+#ifdef REG_TEST
+    else if ( v.is("hold_events") )
+    {
+        MPDataBus::hold_events = v.get_bool();
+    }
+#endif
+    else 
+    {
+        WarningMessage("MPDataBus: Unknown parameter '%s' in mp_data_bus module\n", v.get_name());
+        return false;
+    }
+    return true;
+}
+
+const Command* MPDataBusModule::get_commands() const
+{
+    return mp_dbus_cmds;
+}
+
+const PegInfo* MPDataBusModule::get_pegs() const
+{
+    return mp_databus_pegs;
+}
+
+PegCount* MPDataBusModule::get_counts() const
+{
+    return const_cast<PegCount*>(counts[get_instance_id()].data());
+}
+
+void MPDataBusModule::reset_stats()
+{
+    if(SnortConfig::get_conf()->mp_dbus)
+    {
+        SnortConfig::get_conf()->mp_dbus->reset_stats();
+    }
+    Module::reset_stats();
+}
+
+void MPDataBusModule::sum_stats(bool dump_stats)
+{
+    if (get_instance_id() != 0)
+        return;
+    
+    if(SnortConfig::get_conf()->mp_dbus)
+    {
+        auto stats = SnortConfig::get_conf()->mp_dbus->get_stats_copy();
+        for (int i = 0; i < get_num_counts(); i++)
+        {
+            set_peg_count(i, ((PegCount*)&stats)[i], dump_stats);
+        }
+    }
 }
 
 //-------------------------------------------------------------------------
@@ -729,6 +767,9 @@ static const Parameter output_params[] =
     { "obfuscate", Parameter::PT_BOOL, nullptr, "false",
       "obfuscate the logged IP addresses (same as -O)" },
 
+    { "log_buffered", Parameter::PT_BOOL, nullptr, "false",
+      "enable buffered logging for all output" },
+
 #ifdef REG_TEST
     { "wide_hex_dump", Parameter::PT_BOOL, nullptr, "true",
 #else
@@ -803,6 +844,16 @@ bool OutputModule::set(const char*, Value& v, SnortConfig* sc)
 
     else if ( v.is("obfuscate") )
         v.update_mask(sc->output_flags, OUTPUT_FLAG__OBFUSCATE);
+    
+    else if ( v.is("log_buffered") )
+    {
+        if ( v.get_bool() )
+            BatchedLogger::BatchedLogManager::init();
+        else
+            BatchedLogger::BatchedLogManager::shutdown();
+
+        v.update_mask(sc->output_flags, OUTPUT_FLAG__LOG_BUFFERED);
+    }
 
     return true;
 }
@@ -856,7 +907,7 @@ public:
     { return active_pegs; }
 
     PegCount* get_counts() const override
-    { return (PegCount*) &active_counts; }
+    { return (PegCount*) get_active_counts(); }
 
     Usage get_usage() const override
     { return GLOBAL; }
@@ -958,6 +1009,9 @@ static const Parameter attribute_table_params[] =
     { "max_hosts", Parameter::PT_INT, "32:max53", "1024",
       "maximum number of hosts in attribute table" },
 
+    { "segments", Parameter::PT_INT, "1:32", "4",
+      "number of segments of hosts attribute table. It must be power of 2." },
+
     { "max_services_per_host", Parameter::PT_INT, "1:65535", "8",
       "maximum number of services per host entry in attribute table" },
 
@@ -989,6 +1043,23 @@ bool AttributeTableModule::set(const char*, Value& v, SnortConfig* sc)
     else if ( v.is("max_hosts") )
         sc->max_attribute_hosts = v.get_uint32();
 
+    else if ( v.is("segments") )
+    {
+        auto segments = v.get_uint32();
+
+        if(segments > 32)
+            segments = 32;
+
+        if (segments == 0 || (segments & (segments - 1)) != 0)
+        {
+            uint8_t highestBitSet = 0;
+            while (segments >>= 1)
+                highestBitSet++;
+            segments = 1 << highestBitSet;
+            LogMessage("== WARNING: host attribute table segments count is not a power of 2. setting to %d\n", segments);
+        }
+        sc->segment_count_host = segments;
+    }
     else if ( v.is("max_services_per_host") )
         sc->max_attribute_services_per_host = v.get_uint16();
 
@@ -1004,7 +1075,7 @@ bool AttributeTableModule::set(const char*, Value& v, SnortConfig* sc)
 
 static const Parameter inspection_params[] =
 {
-    { "id", Parameter::PT_INT, "0:65535", "0",
+    { "id", Parameter::PT_INT, "0:max64", "0",
       "correlate policy and events with other items in configuration" },
 
 #ifdef HAVE_UUID
@@ -1030,7 +1101,6 @@ class InspectionModule : public Module
 public:
     InspectionModule() : Module("inspection", inspection_help, inspection_params) { }
     bool set(const char*, Value&, SnortConfig*) override;
-    bool end(const char*, int, SnortConfig*) override;
 
     Usage get_usage() const override
     { return INSPECT; }
@@ -1041,7 +1111,7 @@ bool InspectionModule::set(const char*, Value& v, SnortConfig* sc)
     InspectionPolicy* p = get_inspection_policy();
 
     if ( v.is("id") )
-        p->user_policy_id = v.get_uint16();
+        p->user_policy_id = v.get_uint64();
 
 #ifdef HAVE_UUID
     else if ( v.is("uuid") )
@@ -1072,15 +1142,6 @@ bool InspectionModule::set(const char*, Value& v, SnortConfig* sc)
     else if ( v.is("max_aux_ip") )
         sc->max_aux_ip = v.get_int16();
 
-    return true;
-}
-
-bool InspectionModule::end(const char*, int, SnortConfig*)
-{
-    InspectionPolicy* p = get_inspection_policy();
-    NetworkPolicy* np = get_network_parse_policy();
-    assert(np);
-    np->set_user_inspection(p);
     return true;
 }
 
@@ -1142,7 +1203,7 @@ static const Parameter ips_params[] =
     { "enable_builtin_rules", Parameter::PT_BOOL, nullptr, "false",
       "enable events from builtin rules w/o stubs" },
 
-    { "id", Parameter::PT_INT, "0:65535", "0",
+    { "id", Parameter::PT_INT, "0:max64", "0",
       "correlate unified2 events with configuration" },
 
     { "include", Parameter::PT_STRING, nullptr, nullptr,
@@ -1208,7 +1269,7 @@ bool IpsModule::set(const char* fqn, Value& v, SnortConfig*)
         p->enable_builtin_rules = v.get_bool();
 
     else if ( v.is("id") )
-        p->user_policy_id = v.get_uint16();
+        p->user_policy_id = v.get_uint64();
 
     else if ( v.is("include") )
         p->include = v.get_string();
@@ -1277,6 +1338,11 @@ bool IpsModule::end(const char* fqn, int idx, SnortConfig* sc)
         p->includer = ModuleManager::get_includer("ips");
         sc->policy_map->set_user_ips(p);
     }
+    else if (!idx and !strcmp(fqn, "ips.variables.nets"))
+        resolve_nets();
+    else if (!idx and !strcmp(fqn, "ips.variables.ports"))
+        resolve_ports();
+
     return true;
 }
 
@@ -1333,6 +1399,9 @@ static const Parameter process_params[] =
     { "watchdog_min_thread_count", Parameter::PT_INT, "1:65535", "1",
       "minimum unresponsive threads for watchdog to trigger" },
 
+    { "numa_memory_policy", Parameter::PT_STRING, nullptr, "preferred",
+        "set default|preferred|bind|local memory policy for NUMA" },
+
     { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
 };
 
@@ -1351,8 +1420,8 @@ public:
     { return GLOBAL; }
 
 private:
-    int thread;
-    CpuSet* cpuset;
+    int thread = 0;
+    CpuSet* cpuset = nullptr;
     string type;
     string name;
 };
@@ -1401,7 +1470,12 @@ bool ProcessModule::set(const char*, Value& v, SnortConfig* sc)
         sc->set_watchdog(v.get_uint16());
 
     else if ( v.is("watchdog_min_thread_count") )
-        sc->set_watchdog_min_thread_count(v.get_uint16());    
+        sc->set_watchdog_min_thread_count(v.get_uint16());
+
+#ifdef HAVE_NUMA
+    else if ( v.is("numa_memory_policy") )
+        sc->thread_config->set_numa_mempolicy(v.get_string());
+#endif
 
     return true;
 }
@@ -1518,7 +1592,7 @@ public:
     { return CONTEXT; }
 
 private:
-    THDX_STRUCT thdx;
+    THDX_STRUCT thdx = {};
 };
 
 bool SuppressModule::set(const char*, Value& v, SnortConfig*)
@@ -1637,7 +1711,7 @@ public:
     { return CONTEXT; }
 
 private:
-    THDX_STRUCT thdx;
+    THDX_STRUCT thdx = {};
 };
 
 bool EventFilterModule::set(const char*, Value& v, SnortConfig*)
@@ -1735,7 +1809,8 @@ class RateFilterModule : public Module
 {
 public:
     RateFilterModule() : Module("rate_filter", rate_filter_help, rate_filter_params, true)
-    { thdx.applyTo = nullptr; }
+    { thdx.init(); }
+
     ~RateFilterModule() override;
     bool set(const char*, Value&, SnortConfig*) override;
     bool begin(const char*, int, SnortConfig*) override;
@@ -1760,6 +1835,7 @@ private:
 
 RateFilterModule::~RateFilterModule()
 {
+    RateFilter_Cleanup();
     if ( thdx.applyTo )
         sfvar_free(thdx.applyTo);
 }
@@ -1789,9 +1865,9 @@ bool RateFilterModule::set(const char*, Value& v, SnortConfig*)
 
     else if ( v.is("new_action") )
     {
-        thdx.newAction = Actions::get_type(v.get_string());
+        thdx.newAction = IpsAction::get_type(v.get_string());
 
-        if ( !Actions::is_valid_action(thdx.newAction) )
+        if ( !IpsAction::is_valid_action(thdx.newAction) )
             ParseError("unknown new_action type rate_filter configuration %s",
                     v.get_string());
     }
@@ -1799,9 +1875,10 @@ bool RateFilterModule::set(const char*, Value& v, SnortConfig*)
     return true;
 }
 
-bool RateFilterModule::begin(const char*, int, SnortConfig*)
+bool RateFilterModule::begin(const char*, int, SnortConfig* sc)
 {
-    memset(&thdx, 0, sizeof(thdx));
+    SFRF_Alloc(sc->rate_filter_config->memcap);
+    thdx.init();
     return true;
 }
 
@@ -1856,7 +1933,7 @@ class HostsModule : public Module
 {
 public:
     HostsModule() : Module("hosts", hosts_help, hosts_params, true)
-    { host = nullptr; }
+    { }
 
     ~HostsModule() override
     { assert(!host); }
@@ -1876,7 +1953,7 @@ public:
 
 private:
     HostServiceDescriptor service;
-    HostAttributesEntry host;
+    HostAttributesEntry host = nullptr;
 };
 
 bool HostsModule::set(const char*, Value& v, SnortConfig* sc)
@@ -2100,6 +2177,7 @@ void module_init()
     ModuleManager::add_module(new CodecModule);
     ModuleManager::add_module(new DetectionModule);
     ModuleManager::add_module(new MemoryModule);
+    ModuleManager::add_module(new MPDataBusModule);
     ModuleManager::add_module(new PacketTracerModule);
     ModuleManager::add_module(new PacketsModule);
     ModuleManager::add_module(new ProcessModule);
@@ -2108,6 +2186,7 @@ void module_init()
     ModuleManager::add_module(new SearchEngineModule);
     ModuleManager::add_module(new SFDAQModule);
     ModuleManager::add_module(new PayloadInjectorModule);
+    ModuleManager::add_module(new ActionsModule);
 
     // these could but probably shouldn't be policy specific
     // or should be broken into policy and non-policy parts

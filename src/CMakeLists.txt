@@ -10,7 +10,7 @@ set(EXTERNAL_LIBRARIES
     ${LUAJIT_LIBRARIES}
     ${OPENSSL_CRYPTO_LIBRARY}
     ${PCAP_LIBRARIES}
-    ${PCRE_LIBRARIES}
+    ${PCRE2_LIBRARIES}
     ${ZLIB_LIBRARIES}
 )
 
@@ -21,7 +21,7 @@ set(EXTERNAL_INCLUDES
     ${HWLOC_INCLUDE_DIRS}
     ${OPENSSL_INCLUDE_DIR}
     ${PCAP_INCLUDE_DIR}
-    ${PCRE_INCLUDE_DIR}
+    ${PCRE2_INCLUDE_DIR}
     ${ZLIB_INCLUDE_DIRS}
 )
 
@@ -52,6 +52,11 @@ if ( HAVE_LZMA )
     LIST(APPEND EXTERNAL_LIBRARIES ${LIBLZMA_LIBRARIES})
 endif()
 
+if ( HAVE_NUMA )
+    LIST(APPEND EXTERNAL_INCLUDES ${NUMA_INCLUDE_DIRS})
+    LIST(APPEND EXTERNAL_LIBRARIES ${NUMA_LIBRARIES})
+endif()
+
 if ( HAVE_SAFEC )
     LIST(APPEND EXTERNAL_LIBRARIES ${SAFEC_LIBRARIES})
     LIST(APPEND EXTERNAL_INCLUDES ${SAFEC_INCLUDE_DIR})
@@ -65,6 +70,11 @@ endif ()
 if ( USE_TIRPC )
     LIST(APPEND EXTERNAL_LIBRARIES ${TIRPC_LIBRARIES})
     LIST(APPEND EXTERNAL_INCLUDES ${TIRPC_INCLUDE_DIRS})
+endif ()
+
+if ( HAVE_LIBML )
+    LIST(APPEND EXTERNAL_LIBRARIES ${ML_LIBRARIES})
+    LIST(APPEND EXTERNAL_INCLUDES ${ML_INCLUDE_DIRS})
 endif ()
 
 include_directories(BEFORE ${LUAJIT_INCLUDE_DIR})
@@ -127,6 +137,7 @@ add_subdirectory(policy_selectors)
 add_subdirectory(search_engines)
 add_subdirectory(side_channel)
 add_subdirectory(connectors)
+add_subdirectory(mp_transport)
 
 
 # FIXIT-L Delegate building out the target objects list to subdirectories
@@ -175,6 +186,7 @@ add_executable( snort
     $<TARGET_OBJECTS:sfip>
     $<TARGET_OBJECTS:sfrt>
     $<TARGET_OBJECTS:side_channel>
+    $<TARGET_OBJECTS:std_connector>
     $<TARGET_OBJECTS:stream>
     $<TARGET_OBJECTS:stream_base>
     $<TARGET_OBJECTS:stream_ip>
@@ -186,8 +198,11 @@ add_executable( snort
     $<TARGET_OBJECTS:stream_paf>
     $<TARGET_OBJECTS:target_based>
     $<TARGET_OBJECTS:tcp_connector>
+    $<TARGET_OBJECTS:unixdomain_connector>
+    $<TARGET_OBJECTS:mp_unix_transport>
     $<TARGET_OBJECTS:time>
     $<TARGET_OBJECTS:trace>
+    $<TARGET_OBJECTS:mp_transports>
     $<TARGET_OBJECTS:utils>
     ${STATIC_CODEC_PLUGINS}
     ${STATIC_NETWORK_INSPECTOR_PLUGINS}

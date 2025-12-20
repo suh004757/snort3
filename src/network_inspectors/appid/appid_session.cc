@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -28,16 +28,18 @@
 #include <cstring>
 
 #include "flow/flow_stash.h"
-#include "log/messages.h"
+#include "flow/stream_flow.h"
 #include "main/snort_config.h"
 #include "managers/inspector_manager.h"
 #include "profiler/profiler.h"
 #include "protocols/packet.h"
 #include "protocols/tcp.h"
 #include "pub_sub/appid_events.h"
+#include "pub_sub/shadowtraffic_aggregator.h"
 #include "stream/stream.h"
 #include "target_based/snort_protocols.h"
 #include "time/packet_time.h"
+#include "trace/trace.h"
 
 #include "app_info_table.h"
 #include "appid_config.h"
@@ -116,19 +118,35 @@ AppIdSession* AppIdSession::allocate_session(const Packet* p, IpProtocol proto,
         port = (direction == APP_ID_FROM_INITIATOR) ? p->ptrs.sp : p->ptrs.dp;
 
     AppIdSession* asd = new AppIdSession(proto, ip, port, inspector, odp_context,
-        p->pkth->address_space_id);
+        p->pkth->address_space_id
+#ifndef DISABLE_TENANT_ID
+        ,p->pkth->tenant_id
+#endif
+        );
     is_session_monitored(asd->flags, p, inspector);
     asd->flow = p->flow;
     asd->stats.first_packet_second = p->pkth->ts.tv_sec;
     asd->snort_protocol_id = asd->config.snort_proto_ids[PROTO_INDEX_UNSYNCHRONIZED];
-    p->flow->set_flow_data(asd);
+
+    if (!p->flow)
+        APPID_LOG(CURRENT_PACKET, TRACE_ERROR_LEVEL,"flow is null, allocated appid session:%p\n", asd);
+    else
+        p->flow->set_flow_data(asd);
     return asd;
 }
 
 AppIdSession::AppIdSession(IpProtocol proto, const SfIp* ip, uint16_t port,
-    AppIdInspector& inspector, OdpContext& odp_ctxt, uint32_t asid)
+    AppIdInspector& inspector, OdpContext& odp_ctxt, uint32_t asid
+#ifndef DISABLE_TENANT_ID
+    ,uint32_t tenant_id
+#endif
+    )
     : FlowData(inspector_id, &inspector), config(inspector.get_ctxt().config),
-        initiator_port(port), asid(asid), protocol(proto),
+        initiator_port(port),
+#ifndef DISABLE_TENANT_ID
+        tenant_id(tenant_id),
+#endif
+        asid(asid), protocol(proto),
         api(*(new AppIdSessionApi(this, *ip))), odp_ctxt(odp_ctxt),
         odp_ctxt_version(odp_ctxt.get_version()),
         tp_appid_ctxt(pkt_thread_tp_appid_ctxt)
@@ -138,10 +156,23 @@ AppIdSession::AppIdSession(IpProtocol proto, const SfIp* ip, uint16_t port,
 
 AppIdSession::~AppIdSession()
 {
+     // Skip sessions using old odp context after reload detectors for appid cpu profiling
+    if ((pkt_thread_odp_ctxt->get_version() == api.asd->get_odp_ctxt_version()) and api.asd->get_odp_ctxt().is_appid_cpu_profiler_running())
+    {
+        api.asd->get_odp_ctxt().get_appid_cpu_profiler_mgr().check_appid_cpu_profiler_table_entry(api.asd, api.get_service_app_id(), api.get_client_app_id(), api.get_payload_app_id(), api.get_misc_app_id());
+    }
+
     if (!in_expected_cache)
     {
         if (config.log_stats)
-            AppIdStatistics::get_stats_manager()->update(*this);
+        {
+            AppIdStatistics::stats_manager_lock.lock();
+            if (AppIdStatistics::get_stats_manager() != nullptr)
+            {
+                AppIdStatistics::get_stats_manager()->update(*this);
+            }
+            AppIdStatistics::stats_manager_lock.unlock();
+        }
 
         // fail any service detection that is in process for this flow
         if (!get_session_flags(APPID_SESSION_SERVICE_DETECTED |
@@ -214,50 +245,46 @@ AppIdSession* AppIdSession::create_future_session(const Packet* ctrlPkt, const S
 
     if (type == PktType::NONE)
     {
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s Failed to create a related flow - invalid protocol %u\n",
-                appidDebug->get_debug_session(), (unsigned)proto);
+        APPID_LOG(ctrlPkt, TRACE_DEBUG_LEVEL, "Failed to create a related flow - invalid protocol %u\n",
+            (unsigned)proto);
         return nullptr;
     }
 
     char src_ip[INET6_ADDRSTRLEN];
     char dst_ip[INET6_ADDRSTRLEN];
 
-    AppIdInspector* inspector = (AppIdInspector*)ctrlPkt->flow->flow_data->get_handler();
-    if ((inspector == nullptr) or strcmp(inspector->get_name(), MOD_NAME))
-        inspector = (AppIdInspector*)InspectorManager::get_inspector(MOD_NAME, true);
+    AppIdInspector* inspector =
+        static_cast<AppIdInspector*>(
+            InspectorManager::get_inspector(MOD_NAME, MOD_USAGE, appid_inspector_api.type));
+    assert(inspector);
 
     // FIXIT-RC - port parameter passed in as 0 since we may not know client port, verify
 
     AppIdSession* asd = new AppIdSession(proto, cliIp, 0, *inspector, odp_ctxt,
-        ctrlPkt->pkth->address_space_id);
+        ctrlPkt->pkth->address_space_id
+#ifndef DISABLE_TENANT_ID
+        ,ctrlPkt->pkth->tenant_id
+#endif
+        );
     is_session_monitored(asd->flags, ctrlPkt, *inspector);
 
     if (Stream::set_snort_protocol_id_expected(ctrlPkt, type, proto, cliIp,
         cliPort, srvIp, srvPort, snort_protocol_id, asd, swap_app_direction, false,
         bidirectional, expect_persist))
     {
-        if (appidDebug->is_active())
-        {
-            sfip_ntop(cliIp, src_ip, sizeof(src_ip));
-            sfip_ntop(srvIp, dst_ip, sizeof(dst_ip));
-            LogMessage("AppIdDbg %s Failed to create a related flow for %s-%u -> %s-%u %u\n",
-                appidDebug->get_debug_session(), src_ip, (unsigned)cliPort, dst_ip,
-                (unsigned)srvPort, (unsigned)proto);
-        }
+        sfip_ntop(cliIp, src_ip, sizeof(src_ip));
+        sfip_ntop(srvIp, dst_ip, sizeof(dst_ip));
+        APPID_LOG(ctrlPkt, TRACE_DEBUG_LEVEL, "Failed to create a related flow for %s-%u -> %s-%u %u\n",
+            src_ip, (unsigned)cliPort, dst_ip, (unsigned)srvPort, (unsigned)proto);
         delete asd;
         asd = nullptr;
     }
     else
     {
-        if (appidDebug->is_active())
-        {
-            sfip_ntop(cliIp, src_ip, sizeof(src_ip));
-            sfip_ntop(srvIp, dst_ip, sizeof(dst_ip));
-            LogMessage("AppIdDbg %s Related flow created for %s-%u -> %s-%u %u\n",
-                appidDebug->get_debug_session(),
-                src_ip, (unsigned)cliPort, dst_ip, (unsigned)srvPort, (unsigned)proto);
-        }
+        sfip_ntop(cliIp, src_ip, sizeof(src_ip));
+        sfip_ntop(srvIp, dst_ip, sizeof(dst_ip));
+        	APPID_LOG(ctrlPkt, TRACE_DEBUG_LEVEL, "Related flow created for %s-%u -> %s-%u %u\n",
+            src_ip, (unsigned)cliPort, dst_ip, (unsigned)srvPort, (unsigned)proto);
         asd->in_expected_cache = true;
     }
 
@@ -324,7 +351,7 @@ void AppIdSession::reinit_session_data(AppidChangeBits& change_bits,
         APPID_SESSION_HTTP_SESSION | APPID_SESSION_APP_REINSPECT);
 }
 
-void AppIdSession::sync_with_snort_protocol_id(AppId newAppId, Packet* p)
+void AppIdSession::sync_with_snort_protocol_id(AppId newAppId, Packet* p, AppidChangeBits& change_bits)
 {
     if (newAppId  <= APP_ID_NONE or newAppId >= SF_APPID_MAX)
         return;
@@ -334,6 +361,8 @@ void AppIdSession::sync_with_snort_protocol_id(AppId newAppId, Packet* p)
     {
     case APP_ID_FTPS:
     case APP_ID_FTPSDATA:
+
+    case APP_ID_ARCSERVE:
 
     // These all are variants of HTTPS
     case APP_ID_DDM_SSL:
@@ -364,10 +393,15 @@ void AppIdSession::sync_with_snort_protocol_id(AppId newAppId, Packet* p)
     // A particular APP_ID_xxx may not be assigned a service_snort_key value
     // in the appMapping.data file entry; so ignore the snort_protocol_id ==
     // UNKNOWN_PROTOCOL_ID case.
-    if (tmp_snort_protocol_id != snort_protocol_id)
+    if (tmp_snort_protocol_id)
     {
-        snort_protocol_id = tmp_snort_protocol_id;
-        Stream::set_snort_protocol_id(p->flow, tmp_snort_protocol_id, true);
+        if (tmp_snort_protocol_id != snort_protocol_id)
+        {
+            if (tmp_snort_protocol_id != p->flow->ssn_state.snort_protocol_id)
+                change_bits.set(APPID_PROTOCOL_ID_BIT);
+            snort_protocol_id = tmp_snort_protocol_id;
+            Stream::set_snort_protocol_id(p->flow, tmp_snort_protocol_id, true);
+        }
     }
 }
 
@@ -393,10 +427,15 @@ void AppIdSession::check_ssl_detection_restart(AppidChangeBits& change_bits,
         encrypted.misc_id = pick_ss_misc_app_id();
         encrypted.referred_id = pick_ss_referred_payload_app_id();
 
+        if (odp_ctxt.is_appid_cpu_profiler_running())
+        {
+            odp_ctxt.get_appid_cpu_profiler_mgr().check_appid_cpu_profiler_table_entry(api.asd, encrypted.service_id, encrypted.client_id, encrypted.payload_id, encrypted.misc_id);
+            this->stats.processing_time = 0;
+            this->stats.cpu_profiler_pkt_count = 0;
+        }
+
         reinit_session_data(change_bits, curr_tp_appid_ctxt);
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s SSL decryption is available, restarting app detection\n",
-                appidDebug->get_debug_session());
+        APPID_LOG(CURRENT_PACKET, TRACE_DEBUG_LEVEL, "SSL decryption is available, restarting app detection\n");
 
         // APPID_SESSION_ENCRYPTED is set upon receiving a command which upgrades the session to
         // SSL. Next packet after the command will have encrypted traffic.  In the case of a
@@ -416,9 +455,14 @@ void AppIdSession::check_tunnel_detection_restart()
     if (!hsession or !hsession->get_tunnel())
         return;
 
-    if (appidDebug->is_active())
-        LogMessage("AppIdDbg %s Found HTTP Tunnel, restarting app Detection\n",
-            appidDebug->get_debug_session());
+    APPID_LOG(CURRENT_PACKET, TRACE_DEBUG_LEVEL, "Found HTTP Tunnel, restarting app Detection\n");
+
+    if (odp_ctxt.is_appid_cpu_profiler_running())
+    {
+        odp_ctxt.get_appid_cpu_profiler_mgr().check_appid_cpu_profiler_table_entry(api.asd, api.get_service_app_id(), api.get_client_app_id(), api.get_payload_app_id(), api.get_misc_app_id());
+        this->stats.processing_time = 0;
+        this->stats.cpu_profiler_pkt_count = 0;
+    }
 
     // service
     if (api.service.get_id() == api.service.get_port_service_id())
@@ -505,57 +549,120 @@ void AppIdSession::update_encrypted_app_id(AppId service_id)
     }
 }
 
-void AppIdSession::examine_ssl_metadata(AppidChangeBits& change_bits)
+void AppIdSession::examine_ssl_metadata(AppidChangeBits& change_bits, bool partial_inspect)
 {
+    assert(tsession);
     AppId client_id = 0;
     AppId payload_id = 0;
-    const char* tls_str = tsession->get_tls_host();
+    const char* tls_str = nullptr;
 
-    if (scan_flags & SCAN_CERTVIZ_ENABLED_FLAG)
+    if (!partial_inspect and !tsession->get_tls_handshake_done())
+    {
         return;
+    }
 
-    if ((scan_flags & SCAN_SSL_HOST_FLAG) and tls_str)
+    if (tsession->is_tls_data_finished())
+    {
+        if (tsession->is_tls_host_published() == false)
+        {
+            change_bits.set(APPID_TLSHOST_BIT);
+        }
+        return;
+    }
+
+
+    bool match_found = false;
+
+    if ((scan_flags & SCAN_SSL_HOST_FLAG) and !(scan_flags & SCAN_SPOOFED_SNI_FLAG) and (tls_str = tsession->get_tls_sni()))
     {
         size_t size = strlen(tls_str);
-        if (odp_ctxt.get_ssl_matchers().scan_hostname((const uint8_t*)tls_str, size,
+        if (odp_ctxt.get_host_matchers().scan_hostname((const uint8_t*)tls_str, size,
             client_id, payload_id))
         {
             if (api.client.get_id() == APP_ID_NONE or api.client.get_id() == APP_ID_SSL_CLIENT)
                 set_client_appid_data(client_id, change_bits);
             set_payload_appid_data(payload_id);
+            match_found = true;
+            if (api.get_tls_host() and (strcmp(api.get_tls_host(), tls_str) != 0))
+                tsession->set_tls_host_published(false);
+            tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_SNI);
         }
         scan_flags &= ~SCAN_SSL_HOST_FLAG;
     }
-    if ((scan_flags & SCAN_SSL_CERTIFICATE_FLAG) and (tls_str = tsession->get_tls_cname()))
+    if (!match_found and (scan_flags & SCAN_SSL_CERTIFICATE_FLAG) and (tls_str = tsession->get_tls_cname()))
     {
         size_t size = strlen(tls_str);
-        if (odp_ctxt.get_ssl_matchers().scan_cname((const uint8_t*)tls_str, size,
+        if (odp_ctxt.get_host_matchers().scan_cname((const uint8_t*)tls_str, size,
             client_id, payload_id))
         {
             if (api.client.get_id() == APP_ID_NONE or api.client.get_id() == APP_ID_SSL_CLIENT)
                 set_client_appid_data(client_id, change_bits);
             set_payload_appid_data(payload_id);
+            match_found = true;
+            if (api.get_tls_host() and (strcmp(api.get_tls_host(), tls_str) != 0))
+                tsession->set_tls_host_published(false);
+            tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_CNAME);
+        }
+        else if (odp_ctxt.get_host_matchers().scan_hostname((const uint8_t*)tls_str, size,
+            client_id, payload_id))
+        {
+            if (api.client.get_id() == APP_ID_NONE or api.client.get_id() == APP_ID_SSL_CLIENT)
+                set_client_appid_data(client_id, change_bits);
+            set_payload_appid_data(payload_id);
+            match_found = true;
+            if (api.get_tls_host() and (strcmp(api.get_tls_host(), tls_str) != 0))
+                tsession->set_tls_host_published(false);
+            tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_CNAME);
         }
         scan_flags &= ~SCAN_SSL_CERTIFICATE_FLAG;
     }
-    if ((tls_str = tsession->get_tls_org_unit()))
+
+    if (!match_found and (scan_flags & SCAN_SSL_ORG_UNIT_FLAG) and (tls_str = tsession->get_tls_org_unit()) )
     {
         size_t size = strlen(tls_str);
-        if (odp_ctxt.get_ssl_matchers().scan_cname((const uint8_t*)tls_str, size,
+        if (odp_ctxt.get_host_matchers().scan_cname((const uint8_t*)tls_str, size,
             client_id, payload_id))
         {
-            set_client_appid_data(client_id, change_bits);
+            if (api.client.get_id() == APP_ID_NONE or api.client.get_id() == APP_ID_SSL_CLIENT)
+                set_client_appid_data(client_id, change_bits);
             set_payload_appid_data(payload_id);
+            match_found = true;
+            if (api.get_tls_host() and (strcmp(api.get_tls_host(), tls_str) != 0))
+                tsession->set_tls_host_published(false);
+            tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_ORG_UNIT);
         }
-        tsession->set_tls_org_unit(nullptr, 0);
     }
-    if (tsession->get_tls_handshake_done() and
-        api.payload.get_id() == APP_ID_NONE)
+    if (!match_found and (scan_flags & SCAN_SSL_ALT_NAME) and (tls_str = tsession->get_tls_first_alt_name()))
     {
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s End of SSL/TLS handshake detected with no payloadAppId, "
-                "so setting to unknown\n", appidDebug->get_debug_session());
-        api.payload.set_id(APP_ID_UNKNOWN);
+        size_t size = strlen(tls_str);
+        if (odp_ctxt.get_host_matchers().scan_hostname((const uint8_t*)tls_str, size,
+            client_id, payload_id))
+        {
+            if (api.client.get_id() == APP_ID_NONE or api.client.get_id() == APP_ID_SSL_CLIENT)
+                set_client_appid_data(client_id, change_bits);
+            set_payload_appid_data(payload_id);
+            if (api.get_tls_host() and (strcmp(api.get_tls_host(), tls_str) != 0))
+                tsession->set_tls_host_published(false);
+            tsession->set_matched_tls_type(MatchedTlsType::MATCHED_TLS_FIRST_SAN);
+        }
+        scan_flags &= ~SCAN_SSL_HOST_FLAG;
+    }
+
+    if (!tsession->is_tls_host_published())
+    {
+        if (tsession->get_tls_host())
+        {
+            api.set_tls_host(tsession->get_tls_host());
+            api.set_tls_sni(tsession->get_tls_sni());
+            change_bits.set(APPID_TLSHOST_BIT);
+        }
+    }
+    else if (tsession->is_tls_host_mismatched() and
+            (api.get_tls_host() and (strcmp(api.get_tls_host(), tsession->get_tls_host()) != 0)))
+    {
+        api.set_tls_host(tsession->get_tls_host());
+        api.set_tls_sni(tsession->get_tls_sni());
+        change_bits.set(APPID_TLSHOST_BIT);
     }
 }
 
@@ -691,41 +798,44 @@ void AppIdSession::delete_session_data()
     delete tsession;
 }
 
-int AppIdSession::add_flow_data(void* data, unsigned id, AppIdFreeFCN fcn)
+int AppIdSession::add_flow_data(AppIdFlowData* data, unsigned id)
 {
-    AppIdFlowDataIter it = flow_data.find(id);
+    auto it = flow_data.find(id);
     if (it != flow_data.end())
         return -1;
 
-    AppIdFlowData* fd = new AppIdFlowData(data, id, fcn);
-    flow_data[id] = fd;
+    flow_data[id] = data;
     return 0;
 }
 
-void* AppIdSession::get_flow_data(unsigned id) const
+AppIdFlowData* AppIdSession::get_flow_data(unsigned id) const
 {
-    AppIdFlowDataIter it = flow_data.find(id);
+    auto it = flow_data.find(id);
     if (it != flow_data.end())
-        return it->second->fd_data;
+    {
+        assert(id == it->first);
+        return it->second;
+    }
     else
         return nullptr;
 }
 
 void AppIdSession::free_flow_data()
 {
-    for (AppIdFlowDataIter it = flow_data.cbegin();
-         it != flow_data.cend();
-         ++it)
-        delete it->second;
-
+    std::for_each(std::cbegin(flow_data), std::cend(flow_data),
+        [](const std::pair<unsigned, AppIdFlowData*>& p)
+        {
+            delete p.second;
+        });
     flow_data.clear();
 }
 
 void AppIdSession::free_flow_data_by_id(unsigned id)
 {
-    AppIdFlowDataIter it = flow_data.find(id);
+    auto it = flow_data.find(id);
     if (it != flow_data.end())
     {
+        assert(id == it->first);
         delete it->second;
         flow_data.erase(it);
     }
@@ -733,14 +843,16 @@ void AppIdSession::free_flow_data_by_id(unsigned id)
 
 void AppIdSession::free_flow_data_by_mask(unsigned mask)
 {
-    for (AppIdFlowDataIter it = flow_data.cbegin(); it != flow_data.cend();)
-        if (!mask or (it->second->fd_id & mask))
+    for (auto it = flow_data.cbegin(); it != flow_data.cend();)
+    {
+        if (!mask or (it->first & mask))
         {
             delete it->second;
             it = flow_data.erase(it);
         }
         else
             ++it;
+    }
 }
 
 int AppIdSession::add_flow_data_id(uint16_t port, ServiceDetector* service)
@@ -788,13 +900,13 @@ AppId AppIdSession::pick_service_app_id() const
         {
             if ((rval = api.service.get_id()) > APP_ID_NONE)
                 return rval;
-            else if (odp_ctxt.first_pkt_service_id > APP_ID_NONE)
-                return odp_ctxt.first_pkt_service_id;
+            else if (first_pkt_service_id > APP_ID_NONE)
+                return first_pkt_service_id;
             else
                 rval = APP_ID_UNKNOWN;
         }
-        else if (odp_ctxt.first_pkt_service_id > APP_ID_NONE)
-            return odp_ctxt.first_pkt_service_id;
+        else if (first_pkt_service_id > APP_ID_NONE)
+            return first_pkt_service_id;
     }
     else
     {
@@ -804,8 +916,8 @@ AppId AppIdSession::pick_service_app_id() const
 
             if (api.service.get_id() > APP_ID_NONE and !deferred)
                 return api.service.get_id();
-            if (odp_ctxt.first_pkt_service_id > APP_ID_NONE)
-                return odp_ctxt.first_pkt_service_id;
+            if (first_pkt_service_id > APP_ID_NONE)
+                return first_pkt_service_id;
 
             if (is_tp_appid_available())
             {
@@ -821,9 +933,9 @@ AppId AppIdSession::pick_service_app_id() const
         }
         else if (tp_app_id > APP_ID_NONE)
             return tp_app_id;
-        else if (odp_ctxt.first_pkt_service_id > APP_ID_NONE)
-            return odp_ctxt.first_pkt_service_id;
-    }   
+        else if (first_pkt_service_id > APP_ID_NONE)
+            return first_pkt_service_id;
+    }
 
     if (client_inferred_service_id > APP_ID_NONE)
         return client_inferred_service_id;
@@ -858,11 +970,17 @@ AppId AppIdSession::pick_ss_misc_app_id() const
 
 AppId AppIdSession::pick_ss_client_app_id() const
 {
-    if (api.service.get_id() == APP_ID_HTTP2 or
-        (api.service.get_id() == APP_ID_HTTP3 and !api.hsessions.empty()))
+    bool prefer_eve_client = use_eve_client_app_id();
+    if (api.service.get_id() == APP_ID_HTTP2 and !prefer_eve_client)
+    {
+        api.client.set_eve_client_app_detect_type(CLIENT_APP_DETECT_APPID);
+        return APP_ID_NONE;
+    }
+
+    if (api.service.get_id() == APP_ID_HTTP3 and !api.hsessions.empty())
         return APP_ID_NONE;
 
-    if (use_eve_client_app_id())
+    if (prefer_eve_client)
     {
         api.client.set_eve_client_app_detect_type(CLIENT_APP_DETECT_TLS_FP);
         return api.client.get_eve_client_app_id();
@@ -883,10 +1001,10 @@ AppId AppIdSession::pick_ss_client_app_id() const
         return api.client.get_id();
     }
 
-    if (odp_ctxt.first_pkt_client_id > APP_ID_NONE)
+    if (first_pkt_client_id > APP_ID_NONE)
     {
         api.client.set_eve_client_app_detect_type(CLIENT_APP_DETECT_APPID);
-        return odp_ctxt.first_pkt_client_id;
+        return first_pkt_client_id;
     }
 
     api.client.set_eve_client_app_detect_type(CLIENT_APP_DETECT_APPID);
@@ -895,10 +1013,10 @@ AppId AppIdSession::pick_ss_client_app_id() const
 
 AppId AppIdSession::check_first_pkt_tp_payload_app_id() const
 {
-    if (get_session_flags(APPID_SESSION_FIRST_PKT_CACHE_MATCHED) and 
-        (api.payload.get_id() <= APP_ID_NONE))    
+    if (get_session_flags(APPID_SESSION_FIRST_PKT_CACHE_MATCHED) and
+        (api.payload.get_id() <= APP_ID_NONE))
     {
-        if ((odp_ctxt.first_pkt_payload_id > APP_ID_NONE) and (tp_payload_app_id > APP_ID_NONE))
+        if ((first_pkt_payload_id > APP_ID_NONE) and (tp_payload_app_id > APP_ID_NONE))
         {
             return tp_payload_app_id;
         }
@@ -929,8 +1047,8 @@ AppId AppIdSession::pick_ss_payload_app_id(AppId service_id) const
                 return api.payload.get_id();
             else if (tp_payload_app_id > APP_ID_NONE)
                 return tp_payload_app_id;
-            else if (odp_ctxt.first_pkt_payload_id > APP_ID_NONE)
-                return odp_ctxt.first_pkt_payload_id;
+            else if (first_pkt_payload_id > APP_ID_NONE)
+                return first_pkt_payload_id;
         }
         else
             return tmp_id;
@@ -939,7 +1057,7 @@ AppId AppIdSession::pick_ss_payload_app_id(AppId service_id) const
     AppId first_pkt_payload_appid = check_first_pkt_tp_payload_app_id();
     if (first_pkt_payload_appid > APP_ID_NONE)
         return first_pkt_payload_appid;
-    
+
     if (api.payload.get_id() > APP_ID_NONE)
         return api.payload.get_id();
 
@@ -949,8 +1067,8 @@ AppId AppIdSession::pick_ss_payload_app_id(AppId service_id) const
     if (encrypted.payload_id > APP_ID_NONE)
         return encrypted.payload_id;
 
-    if (odp_ctxt.first_pkt_payload_id > APP_ID_NONE)
-        return odp_ctxt.first_pkt_payload_id;
+    if (first_pkt_payload_id > APP_ID_NONE)
+        return first_pkt_payload_id;
 
     // APP_ID_UNKNOWN is valid only for HTTP type services
     if (tmp_id == APP_ID_UNKNOWN)
@@ -1048,16 +1166,17 @@ void AppIdSession::clear_http_data()
 AppIdHttpSession* AppIdSession::get_http_session(uint32_t stream_index) const
 {
     if (stream_index < api.hsessions.size())
-        return api.hsessions[stream_index];
+        return api.hsessions[stream_index].get();
     else
         return nullptr;
 }
 
 AppIdHttpSession* AppIdSession::create_http_session(int64_t stream_id)
 {
-    AppIdHttpSession* hsession = new AppIdHttpSession(*this, stream_id);
-    api.hsessions.push_back(hsession);
-    return hsession;
+    auto hsession = std::make_unique<AppIdHttpSession>(*this, stream_id);
+    auto tmp_hsession = hsession.get();
+    api.hsessions.push_back(std::move(hsession));
+    return tmp_hsession;
 }
 
 AppIdHttpSession* AppIdSession::get_matching_http_session(int64_t stream_id) const
@@ -1065,7 +1184,7 @@ AppIdHttpSession* AppIdSession::get_matching_http_session(int64_t stream_id) con
     for (uint32_t stream_index=0; stream_index < api.hsessions.size(); stream_index++)
     {
         if(stream_id == api.hsessions[stream_index]->get_httpx_stream_id())
-            return api.hsessions[stream_index];
+            return api.hsessions[stream_index].get();
     }
     return nullptr;
 }
@@ -1077,20 +1196,50 @@ void AppIdSession::delete_all_http_sessions()
 
 AppIdDnsSession* AppIdSession::create_dns_session()
 {
-    if (api.dsession)
-        delete api.dsession;
-    api.dsession = new AppIdDnsSession();
-    return api.dsession;
+    if (flow->stream_intf)
+    {
+        int64_t stream_id;
+        flow->stream_intf->get_stream_id(flow, stream_id);
+        api.dsessions.emplace(stream_id, new AppIdDnsSession());
+        return api.dsessions[stream_id];
+    }
+    else
+    {
+        if (api.dsession)
+            delete api.dsession;
+        api.dsession = new AppIdDnsSession();
+        return api.dsession;
+    }
 }
 
 AppIdDnsSession* AppIdSession::get_dns_session() const
 {
-    return api.dsession;
+    if (flow->stream_intf)
+    {
+        int64_t stream_id;
+        flow->stream_intf->get_stream_id(flow, stream_id);
+        if (stream_id == 0xFFFFFFFF) // no stream id is processing now, pick the last processed
+        {
+            if (!api.dsessions.empty())
+                return std::prev(api.dsessions.end())->second;
+            else
+                return nullptr;
+        }
+        auto it = api.dsessions.find(stream_id);
+        if (it != api.dsessions.end())
+            return it->second;
+
+        return nullptr;
+    }
+    else if (!api.dsessions.empty()) // flow data of inspector who handles stream_intf got deleted, take the last one
+        return std::prev(api.dsessions.end())->second;
+    else
+        return api.dsession;
 }
 
 bool AppIdSession::is_tp_appid_done() const
 {
-    if (get_session_flags(APPID_SESSION_FUTURE_FLOW) or !tp_appid_ctxt)
+    if (get_session_flags(APPID_SESSION_FUTURE_FLOW | APPID_SESSION_NO_TPI) or !tp_appid_ctxt)
         return true;
 
     if (!tpsession)
@@ -1168,13 +1317,67 @@ void AppIdSession::set_tp_payload_app_id(const Packet& p, AppidSessionDirection 
     }
 }
 
+void AppIdSession::publish_shadow_traffic_event(const uint32_t& shadow_traffic_bits, snort::Flow* flow)
+{
+    if (shadow_traffic_bits == appid_previous_shadow_traffic_bits)
+        return;
+
+    const char* app_name;
+    unsigned shadow_traffic_pub_id = 0;
+    std::string str_print;
+    Packet* curr_packet = nullptr;
+
+    if (shadow_traffic_bits & ShadowTraffic_Type_Domain_Fronting)
+    {
+        AppId payload_id = api.asd->get_api().get_payload_app_id();
+        set_shadow_traffic_publishing_appid(payload_id);
+    }
+
+    AppId publishing_appid = get_shadow_traffic_publishing_appid();
+    app_name = api.asd->get_odp_ctxt().get_app_info_mgr().get_app_name(publishing_appid);
+
+    if ((appidDebug and appidDebug->is_active()) || (appid_trace_enabled))
+    {
+        curr_packet = SAFE_CURRENT_PACKET;
+    }
+
+    if (app_name == nullptr)
+    {
+        if ((shadow_traffic_bits & ShadowTraffic_Type_Domain_Fronting) &&
+            !(shadow_traffic_bits & ~ShadowTraffic_Type_Domain_Fronting))
+        {
+            app_name = "unknown";
+        }
+        else
+        {
+            APPID_LOG(curr_packet, TRACE_DEBUG_LEVEL, "Appname is invalid, not publishing shadow traffic event without appname\n");
+            return;
+        }
+    }
+
+    shadow_traffic_pub_id = DataBus::get_id(shadowtraffic_pub_key);
+
+    ShadowTrafficEvent shadow_event(shadow_traffic_bits, "", "", app_name);
+    DataBus::publish(shadow_traffic_pub_id, ShadowTrafficEventIds::SHADOWTRAFFIC_FLOW_DETECTED, shadow_event, flow);
+
+    if (appidDebug and appidDebug->is_active())
+        change_shadow_traffic_bits_to_string(shadow_traffic_bits, str_print);
+
+    APPID_LOG(curr_packet, TRACE_DEBUG_LEVEL,
+        "AppID: ShadowTraffic Published event for: %s, application_name: %s(%d)\n",
+        str_print.c_str(), app_name, publishing_appid);
+
+    set_previous_shadow_traffic_bits(shadow_traffic_bits);
+    reset_shadow_traffic_bits();
+}
+
 void AppIdSession::publish_appid_event(AppidChangeBits& change_bits, const Packet& p,
     bool is_httpx, uint32_t httpx_stream_index)
 {
     if (!api.flags.stored_in_stash)
     {
-        assert(p.flow and p.flow->stash);
-        p.flow->stash->store(STASH_APPID_DATA, &api, false);
+        assert(p.flow);
+        p.flow->set_attr(STASH_APPID_DATA, &api);
         api.flags.stored_in_stash = true;
     }
 
@@ -1207,21 +1410,97 @@ void AppIdSession::publish_appid_event(AppidChangeBits& change_bits, const Packe
         api.flags.finished = true;
     }
 
-    if (change_bits.none())
+    // Publish an event, if this is the first packet after appid processing
+    if (get_session_flags(APPID_SESSION_DO_NOT_DECRYPT))
+        clear_session_flags(APPID_SESSION_DO_NOT_DECRYPT);
+    else if (change_bits.none())
         return;
+
+    if (tsession and change_bits.test(APPID_TLSHOST_BIT))
+    {
+        tsession->set_tls_host_published(true);
+    }
 
     AppidEvent app_event(change_bits, is_httpx, httpx_stream_index, api, p);
     DataBus::publish(AppIdInspector::get_pub_id(), AppIdEventIds::ANY_CHANGE, app_event, p.flow);
-    if (appidDebug->is_active())
-    {
-        std::string str;
-        change_bits_to_string(change_bits, str);
-        if (is_httpx)
-            LogMessage("AppIdDbg %s Published event for changes: %s for HTTPX stream index %u\n",
-                appidDebug->get_debug_session(), str.c_str(), httpx_stream_index);
-        else
-            LogMessage("AppIdDbg %s Published event for changes: %s\n",
-                appidDebug->get_debug_session(), str.c_str());
+    std::string str;
+    change_bits_to_string(change_bits, str);
+    if (is_httpx)
+        APPID_LOG(&p, TRACE_DEBUG_LEVEL, "Published event for changes: %s for HTTPX stream index %u\n",
+            str.c_str(), httpx_stream_index);
+    else
+        APPID_LOG(&p, TRACE_DEBUG_LEVEL, "Published event for changes: %s\n",  str.c_str());
+}
+
+void AppIdSession::check_shadow_traffic_bits(AppId id, uint32_t& shadow_bits, AppId& publishing_appid, bool& is_publishing_set)
+{
+   if (id > APP_ID_NONE)
+   {
+        uint32_t attributeBits = api.asd->get_odp_ctxt().get_app_info_mgr().getAttributeBits(id);
+        if (attributeBits & ATTR_APPENCRYPTEDDNS)
+        {
+            shadow_bits |= ShadowTraffic_Type_Encrypted_DNS;
+            if (!is_publishing_set)
+            {
+                publishing_appid = id;
+                is_publishing_set = true;
+            }
+        }
+	    if (attributeBits & ATTR_APPEVASIVEVPN)
+        {
+            shadow_bits |= ShadowTraffic_Type_Evasive_VPN;
+            if (!is_publishing_set)
+            {
+                publishing_appid = id;
+                is_publishing_set = true;
+            }
+        }
+        if (attributeBits & ATTR_APPMULTIHOPPROXY)
+        {
+            shadow_bits |= ShadowTraffic_Type_Multihop_Proxy;
+            if (!is_publishing_set)
+            {
+                publishing_appid = id;
+                is_publishing_set = true;
+            }
+        }
     }
 }
 
+void AppIdSession::process_shadow_traffic_appids()
+{
+    uint32_t shadow_bits = 0;
+    AppId publishing_appid = APP_ID_NONE;
+    bool is_publishing_set = false;
+    AppId service_id = api.get_service_app_id();
+    AppId payload_id = api.get_payload_app_id();
+    AppId client_id = api.get_client_app_id();
+    AppId misc_id = api.get_misc_app_id();
+
+    if (service_id > 0)
+        check_shadow_traffic_bits(service_id, shadow_bits, publishing_appid, is_publishing_set);
+    if (payload_id > 0)
+        check_shadow_traffic_bits(payload_id, shadow_bits, publishing_appid, is_publishing_set);
+    if (client_id > 0)
+        check_shadow_traffic_bits(client_id, shadow_bits, publishing_appid, is_publishing_set);
+    if (misc_id > 0)
+        check_shadow_traffic_bits(misc_id, shadow_bits, publishing_appid, is_publishing_set);
+
+    if (shadow_bits != 0)
+    {
+        set_shadow_traffic_bits(shadow_bits);
+        set_shadow_traffic_publishing_appid(publishing_appid);
+    }
+}
+
+void AppIdSession::check_domain_fronting_status(const std::string& host)
+{
+    TLSDomainFrontCheckEvent domain_front_event(api.asd->get_cert_key(), host);
+    DataBus::publish(AppIdInspector::get_pub_id(), AppIdEventIds::DOMAIN_FRONTING, domain_front_event);
+    if (DomainFrontingStatus::MISMATCH == domain_front_event.get_cert_lookup_verdict())
+    {
+        uint32_t shadow_bits = get_shadow_traffic_bits();
+        shadow_bits |= ShadowTraffic_Type_Domain_Fronting;
+        set_shadow_traffic_bits(shadow_bits);
+    }
+}

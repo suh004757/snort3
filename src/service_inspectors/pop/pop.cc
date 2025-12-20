@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -23,6 +23,7 @@
 #endif
 
 #include "pop.h"
+#include <random>
 
 #include "detection/detection_engine.h"
 #include "js_norm/js_pdf_norm.h"
@@ -39,6 +40,13 @@
 #include "pop_paf.h"
 
 using namespace snort;
+
+// Indices in the buffer array exposed by InspectApi
+// Must remain synchronized with pop_bufs
+enum PopBufId
+{
+    POP_FILE_DATA_ID = 1, POP_VBA_DATA_ID, POP_JS_DATA_ID
+};
 
 THREAD_LOCAL ProfileStats popPerfStats;
 THREAD_LOCAL PopStats popstats;
@@ -105,7 +113,6 @@ const PegInfo pop_peg_names[] =
 
 PopFlowData::PopFlowData() : FlowData(inspector_id)
 {
-    memset(&session, 0, sizeof(session));
     popstats.concurrent_sessions++;
     if(popstats.max_concurrent_sessions < popstats.concurrent_sessions)
         popstats.max_concurrent_sessions = popstats.concurrent_sessions;
@@ -130,35 +137,48 @@ static POPData* get_session_data(Flow* flow)
 
 static inline PDFJSNorm* acquire_js_ctx(POPData& pop_ssn, const void* data, size_t len)
 {
-    if (pop_ssn.jsn)
+    auto reload_id = SnortConfig::get_conf()->get_reload_id();
+
+    if (pop_ssn.jsn and pop_ssn.jsn->get_generation_id() == reload_id)
         return pop_ssn.jsn;
+
+    delete pop_ssn.jsn;
+    pop_ssn.jsn = nullptr;
 
     JSNormConfig* cfg = get_inspection_policy()->jsn_config;
     if (cfg and PDFJSNorm::is_pdf(data, len))
     {
-        pop_ssn.jsn = new PDFJSNorm(cfg);
+        pop_ssn.jsn = new PDFJSNorm(cfg, reload_id);
         ++popstats.js_pdf_scripts;
     }
 
     return pop_ssn.jsn;
 }
 
+static uint64_t get_pop_base_file_id()
+{
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<> distrib(POP_MIN_BASE_FILE_ID, POP_MAX_BASE_FILE_ID);
+    uint64_t randomId = distrib(gen);
+    return randomId;
+}
+
 static POPData* SetNewPOPData(POP_PROTO_CONF* config, Packet* p)
 {
     POPData* pop_ssn;
     PopFlowData* fd = new PopFlowData;
+    uint64_t base_file_id = get_pop_base_file_id();
 
     p->flow->set_flow_data(fd);
     pop_ssn = &fd->session;
 
     popstats.sessions++;
-    pop_ssn->mime_ssn = new PopMime(p, &(config->decode_conf), &(config->log_config));
+    pop_ssn->mime_ssn = new PopMime(p, &(config->decode_conf), &(config->log_config), base_file_id);
     pop_ssn->mime_ssn->set_mime_stats(&(popstats.mime_stats));
 
-    if (p->packet_flags & SSNFLAG_MIDSTREAM)
-    {
+    if (Stream::is_midstream(p->flow))
         pop_ssn->state = STATE_UNKNOWN;
-    }
 
     return pop_ssn;
 }
@@ -694,8 +714,7 @@ public:
     { return true; }
 
     bool get_buf(InspectionBuffer::Type, Packet*, InspectionBuffer&) override;
-    bool get_fp_buf(snort::InspectionBuffer::Type ibt, snort::Packet* p,
-        snort::InspectionBuffer& b) override;
+    bool get_buf(unsigned id, snort::Packet* p, snort::InspectionBuffer& b) override;
 
 private:
     POP_PROTO_CONF* config;
@@ -712,9 +731,9 @@ Pop::~Pop()
         delete config;
 }
 
-bool Pop::configure(SnortConfig* )
+bool Pop::configure(SnortConfig* sc)
 {
-    config->decode_conf.sync_all_depths();
+    config->decode_conf.sync_all_depths(sc);
 
     if (config->decode_conf.get_file_depth() > -1)
         config->log_config.log_filename = true;
@@ -731,7 +750,7 @@ void Pop::show(const SnortConfig*) const
 
 void Pop::eval(Packet* p)
 {
-    Profile profile(popPerfStats);
+    Profile profile(popPerfStats);  // cppcheck-suppress unreadVariable
 
     // precondition - what we registered for
     assert(p->has_tcp_data());
@@ -786,9 +805,19 @@ bool Pop::get_buf(InspectionBuffer::Type ibt, Packet* p, InspectionBuffer& b)
     return dst && dst_len;
 }
 
-bool Pop::get_fp_buf(InspectionBuffer::Type ibt, Packet* p, InspectionBuffer& b)
+bool Pop::get_buf(unsigned id, snort::Packet* p, snort::InspectionBuffer& b)
 {
-    return get_buf(ibt, p, b);
+    switch (id)
+    {
+    case POP_FILE_DATA_ID:
+        return false;
+    case POP_VBA_DATA_ID:
+        return get_buf(InspectionBuffer::IBT_VBA, p, b);
+    case POP_JS_DATA_ID:
+        return get_buf(InspectionBuffer::IBT_JS_DATA, p, b);
+    default:
+        return false;
+    }
 }
 
 //-------------------------------------------------------------------------

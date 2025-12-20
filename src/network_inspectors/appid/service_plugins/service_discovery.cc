@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -81,6 +81,7 @@
 using namespace snort;
 
 static ServiceDetector* ftp_service;
+static THREAD_LOCAL ServiceDetector* pkt_thread_ftp_service;
 
 void ServiceDiscovery::initialize(AppIdInspector& inspector)
 {
@@ -125,12 +126,12 @@ void ServiceDiscovery::initialize(AppIdInspector& inspector)
     new RegTestServiceDetector2(this);
 #endif
 
-    for ( auto kv : tcp_detectors )
+    for ( auto& kv : tcp_detectors )
     {
         kv.second->initialize(inspector);
         service_detector_list.emplace_back(kv.second);
     }
-    for ( auto kv : udp_detectors )
+    for ( auto& kv : udp_detectors )
     {
         kv.second->initialize(inspector);
         service_detector_list.emplace_back(kv.second);
@@ -139,10 +140,10 @@ void ServiceDiscovery::initialize(AppIdInspector& inspector)
 
 void ServiceDiscovery::reload()
 {
-    for ( auto kv : tcp_detectors )
-        kv.second->reload();
-    for ( auto kv : udp_detectors )
-        kv.second->reload();
+    for ( auto& kv : tcp_detectors )
+        kv.second->do_custom_reload();
+    for ( auto& kv : udp_detectors )
+        kv.second->do_custom_reload();
 }
 
 void ServiceDiscovery::finalize_service_patterns()
@@ -155,6 +156,20 @@ void ServiceDiscovery::reload_service_patterns()
 {
     tcp_patterns.reload();
     udp_patterns.reload();
+}
+
+unsigned ServiceDiscovery::get_pattern_count()
+{
+    return tcp_pattern_count + udp_pattern_count;
+}
+
+ServiceDetector* ServiceDiscovery::get_service_detector(const std::string& name) const
+{
+    auto det = tcp_detectors.find(name);
+    if (det != tcp_detectors.end())
+        return (ServiceDetector*) det->second;
+
+    return nullptr;
 }
 
 int ServiceDiscovery::add_service_port(AppIdDetector* detector, const ServiceDetectorPort& pp)
@@ -177,7 +192,7 @@ int ServiceDiscovery::add_service_port(AppIdDetector* detector, const ServiceDet
     }
     else
     {
-        ErrorMessage("Invalid protocol (%u) specified for service %s.\n",
+        APPID_LOG(nullptr, TRACE_ERROR_LEVEL, "Invalid protocol (%u) specified for service %s.\n",
             (unsigned)pp.proto, service->get_name().c_str());
         return 0;
     }
@@ -420,10 +435,22 @@ int ServiceDiscovery::identify_service(AppIdSession& asd, Packet* p,
         sds->set_reset_time(0);
         ServiceState sds_state = sds->get_state();
 
+        if ( ((sds_state == ServiceState::FAILED) or (sds_state == ServiceState::SEARCHING_BRUTE_FORCE)) )
+        {
+            if ( asd.get_session_flags(APPID_SESSION_WAIT_FOR_EXTERNAL) )
+            {
+                if ( appidDebug->is_active() )
+                    LogMessage("AppIdDbg %s No service match, waiting for external detection\n", appidDebug->get_debug_session());
+                return APPID_INPROCESS;
+            }
+
+            if ( sds->check_and_expire_failed_state() )
+                sds_state = sds->get_state();
+        }
+
         if ( sds_state == ServiceState::FAILED )
         {
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s No service match, failed state\n", appidDebug->get_debug_session());
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "No service match, failed state\n");
             fail_service(asd, p, dir, nullptr, sds);
             return APPID_NOMATCH;
         }
@@ -457,10 +484,9 @@ int ServiceDiscovery::identify_service(AppIdSession& asd, Packet* p,
         else if (ret == APPID_NOT_COMPATIBLE)
             got_incompatible_service = true;
         asd.service_search_state = SESSION_SERVICE_SEARCH_STATE::PENDING;
-        if (appidDebug->is_active())
-            LogMessage("AppIdDbg %s %s service detector returned %s (%d)\n",
-                appidDebug->get_debug_session(), asd.service_detector->get_log_name().c_str(),
-                asd.service_detector->get_code_string((APPID_STATUS_CODE)ret), ret);
+        APPID_LOG(p, TRACE_DEBUG_LEVEL, "%s service detector returned %s (%d)\n",
+            asd.service_detector->get_log_name().c_str(),
+            asd.service_detector->get_code_string((APPID_STATUS_CODE)ret), ret);
     }
     /* Try to find detectors based on ports and patterns. */
     else if (!got_brute_force)
@@ -482,10 +508,8 @@ int ServiceDiscovery::identify_service(AppIdSession& asd, Packet* p,
             int result;
 
             result = service->validate(args);
-            if ( appidDebug->is_active() )
-                LogMessage("AppIdDbg %s %s service candidate returned %s (%d)\n",
-                    appidDebug->get_debug_session(), service->get_log_name().c_str(),
-                    service->get_code_string((APPID_STATUS_CODE)result), result);
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "%s service candidate returned %s (%d)\n",
+                service->get_log_name().c_str(), service->get_code_string((APPID_STATUS_CODE)result), result);
 
             if ( result == APPID_SUCCESS )
             {
@@ -514,12 +538,21 @@ int ServiceDiscovery::identify_service(AppIdSession& asd, Packet* p,
             // below needs to be removed.
             if (asd.has_no_service_inspector() or (proto == IpProtocol::UDP))
                 got_fail_service = true;
-            else if (appidDebug->is_active() and !asd.service_detector and !asd.has_no_service_candidate())
-                LogMessage("AppIdDbg %s No service candidate, wait for snort service inspection\n",
-                    appidDebug->get_debug_session());
+            else if (!asd.service_detector and !asd.has_no_service_candidate())
+                APPID_LOG(p, TRACE_DEBUG_LEVEL, "No service candidate, wait for snort service inspection\n");
 
             asd.set_no_service_candidate();
         }
+    }
+
+    /*Move brute force iterator if provided detector failed*/
+    if ( ret > APPID_INPROCESS )
+    {
+        if ( !sds )
+            sds = AppIdServiceState::add(ip, proto, port, group, asd.asid, asd.is_decrypted(), true);
+
+        if ( sds->get_state() == ServiceState::SEARCHING_BRUTE_FORCE )
+            sds->next_brute_force(proto);
     }
 
     /* Failed all candidates, or no detector identified after seeing bidirectional exchange */
@@ -530,9 +563,8 @@ int ServiceDiscovery::identify_service(AppIdSession& asd, Packet* p,
             sds = AppIdServiceState::add(ip, proto, port, group, asd.asid,
                 asd.is_decrypted(), true);
         // Don't log this if fail service is not due to empty list
-        if (appidDebug->is_active() and !(got_fail_service and asd.service_detector))
-            LogMessage("AppIdDbg %s No service %s\n", appidDebug->get_debug_session(),
-                got_fail_service ? "candidate" : "detector");
+        if (!(got_fail_service and asd.service_detector))
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "No service %s\n", got_fail_service ? "candidate" : "detector");
         got_fail_service = true;
         fail_service(asd, p, dir, nullptr, sds);
         ret = APPID_NOMATCH;
@@ -563,14 +595,24 @@ int ServiceDiscovery::identify_service(AppIdSession& asd, Packet* p,
 
 int ServiceDiscovery::add_ftp_service_state(AppIdSession& asd)
 {
-    if (!ftp_service)
+    if (!pkt_thread_ftp_service)
         return -1;
-    return asd.add_flow_data_id(21, ftp_service);
+    return asd.add_flow_data_id(21, pkt_thread_ftp_service);
 }
 
 void ServiceDiscovery::clear_ftp_service_state()
 {
     ftp_service = nullptr;
+}
+
+void ServiceDiscovery::set_thread_local_ftp_service()
+{
+    pkt_thread_ftp_service = ftp_service;
+}
+
+void ServiceDiscovery::reset_thread_local_ftp_service()
+{
+    pkt_thread_ftp_service = nullptr;
 }
 
 bool ServiceDiscovery::do_service_discovery(AppIdSession& asd, Packet* p,
@@ -612,6 +654,12 @@ bool ServiceDiscovery::do_service_discovery(AppIdSession& asd, Packet* p,
         }
     }
 
+    if (asd.is_encrypted_oportunistic_tls_session() and asd.encrypted.service_id > 0)
+    {
+        asd.set_service_id(asd.encrypted.service_id, asd.get_odp_ctxt());
+        asd.stop_service_inspection(p, direction);
+    }
+
     //stop inspection as soon as tp has classified a valid AppId later in the session
     if ( tp_app_id > APP_ID_NONE and
          asd.service_disco_state == APPID_DISCO_STATE_STATEFUL and
@@ -623,8 +671,7 @@ bool ServiceDiscovery::do_service_discovery(AppIdSession& asd, Packet* p,
         if ( entry && entry->service_detector &&
             !(entry->flags & APPINFO_FLAG_SERVICE_ADDITIONAL) )
         {
-            if (appidDebug->is_active())
-                LogMessage("AppIdDbg %s Stop service detection\n", appidDebug->get_debug_session());
+            APPID_LOG(p, TRACE_DEBUG_LEVEL, "Stop service detection\n");
             asd.stop_service_inspection(p, direction);
         }
     }
@@ -722,15 +769,6 @@ bool ServiceDiscovery::do_service_discovery(AppIdSession& asd, Packet* p,
         }
         else if (asd.get_service_id() == APP_ID_RTMP)
             asd.examine_rtmp_metadata(change_bits);
-        else if (asd.get_session_flags(APPID_SESSION_SSL_SESSION) and asd.tsession)
-            asd.examine_ssl_metadata(change_bits);
-
-        if (tp_app_id <= APP_ID_NONE and asd.get_session_flags(
-            APPID_SESSION_SERVICE_DETECTED | APPID_SESSION_NOT_A_SERVICE |
-            APPID_SESSION_IGNORE_HOST) == APPID_SESSION_SERVICE_DETECTED)
-        {
-            asd.sync_with_snort_protocol_id(asd.get_service_id(), p);
-        }
     }
 
     return is_discovery_done;
@@ -789,7 +827,7 @@ int ServiceDiscovery::fail_service(AppIdSession& asd, const Packet* pkt, AppidSe
 
     /* If we're still working on a port/pattern list of detectors, then ignore
      * individual fails until we're done looking at everything. */
-    if ((asd.get_odp_ctxt().first_pkt_service_id > APP_ID_NONE) or (!asd.service_detector && !asd.service_candidates.empty()))
+    if ((asd.first_pkt_service_id > APP_ID_NONE) or (!asd.service_detector && !asd.service_candidates.empty()))
         return APPID_SUCCESS;
 
     asd.set_service_id(APP_ID_NONE, asd.get_odp_ctxt());

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2016-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2016-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -106,9 +106,11 @@ bool HttpInspect::convert(std::istringstream& data_stream)
             std::string codemap;
             int code_page;
 
+            // coverity[tainted_scalar]
             if ( (data_stream >> codemap) &&
                 (data_stream >> code_page))
             {
+                // coverity[tainted_scalar]
                 tmpval = table_api.add_option("iis_unicode_map_file", codemap);
                 tmpval = table_api.add_option("iis_unicode_code_page", code_page) && tmpval;
             }

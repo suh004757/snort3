@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -29,8 +29,11 @@
 #include "file_api/file_flows.h"
 #include "file_api/file_service.h"
 #include "hash/hash_key_operations.h"
+#include "pub_sub/opportunistic_tls_event.h"
 #include "pub_sub/http_events.h"
+#include "pub_sub/http_event_ids.h"
 #include "pub_sub/http_request_body_event.h"
+#include "pub_sub/http_publish_length_event.h"
 #include "service_inspectors/http2_inspect/http2_flow_data.h"
 #include "sfip/sf_ip.h"
 
@@ -42,6 +45,11 @@
 #include "http_msg_request.h"
 #include "http_msg_body.h"
 #include "http_normalizers.h"
+
+#include "mime/decode_b64.h"
+#include "pub_sub/dns_payload_event.h"
+#include "pub_sub/intrinsic_event_ids.h"
+
 
 using namespace snort;
 using namespace HttpCommon;
@@ -58,6 +66,9 @@ HttpMsgHeader::HttpMsgHeader(const uint8_t* buffer, const uint16_t buf_size,
 
 void HttpMsgHeader::publish(unsigned pub_id)
 {
+    if (session_data->partial_flush[source_id])
+        return;
+
     const int64_t stream_id = session_data->get_hx_stream_id();
 
     HttpEvent http_header_event(this, session_data->for_httpx, stream_id);
@@ -66,6 +77,79 @@ void HttpMsgHeader::publish(unsigned pub_id)
         HttpEventIds::REQUEST_HEADER : HttpEventIds::RESPONSE_HEADER;
 
     DataBus::publish(pub_id, evid, http_header_event, flow);
+
+    // Look for DNS over HTTPS (DOH) and if found publish a DNS payload event
+    int32_t uri_length = 0;
+    const uint8_t* uri = http_header_event.get_uri_query(uri_length);
+    if (uri_length == 0)
+        return;
+    constexpr char doh_pattern[] = "dns=";
+    constexpr int8_t doh_pattern_len = sizeof(doh_pattern) - 1;
+    // For DOH, get request will look like GET /dns-query?dns=BASE64_ENCODED_DNS_QUERY
+    if (uri_length >= doh_pattern_len && memcmp(uri, doh_pattern, doh_pattern_len) == 0 && get_method_id() == METH_GET)
+    {
+        size_t b64_start = doh_pattern_len;
+        if (b64_start < (size_t)uri_length)
+        {
+            const uint8_t* b64_data_start = uri + b64_start;
+            const uint8_t* b64_data_end = uri + uri_length;
+            size_t b64_len = b64_data_end - b64_data_start;
+
+            // Copy base64 data to a vector for padding and conversion from base64url to base64
+            std::vector<uint8_t> b64_data(b64_data_start, b64_data_end);
+
+            for (auto& c : b64_data)
+            {
+                if (c == '-')
+                    c = '+';
+                else if (c == '_')
+                    c = '/';
+            }
+            // DOH RFC requires base64url encoding which omits padding(rfc8484:4.1.1). Add it back if needed.
+            // Base64 length must be a multiple of 4
+            size_t remainder = b64_len % 4;
+            if (remainder == 1)
+            {
+                // Invalid base64 length, do not decode
+                return;
+            }
+            else if (remainder == 2)
+            {
+                b64_data.push_back('=');
+                b64_data.push_back('=');
+            }
+            else if (remainder == 3)
+                b64_data.push_back('=');
+
+            std::vector<uint8_t> decode_buf(1024);
+            B64Decode decoder = B64Decode(1024, 1024);
+            DecodeResult decode_result = decoder.decode_data(b64_data.data(), b64_data.data() + b64_data.size(),
+                decode_buf.data());
+            if (decode_result == DECODE_SUCCESS)
+            {
+                const uint8_t* decoded_data = nullptr;
+                uint32_t decode_buf_size = 0;
+                decoder.get_decoded_data(&decoded_data, &decode_buf_size);
+                DnsPayloadEvent dns_payload_event(decoded_data, decode_buf_size, (source_id == SRC_CLIENT), true, true);
+                DnsDataStash* stash = new DnsDataStash(decoded_data, decode_buf_size);
+                flow->set_attr(STASH_DNS_DATA, stash);
+                DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::DNS_PAYLOAD, dns_payload_event, flow);
+                #ifdef REG_TEST
+                if (HttpTestManager::use_test_output(HttpTestManager::IN_HTTP))
+                {
+                    fprintf(HttpTestManager::get_output_file(),
+                        "Published %" PRId32 " bytes of DOH payload from base64 decoded query.\n", decode_buf_size);
+                    fflush(HttpTestManager::get_output_file());
+                }
+                #endif
+            }
+        }
+    }
+}
+
+bool HttpMsgHeader::has_supported_encoding() const
+{
+    return encoding_supported;
 }
 
 const Field& HttpMsgHeader::get_true_ip()
@@ -109,8 +193,8 @@ const Field& HttpMsgHeader::get_true_ip_addr()
     if (true_ip_addr.length() != STAT_NOT_COMPUTE)
         return true_ip_addr;
 
-    const Field& true_ip = get_true_ip();
-    if (true_ip.length() <= 0)
+    const Field& tmp_true_ip = get_true_ip();
+    if (tmp_true_ip.length() <= 0)
     {
         true_ip_addr.set(STAT_NOT_PRESENT);
         return true_ip_addr;
@@ -122,12 +206,12 @@ const Field& HttpMsgHeader::get_true_ip_addr()
     addr_str[true_ip.length()] = '\0';
 
     SfIp tmp_sfip;
-    
+
     /* remove port number from ip address */
     char* colon_port = strrchr((char*)addr_str, ':');
     if (colon_port && (strpbrk((char*)addr_str, "[.")))
         *colon_port = '\0';
-    
+
     const SfIpRet status = tmp_sfip.set((char*)addr_str);
     delete[] addr_str;
     if (status != SFIP_SUCCESS)
@@ -167,6 +251,14 @@ int32_t HttpMsgHeader::get_num_cookies()
     return num_cookies;
 }
 
+std::string HttpMsgHeader::get_host_header_field() const
+{
+    if (host_name.length() > STAT_EMPTY_STRING)
+        return std::string((const char*)host_name.start(), host_name.length());
+
+    return "";
+}
+
 void HttpMsgHeader::gen_events()
 {
     if ((get_header_count(HEAD_CONTENT_LENGTH) > 0) &&
@@ -178,7 +270,7 @@ void HttpMsgHeader::gen_events()
 
     // Force inspection of the Host field
     if (source_id == SRC_CLIENT)
-        get_header_value_norm(HEAD_HOST);
+        host_name.set(get_header_value_norm(HEAD_HOST));
 
     // Host header value too long
     if ((params->maximum_host_length != -1) && (source_id == SRC_CLIENT))
@@ -288,7 +380,9 @@ void HttpMsgHeader::update_flow()
                     "cutover to wizard\n");
             }
 #endif
-
+            Packet* p = DetectionEngine::get_current_packet();
+            OpportunisticTlsEvent event(p, nullptr);
+            DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::OPPORTUNISTIC_TLS, event, p->flow);
             return;
         }
         if ((status_code_num >= 100) && (status_code_num < 200))
@@ -475,11 +569,13 @@ void HttpMsgHeader::update_flow()
 // Common activities of preparing for upcoming body
 void HttpMsgHeader::prepare_body()
 {
+    const bool is_request = (source_id == SRC_CLIENT);
+
     session_data->body_octets[source_id] = 0;
     setup_mime();
     if (!session_data->mime_state[source_id])
     {
-        const int64_t& depth = (source_id == SRC_CLIENT) ? params->request_depth :
+        const int64_t& depth = is_request ? params->request_depth :
             params->response_depth;
         session_data->detect_depth_remaining[source_id] = (depth != -1) ? depth : INT64_MAX;
     }
@@ -491,11 +587,32 @@ void HttpMsgHeader::prepare_body()
         // body
         session_data->detect_depth_remaining[source_id] = INT64_MAX;
     }
-    if ((source_id == SRC_CLIENT) and params->publish_request_body and session_data->for_httpx)
+
+    // Set the default depth if we're publishing the request body or DOH body.
+    if ( (params->publish_request_body and is_request) || (get_content_type() == CT_APPLICATION_DNS) )
     {
         session_data->publish_octets[source_id] = 0;
-        session_data->publish_depth_remaining[source_id] = REQUEST_PUBLISH_DEPTH;
+        session_data->publish_depth_remaining[source_id] = BODY_PUBLISH_DEPTH;
     }
+
+    // Dynamically update the publish depth.
+    int32_t cur_depth = session_data->publish_depth_remaining[source_id];
+    HttpPublishLengthEvent http_publish_length_event = { is_request, cur_depth };
+    DataBus::publish(DataBus::get_id(http_pub_key), HttpEventIds::HTTP_PUBLISH_LENGTH, http_publish_length_event, flow);
+    int32_t new_depth = http_publish_length_event.get_publish_length();
+
+    int32_t should_publish = (int32_t)http_publish_length_event.should_publish_body();
+    if (is_request)
+        flow->set_attr(STASH_PUBLISH_REQUEST_BODY, should_publish);
+    else
+        flow->set_attr(STASH_PUBLISH_RESPONSE_BODY, should_publish);
+
+    if (new_depth > session_data->publish_depth_remaining[source_id])
+    {
+        session_data->publish_octets[source_id] = 0;
+        session_data->publish_depth_remaining[source_id] = new_depth;
+    }
+
     setup_file_processing();
     setup_encoding_decompression();
     setup_utf_decoding();
@@ -505,7 +622,7 @@ void HttpMsgHeader::prepare_body()
     if ((source_id == SRC_SERVER) && (params->script_detection))
         session_data->accelerated_blocking[source_id] = true;
 
-    if (source_id == SRC_CLIENT)
+    if (is_request)
     {
         HttpModule::increment_peg_counts(PEG_REQUEST_BODY);
 
@@ -528,6 +645,8 @@ void HttpMsgHeader::setup_mime()
         {
             if (boundary_present(content_type))
             {
+                mime_boundary_found = true;
+
                 // Generate the unique file id for multi file processing
                 set_multi_file_processing_id(get_transaction_id(), session_data->get_hx_stream_id());
 
@@ -540,6 +659,18 @@ void HttpMsgHeader::setup_mime()
                 else
                     session_data->mime_state[source_id] = new MimeSession(p,
                         params->mime_decode_conf, &mime_conf, get_multi_file_processing_id());
+
+                // Get host from the header field.
+                if (!session_data->mime_state[source_id]->is_host_set())
+                {
+                    std::string host = get_host_header_field();
+                    // Get host from the uri.
+                    if (host.empty())
+                        host = request->get_host_string();
+
+                    session_data->mime_state[source_id]->set_host_name(host);
+                }
+
 
                 // Show file processing the Content-Type header as if it were regular data.
                 // This will enable it to find the boundary string.
@@ -602,11 +733,13 @@ void HttpMsgHeader::setup_encoding_decompression()
             add_infraction(INF_STACKED_ENCODINGS);
             create_event(EVENT_STACKED_ENCODINGS);
             compression = CMP_NONE;
+            encoding_supported = false;
         }
         switch (content_code)
         {
         case CONTENTCODE_GZIP:
         case CONTENTCODE_X_GZIP:
+            HttpModule::increment_peg_counts(PEG_COMPRESSED_GZIP);
             compression = CMP_GZIP;
             break;
         case CONTENTCODE_DEFLATE:
@@ -617,16 +750,21 @@ void HttpMsgHeader::setup_encoding_decompression()
         case CONTENTCODE_CHUNKED:
             add_infraction(INF_CONTENT_ENCODING_CHUNKED);
             create_event(EVENT_CONTENT_ENCODING_CHUNKED);
+            encoding_supported = false;
             break;
         case CONTENTCODE__OTHER:
             // The ones we never heard of
+            HttpModule::increment_peg_counts(PEG_COMPRESSED_UNKNOWN);
             add_infraction(INF_UNKNOWN_ENCODING);
             create_event(EVENT_UNKNOWN_ENCODING);
+            encoding_supported = false;
             break;
         default:
             // The ones we know by name but don't support
+            HttpModule::increment_peg_counts(PEG_COMPRESSED_NOT_SUPPORTED);
             add_infraction(INF_UNSUPPORTED_ENCODING);
             create_event(EVENT_UNSUPPORTED_ENCODING);
+            encoding_supported = false;
             break;
         }
     }

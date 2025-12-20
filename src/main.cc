@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -28,12 +28,13 @@
 #include "control/control.h"
 #include "detection/signature.h"
 #include "framework/module.h"
-#include "helpers/process.h"
 #include "helpers/ring.h"
+#include "log/log_errors.h"
 #include "log/messages.h"
 #include "lua/lua.h"
 #include "main/analyzer.h"
 #include "main/analyzer_command.h"
+#include "main/process.h"
 #include "main/reload_tracker.h"
 #include "main/shell.h"
 #include "main/snort.h"
@@ -54,8 +55,9 @@
 #include "trace/trace_api.h"
 #include "trace/trace_config.h"
 #include "trace/trace_logger.h"
-#include "utils/util.h"
 #include "utils/safec.h"
+#include "utils/stats.h"
+#include "utils/util.h"
 
 #if defined(UNIT_TEST) || defined(BENCHMARK_TEST)
 #include "catch/unit_test.h"
@@ -70,10 +72,11 @@
 
 using namespace snort;
 
-static bool exit_requested = false;
+bool exit_requested = false;
 static int main_exit_code = 0;
 static bool paused = false;
-static bool all_pthreads_started = false;
+static bool pthreads_started = false;
+static bool pthreads_running = false;
 static std::queue<AnalyzerCommand*> orphan_commands;
 
 static std::mutex poke_mutex;
@@ -82,6 +85,20 @@ static Ring<unsigned>* pig_poke = nullptr;
 const struct timespec main_sleep = { 0, 1000000 }; // 0.001 sec
 
 static const char* prompt = "o\")~ ";
+
+static const uint64_t def_prof_sample = 19;
+
+static const std::map<std::string, clear_counter_type_t> counter_name_to_id =
+{
+	{"daq", clear_counter_type_t::TYPE_DAQ},
+	{"module", clear_counter_type_t::TYPE_MODULE},
+	{"appid", clear_counter_type_t::TYPE_APPID},
+	{"file_id", clear_counter_type_t::TYPE_FILE_ID},
+	{"snort", clear_counter_type_t::TYPE_SNORT},
+	{"ha", clear_counter_type_t::TYPE_HA},
+    {"messaging", clear_counter_type_t::TYPE_MESSAGING},
+	{"all", clear_counter_type_t::TYPE_ALL}
+};
 
 const char* get_prompt()
 { return prompt; }
@@ -116,6 +133,7 @@ class Pig
 {
 public:
     Pig() = default;
+    ~Pig();
 
     void set_index(unsigned index) { idx = index; }
 
@@ -144,6 +162,13 @@ private:
     unsigned idx = (unsigned)-1;
 };
 
+Pig::~Pig()
+{
+    delete analyzer;
+    delete swapper;
+    delete athread;
+}
+
 bool Pig::prep(const char* source)
 {
     const SnortConfig* sc = SnortConfig::get_conf();
@@ -155,7 +180,7 @@ bool Pig::prep(const char* source)
         return false;
     }
     requires_privileged_start = instance->can_start_unprivileged();
-    analyzer = new Analyzer(instance, idx, source, sc->pkt_cnt);
+    analyzer = new Analyzer(instance, idx, source, sc->pkt_cnt, sc->retry_timeout);
     analyzer->set_skip_cnt(sc->pkt_skip);
 #ifdef REG_TEST
     analyzer->set_pause_after_cnt(sc->pkt_pause_cnt);
@@ -263,8 +288,10 @@ void Pig::reap_commands()
 
 
 static bool* pigs_started = nullptr;
+static bool* pigs_running = nullptr;
 static Pig* pigs = nullptr;
 static unsigned max_pigs = 0;
+static unsigned pigs_failed = 0;
 
 static Pig* get_lazy_pig(unsigned max)
 {
@@ -285,11 +312,15 @@ static AnalyzerCommand* get_command(AnalyzerCommand* ac, ControlConn* ctrlcon)
 #ifndef SHELL
     UNUSED(ctrlcon);
 #else
+    // If broadcast doesn't provide ControlConn but inner command has one,
+    // use the inner command's ControlConn for wrapping
+    if (!ctrlcon && ac->ctrlcon)
+        ctrlcon = ac->ctrlcon;
+
     if (ctrlcon)
-        return ( new ACShellCmd(ctrlcon, ac) );
-    else
+        return new ACShellCmd(ctrlcon, ac);
 #endif
-        return ac;
+    return ac;
 }
 
 static void send_response(ControlConn* ctrlcon, const char* response)
@@ -345,12 +376,57 @@ int main_dump_heap_stats(lua_State* L)
     return 0;
 }
 
+int main_heap_profile(lua_State* L)
+{
+    ControlConn* ctrlcon = ControlConn::query_from_lua(L);
+    if ( L )
+    {
+        const bool enable = luaL_opt(L,lua_toboolean, 1, false);
+        const uint64_t sample_rate = luaL_optint(L, 2, def_prof_sample);
+        memory::MemoryCap::heap_profile_config(enable, sample_rate);
+
+        memory::MemoryCap::show_heap_profile_config(ctrlcon);
+    }
+    return 0;
+}
+
+int main_dump_heap_profile(lua_State* L)
+{
+    ControlConn* ctrlcon = ControlConn::query_from_lua(L);
+    memory::MemoryCap::dump_heap_profile(ctrlcon);
+    return 0;
+}
+
+int main_show_heap_profile(lua_State* L)
+{
+    ControlConn* ctrlcon = ControlConn::query_from_lua(L);
+    memory::MemoryCap::show_heap_profile_config(ctrlcon);
+    return 0;
+}
+
+int convert_counter_type(const char* type)
+{
+	auto it = counter_name_to_id.find(type);
+	if ( it != counter_name_to_id.end() )
+		return it->second;
+	else
+		return clear_counter_type_t::TYPE_INVALID;
+}
+
 int main_reset_stats(lua_State* L)
 {
     ControlConn* ctrlcon = ControlConn::query_from_lua(L);
-    int type = luaL_optint(L, 1, 0);
+    const char* command;
+    int type;
+    if ( lua_gettop(L) == 0 )
+    	command = "all";
+    else
+    	command = luaL_checkstring(L, 1);
     ctrlcon->respond("== clearing stats\n");
-    main_broadcast_command(new ACResetStats(static_cast<clear_counter_type_t>(type)), ctrlcon);
+    if ((type = convert_counter_type(command)) != clear_counter_type_t::TYPE_INVALID)
+    	main_broadcast_command(new ACResetStats(static_cast<clear_counter_type_t>(type)), ctrlcon);
+    else
+    	LogRespond(ctrlcon, "Available options to use: all, daq, module, appid, file_id, snort, ha\n");
     return 0;
 }
 
@@ -383,7 +459,7 @@ int main_log_command(lua_State* L)
 {
     if (!L)
         return 0;
-    
+
     ControlConn* ctrlcon = ControlConn::query_from_lua(L);
     if (lua_gettop(L) >= 2)
     {
@@ -394,7 +470,7 @@ int main_log_command(lua_State* L)
     }
     else
         LogRespond(ctrlcon, "Usage: log_command(<command>,true|false)\n");
-    
+
     return 0;
 }
 
@@ -403,6 +479,13 @@ int main_rotate_stats(lua_State* L)
     ControlConn* ctrlcon = ControlConn::query_from_lua(L);
     send_response(ctrlcon, "== rotating stats\n");
     main_broadcast_command(new ACRotate(), ctrlcon);
+    return 0;
+}
+
+int main_show_config_generation(lua_State* L)
+{
+    ControlConn* ctrlcon = ControlConn::query_from_lua(L);
+    LogRespond(ctrlcon, "== configuration id: %u\n", SnortConfig::get_conf()->get_reload_id());
     return 0;
 }
 
@@ -435,6 +518,12 @@ int main_reload_config(lua_State* L)
     send_response(ctrlcon, ".. reloading configuration\n");
     ReloadTracker::update(ctrlcon,"start loading ...");
     const SnortConfig* old = SnortConfig::get_conf();
+
+    if (plugin_path != nullptr)
+        LogMessage("SO rules plugins will be reloaded from %s\n", plugin_path);
+    else
+        LogMessage("SO rules plugins will not be reloaded\n");
+
     SnortConfig* sc = Snort::get_reload_config(fname, plugin_path, old);
 
     if ( !sc )
@@ -475,6 +564,19 @@ int main_reload_config(lua_State* L)
     SnortConfig::set_conf(sc);
     TraceApi::thread_reinit(sc->trace_config);
     proc_stats.conf_reloads++;
+
+    if(sc->max_procs > 1)
+    {
+        if (old and old->mp_dbus != nullptr)
+        {
+            sc->mp_dbus = old->mp_dbus;
+        }
+        else
+        {
+            sc->mp_dbus = new MPDataBus();
+            sc->mp_dbus->init(sc->max_procs);
+        }
+    }
 
     ReloadTracker::update(ctrlcon, "start swapping configuration ...");
     send_response(ctrlcon, ".. swapping configuration\n");
@@ -724,6 +826,10 @@ int main_dump_plugins(lua_State*)
 int main_quit(lua_State* L)
 {
     ControlConn* ctrlcon = ControlConn::query_from_lua(L);
+    SnortConfig* sc = SnortConfig::get_main_conf();
+    // Disable watchdog when process stops
+    if (sc)
+        sc->set_watchdog(0);
     send_response(ctrlcon, "== stopping\n");
     main_broadcast_command(new ACStop(), ctrlcon);
     exit_requested = true;
@@ -734,6 +840,9 @@ int main_help(lua_State* L)
 {
     ControlConn* ctrlcon = ControlConn::query_from_lua(L);
     std::list<Module*> modules = ModuleManager::get_all_modules();
+    std::set<std::string> no_prefix_cmds;
+    std::set<std::string> prefix_cmds;
+
     for (const auto& m : modules)
     {
         const Command* cmd = m->get_commands();
@@ -753,13 +862,40 @@ int main_help(lua_State* L)
             info += ": ";
             info += cmd->help;
             info += "\n";
-            send_response(ctrlcon, info.c_str());
+            if (prefix.empty())
+                no_prefix_cmds.emplace(info);
+            else
+                prefix_cmds.emplace(info);
             ++cmd;
         }
     }
+
+    send_response(ctrlcon, "\nModule Commands:\n");
+    for (const auto& str : prefix_cmds)
+        send_response(ctrlcon, str.c_str());
+
+    send_response(ctrlcon, "\nTop Level Commands:\n");
+    for (const auto& str : no_prefix_cmds)
+        send_response(ctrlcon, str.c_str());
+
     return 0;
 }
 
+int show_snort_cpu(lua_State* L)
+{
+    ControlConn* ctrlconn = ControlConn::query_from_lua(L);
+    send_response(ctrlconn, "Id \tPid \t30sec \t2min \t5min\n\n");
+    main_broadcast_command(new ACShowSnortCPU(ctrlconn), ctrlconn);
+    return 0;
+}
+
+int show_snort_packet_latency(lua_State* L)
+{
+    ControlConn* ctrlconn = ControlConn::query_from_lua(L);
+    send_response(ctrlconn, "Snort Packet latency data\n\n");
+    main_broadcast_command(new ACShowSnortPacketLatencyData(ctrlconn), ctrlconn);
+    return 0;
+}
 //-------------------------------------------------------------------------
 // housekeeping foo
 //-------------------------------------------------------------------------
@@ -768,10 +904,8 @@ static int signal_check()
 {
     PigSignal s = get_pending_signal();
 
-    if ( s == PIG_SIG_NONE or s >= PIG_SIG_MAX )
-        return 0;
-
-    LogMessage("** caught %s signal\n", get_signal_name(s));
+    if ( s > PIG_SIG_NONE and s < PIG_SIG_MAX )
+        LogMessage("** caught %s signal\n", get_signal_name(s));
 
     switch ( s )
     {
@@ -802,8 +936,12 @@ static int signal_check()
     case PIG_SIG_ROTATE_STATS:
         main_rotate_stats();
         break;
+
     default:
-        break;
+        // if signal is not handled, return 0
+        if ( s >= PIG_SIG_MAX )
+            LogMessage("** caught unknown signal - %u\n", s);
+        return 0;
     }
     proc_stats.signals++;
     return 1;
@@ -826,7 +964,7 @@ static void reap_commands()
 // FIXIT-L return true if something was done to avoid sleeping
 static bool house_keeping()
 {
-    if (all_pthreads_started)
+    if (pthreads_started)
         signal_check();
 
     reap_commands();
@@ -841,7 +979,7 @@ static bool house_keeping()
 static void service_check()
 {
 #ifdef SHELL
-    if (all_pthreads_started && ControlMgmt::service_users() )
+    if (pthreads_running && ControlMgmt::service_users())
         return;
 #endif
 
@@ -1002,6 +1140,9 @@ static void handle(Pig& pig, unsigned& swine, unsigned& pending_privileges)
         }
         break;
 
+    case Analyzer::State::FAILED:
+        pigs_failed++;
+        // fallthrough
     case Analyzer::State::STOPPED:
         pig.stop();
         --swine;
@@ -1014,7 +1155,7 @@ static void handle(Pig& pig, unsigned& swine, unsigned& pending_privileges)
 
 static void main_loop()
 {
-    unsigned swine = 0, pending_privileges = 0;
+    unsigned max_swine = 0, swine = 0, pending_privileges = 0;
 
     if (SnortConfig::get_conf()->change_privileges())
         pending_privileges = max_pigs;
@@ -1024,9 +1165,11 @@ static void main_loop()
     {
         for (unsigned i = 0; i < max_pigs; i++)
         {
-            if (pigs[i].prep(SFDAQ::get_input_spec(SnortConfig::get_conf()->daq_config, i)))
-                swine++;
+            if (!pigs[i].prep(SFDAQ::get_input_spec(SnortConfig::get_conf()->daq_config, i)))
+                return;
         }
+
+        max_swine = swine += max_pigs;
     }
 
     // Iterate over the drove, spawn them as allowed, and handle their deaths.
@@ -1044,9 +1187,17 @@ static void main_loop()
             if ( pig.analyzer )
             {
                 handle(pig, swine, pending_privileges);
-                if (!pigs_started[idx] && pig.analyzer && (pig.analyzer->get_state() ==
-                    Analyzer::State::STARTED))
+
+                if (!pigs_started[idx] && pig.analyzer && ((pig.analyzer->get_state() == Analyzer::State::STARTED)))
                     pigs_started[idx] = true;
+
+                if (!pigs_running[idx] && pig.analyzer && ((pig.analyzer->get_state() == Analyzer::State::PAUSED) ||
+                    (pig.analyzer->get_state() == Analyzer::State::RUNNING)))
+                    pigs_running[idx] = true;
+
+                if (pigs_started[idx] && (!pig.analyzer || pig.analyzer->get_state() ==
+                    Analyzer::State::FAILED))
+                    pigs_started[idx] = false;
             }
             else if ( pending_privileges )
                 pending_privileges--;
@@ -1057,17 +1208,24 @@ static void main_loop()
             continue;
         }
 
-        if (!all_pthreads_started)
+        if (!pthreads_started)
         {
-            all_pthreads_started = true;
-            const unsigned num_threads = (!Trough::has_next()) ? swine : max_pigs;
+            const unsigned num_threads = (!Trough::has_next()) ? max_swine : max_pigs;
+            unsigned pigs_started_count = 0;
             for (unsigned i = 0; i < num_threads; i++)
-                all_pthreads_started &= pigs_started[i];
-            if (all_pthreads_started)
+            {
+                if (pigs_started[i])
+                    pigs_started_count++;
+            }
+
+            pthreads_started = pigs_started_count && num_threads <= pigs_started_count + pigs_failed;
+
+            if (pthreads_started)
             {
 #ifdef REG_TEST
                 LogMessage("All pthreads started\n");
 #endif
+
 #ifdef SHELL
                 if (use_shell(SnortConfig::get_conf()))
                 {
@@ -1078,11 +1236,29 @@ static void main_loop()
             }
         }
 
+        if (!pthreads_running)
+        {
+            const unsigned num_threads = (!Trough::has_next()) ? max_swine : max_pigs;
+            unsigned pigs_running_count = 0;
+
+            for (unsigned i = 0; i < num_threads; i++)
+            {
+                if(pigs_running[i])
+                    pigs_running_count++;
+            }
+
+            pthreads_running = pigs_running_count && num_threads <= pigs_running_count + pigs_failed;
+        }
+
         if ( !exit_requested and (swine < max_pigs) and (src = Trough::get_next()) )
         {
             Pig* pig = get_lazy_pig(max_pigs);
             if (pig->prep(src))
+            {
                 ++swine;
+                if (max_swine < swine)
+                    max_swine = swine;
+            }
             continue;
         }
         service_check();
@@ -1095,7 +1271,7 @@ static void snort_main()
     ControlMgmt::socket_init(SnortConfig::get_conf());
 #endif
 
-    SnortConfig::get_conf()->thread_config->implement_thread_affinity(
+    SnortConfig::get_conf()->thread_config->apply_thread_policy(
         STHREAD_TYPE_MAIN, get_instance_id());
 
     max_pigs = ThreadConfig::get_instance_max();
@@ -1108,12 +1284,14 @@ static void snort_main()
     pig_poke = new Ring<unsigned>((max_pigs*max_grunts)+1);
     pigs = new Pig[max_pigs];
     pigs_started = new bool[max_pigs];
+    pigs_running = new bool[max_pigs];
 
     for (unsigned idx = 0; idx < max_pigs; idx++)
     {
         Pig& pig = pigs[idx];
         pig.set_index(idx);
         pigs_started[idx] = false;
+        pigs_running[idx] = false;
     }
 
     main_loop();
@@ -1123,6 +1301,8 @@ static void snort_main()
     pigs = nullptr;
     delete[] pigs_started;
     pigs_started = nullptr;
+    delete[] pigs_running;
+    pigs_running = nullptr;
 
 #ifdef SHELL
     ControlMgmt::socket_term();
@@ -1150,4 +1330,3 @@ int main(int argc, char* argv[])
 
     return main_exit_code;
 }
-

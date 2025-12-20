@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2011-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -43,7 +43,9 @@ enum SIPMethodsFlag
     SIP_METHOD_MESSAGE     = 12,   // 0x0800,
     SIP_METHOD_NOTIFY      = 13,   // 0x1000,
     SIP_METHOD_PRACK       = 14,   // 0x2000,
-    SIP_METHOD_USER_DEFINE = 15,   // 0x4000,
+    SIP_METHOD_PUBLISH     = 15,   // 0x4000,
+    SIP_METHOD_REPLACE     = 16,
+    SIP_METHOD_USER_DEFINE = 17,   
     SIP_METHOD_USER_DEFINE_MAX = 32// 0x80000000,
 };
 

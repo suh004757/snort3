@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2019-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2019-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -31,7 +31,6 @@
 
 #include "log/messages.h"
 #include "main/snort.h"
-#include "managers/inspector_manager.h"
 #include "protocols/packet.h"
 #include "pub_sub/appid_event_ids.h"
 #include "pub_sub/dhcp_events.h"
@@ -95,7 +94,8 @@ RnaInspector::~RnaInspector()
 
 bool RnaInspector::configure(SnortConfig*)
 {
-    RnaConfig::pub_id = DataBus::get_id(rna_pub_key);
+    if (!RnaConfig::pub_id)
+        RnaConfig::pub_id = DataBus::get_id(rna_pub_key);
 
     DataBus::subscribe_network( appid_pub_key, AppIdEventIds::ANY_CHANGE, new RnaAppidEventHandler(*pnd) );
     DataBus::subscribe_network( appid_pub_key, AppIdEventIds::DHCP_INFO, new RnaDHCPInfoEventHandler(*pnd) );
@@ -132,8 +132,10 @@ void RnaInspector::install_reload_handler(SnortConfig* sc)
 
 void RnaInspector::eval(Packet* p)
 {
+    // cppcheck-suppress unreadVariable
     Profile profile(rna_perf_stats);
     ++rna_stats.other_packets;
+    update_rna_pkt_stats(p);
 
     assert( !p->flow );
     assert( !(BIT((unsigned)p->type()) & PROTO_BIT__ANY_SSN) );

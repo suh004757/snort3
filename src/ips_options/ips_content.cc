@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2002-2013 Sourcefire, Inc.
 // Copyright (C) 1998-2002 Martin Roesch <roesch@sourcefire.com>
 //
@@ -22,8 +22,8 @@
 #include "config.h"
 #endif
 
+#include "detection/extract.h"
 #include "detection/pattern_match_data.h"
-#include "detection/treenodes.h"
 #include "framework/cursor.h"
 #include "framework/ips_option.h"
 #include "framework/module.h"
@@ -34,9 +34,6 @@
 #include "parser/parse_utils.h"
 #include "profiler/profiler.h"
 #include "utils/util.h"
-#include "utils/stats.h"
-
-#include "extract.h"
 
 using namespace snort;
 
@@ -71,6 +68,11 @@ public:
     bool offset_set = false;
 
     unsigned match_delta;   /* Maximum distance we can jump to search for this pattern again. */
+
+    bool depth_configured = true;
+
+    uint8_t char_width;  /* Byte width to expand to */
+    bool little_endian;  /* Endianness of multi-byte characters */
 };
 
 ContentData::ContentData()
@@ -79,6 +81,8 @@ ContentData::ContentData()
     offset_var = IPS_OPTIONS_NO_VAR;
     depth_var = IPS_OPTIONS_NO_VAR;
     match_delta = 0;
+    char_width = 1;
+    little_endian = false;
 }
 
 ContentData::~ContentData()
@@ -145,7 +149,7 @@ public:
     bool is_relative() override
     { return config->pmd.is_relative(); }
 
-    bool retry(Cursor&, const Cursor&) override;
+    bool retry(Cursor&) override;
 
     ContentData* get_data()
     { return config; }
@@ -163,15 +167,24 @@ protected:
     ContentData* config;
 };
 
-bool ContentOption::retry(Cursor& c, const Cursor&)
+static inline bool retry(const PatternMatchData& pmd, const Cursor& c)
 {
-    if ( config->pmd.is_negated() )
+    if ( pmd.is_negated() )
         return false;
 
-    if ( !config->pmd.depth )
+    // since we're already out-of-bound, no reason to retry
+    if ( c.get_pos() >= c.size() )
+        return false;
+
+    if ( !pmd.depth )
         return true;
 
-    return c.get_delta() + config->pmd.pattern_size <= config->pmd.depth;
+    return c.get_delta() + pmd.pattern_size <= pmd.depth;
+}
+
+bool ContentOption::retry(Cursor& c)
+{
+    return ::retry(config->pmd, c);
 }
 
 uint32_t ContentOption::hash() const
@@ -266,15 +279,14 @@ bool ContentOption::operator==(const IpsOption& ips) const
 /*
  * single search function.
  *
- * return  1 for found
- * return  0 for not found
- * return -1 for error (search out of bounds)
+ * return  true for found
+ * return  false for all other cases
  */
-static int uniSearchReal(ContentData* cd, Cursor& c)
+static bool uniSearchReal(ContentData* cd, Cursor& c)
 {
     // byte_extract variables are strictly unsigned, used for sizes and forward offsets
     // converting from uint32_t to int64_t ensures all extracted values remain positive
-    int64_t offset, depth;
+    int64_t offset, depth, orig_depth;
 
     if (cd->offset_var >= 0 && cd->offset_var < NUM_IPS_OPTIONS_VARS)
     {
@@ -289,10 +301,10 @@ static int uniSearchReal(ContentData* cd, Cursor& c)
     {
         uint32_t extract;
         GetVarValueByIndex(&extract, cd->depth_var);
-        depth = extract;
+        orig_depth = depth = extract;
     }
     else
-        depth = cd->pmd.depth;
+        orig_depth = depth = cd->pmd.depth;
 
     uint32_t file_pos = c.get_file_pos();
 
@@ -300,19 +312,19 @@ static int uniSearchReal(ContentData* cd, Cursor& c)
     {
         offset -= file_pos;
         if (offset < 0)
-            return 0;
+            return false;
     }
 
-    int64_t pos;
+    int64_t pos = 0;
 
-    if ( !c.get_delta() )
+    if ( !c.get_delta() and !c.is_re_eval() )
     {
         // first - adjust from cursor or buffer start
         pos = (cd->pmd.is_relative() ? c.get_pos() : 0) + offset;
 
         if ( pos < 0 )
         {
-            if ( depth )
+            if ( cd->depth_configured )
                 depth += pos;
 
             pos = 0;
@@ -321,32 +333,65 @@ static int uniSearchReal(ContentData* cd, Cursor& c)
     else
     {
         // retry - adjust from start of last match
-        pos = c.get_pos() - cd->pmd.pattern_size + cd->match_delta;
+        pos = (int64_t)c.get_pos() - cd->pmd.pattern_size + cd->match_delta;
 
-        if ( depth )
-            depth -= c.get_delta();
+        if ( cd->depth_configured )
+            depth -= (int64_t)c.get_delta();
+
+        if ( pos < 0 )
+            return false;
     }
 
-    if ( pos < 0 or depth < 0 or pos >= c.size() )
-        return -1;
+    if ( (cd->depth_configured and depth <= 0) or !c.size() )
+        return false;
 
-    int64_t len = c.size() - pos;
+    unsigned last_position = c.size() - 1;
 
-    if ( !depth || len < depth )
-        depth = len;
-
-    int64_t end = pos + cd->pmd.pattern_size;
-
-    // If the pattern size is greater than the amount of data we have to
-    // search, there's no way we can match, but return 0 here for the
-    // case where the match is inverted and there is at least some data.
-    if ( end > c.size() || end > pos + depth )
+    if ( last_position < pos )
     {
-        if ( cd->pmd.is_negated() && (depth > 0) )
-            return 0;
+        if ( !cd->pmd.is_negated() )
+        {
+            unsigned next_pkt_pos = pos - last_position + c.size();
 
-        return -1;
+            c.set_pos(next_pkt_pos);
+            c.set_re_eval(true);
+        }
+
+        return false;
     }
+
+    unsigned min_bytes_to_match = pos + cd->pmd.pattern_size;
+
+    if ( min_bytes_to_match > c.size() )
+    {
+        constexpr unsigned current_byte_evaluated = 1;
+        unsigned depth_skipped = last_position - pos + current_byte_evaluated;
+
+        if ( !cd->pmd.is_negated() && depth >= depth_skipped + cd->pmd.pattern_size )
+        {
+            assert(cd->pmd.pattern_size >= depth_skipped);
+
+            // IPS content takes into account repeated parts of
+            // the pattern during retries. But in next PDU, such influence
+            // is harmful, so some extra bytes are needed
+            unsigned extra_offset = cd->pmd.pattern_size - cd->match_delta;
+            unsigned next_pkt_pos = extra_offset + c.size();
+
+            c.set_pos(next_pkt_pos);
+            c.set_re_eval(true);
+            c.set_delta(depth_skipped);
+        }
+
+        return false;
+    }
+
+    int64_t bytes_left = c.size() - pos;
+
+    if ( !cd->depth_configured or bytes_left < depth )
+        depth = bytes_left;
+
+    if ( cd->pmd.pattern_size > depth )
+        return false;
 
     const uint8_t* base = c.buffer() + pos;
     int found = cd->searcher->search(search_handle, base, (unsigned)depth);
@@ -358,39 +403,41 @@ static int uniSearchReal(ContentData* cd, Cursor& c)
             c.set_delta(c.get_delta() + found + cd->match_delta);
             c.set_pos(pos + found + cd->pmd.pattern_size);
         }
-        return 1;
+
+        return true;
+    }
+    else if ( cd->depth_configured )
+    {
+        unsigned used_depth = depth + c.get_delta();
+
+        if ( orig_depth <= used_depth + cd->pmd.pattern_size )
+            return false;
+
+        // Continuation should be created only on the last evaluation of current node,
+        // where node means current ips option during detection process
+        if ( c.get_delta() == 0 and !c.is_re_eval() and !retry(cd->pmd, c) )
+            return false;
+
+        unsigned next_pkt_pos = c.size() + 0;
+
+        c.set_pos(next_pkt_pos);
+        c.set_re_eval(true);
+        c.set_delta(used_depth);
     }
 
-    return 0;
+    return false;
 }
 
 static IpsOption::EvalStatus CheckANDPatternMatch(ContentData* idx, Cursor& c)
 {
+    // cppcheck-suppress unreadVariable
     RuleProfile profile(contentPerfStats);
 
-    int found = uniSearchReal(idx, c);
+    bool found = uniSearchReal(idx, c);
 
-    if ( found == -1 )
-    {
-        /* On error, mark as not found.  This is necessary to handle !content
-           cases.  In that case, a search that is outside the given buffer will
-           return 0, and !0 is 1, so a !content out of bounds will return true,
-           which is not what we want.  */
-        found = 0;
-    }
-    else
-    {
-        found ^= idx->pmd.is_negated();
-    }
+    found ^= idx->pmd.is_negated();
 
-    if ( found )
-    {
-        return IpsOption::MATCH;
-    }
-    else
-    {
-        return IpsOption::NO_MATCH;
-    }
+    return found ? IpsOption::MATCH : IpsOption::NO_MATCH;
 }
 
 //-------------------------------------------------------------------------
@@ -607,6 +654,12 @@ static const Parameter s_params[] =
     { "within", Parameter::PT_STRING, nullptr, nullptr,
       "var or maximum number of bytes to search from cursor" },
 
+    { "width", Parameter::PT_ENUM, "8|16|32", "8",
+      "char width to convert to" },
+
+    { "endian", Parameter::PT_ENUM, "big|little", "big",
+      "specify big/little endian for wide string conversions" },
+
     { nullptr, Parameter::PT_MAX, nullptr, nullptr, nullptr }
 };
 
@@ -653,12 +706,32 @@ ContentData* ContentModule::get_data()
 
 bool ContentModule::begin(const char*, int, SnortConfig*)
 {
+    delete cd;
     cd = new ContentData();
     return true;
 }
 
 bool ContentModule::end(const char*, int, SnortConfig*)
 {
+    if ( cd->char_width > 1 )
+    {
+        // An endian flip of a single byte is just an offset
+        int endian_offset = cd->little_endian ? 0 : cd->char_width - 1;
+
+        char* temp = new char[cd->char_width * cd->pmd.pattern_size]();
+
+        for ( unsigned i = 0; i < cd->pmd.pattern_size; i++ )
+        {
+            temp[(i * cd->char_width) + endian_offset] = cd->pmd.pattern_buf[i];
+        }
+
+        delete[] cd->pmd.pattern_buf;
+        cd->pmd.pattern_buf = temp;
+        cd->pmd.pattern_size *= cd->char_width;
+        cd->pmd.fp_length *= cd->char_width;
+        cd->pmd.fp_offset *= cd->char_width;
+    }
+
     if ( (int)cd->pmd.pattern_size <= cd->pmd.fp_offset )
     {
         ParseError(
@@ -689,9 +762,22 @@ bool ContentModule::end(const char*, int, SnortConfig*)
 
     if ( cd->pmd.is_negated() )
     {
+        if (cd->pmd.fp_length || cd->pmd.fp_offset)
+        {
+            ParseWarning(WARN_RULES,
+                "Fast pattern constraints for negated "
+                "content will be ignored");
+
+            cd->pmd.fp_length = cd->pmd.pattern_size;
+            cd->pmd.fp_offset = 0;
+        }
+
         cd->pmd.last_check = (PmdLastCheck*)snort_calloc(
             ThreadConfig::get_instance_max(), sizeof(*cd->pmd.last_check));
     }
+
+    if ( cd->pmd.depth == 0 and cd->depth_var == IPS_OPTIONS_NO_VAR )
+        cd->depth_configured = false;
 
     return true;
 }
@@ -729,6 +815,26 @@ bool ContentModule::set(const char*, Value& v, SnortConfig*)
         cd->pmd.fp_length = v.get_uint16();
         cd->pmd.set_fast_pattern();
     }
+    else if ( v.is("width") )
+    {
+        switch ( v.get_uint8() )
+        {
+        case 0:  // "8"
+            cd->char_width = 1;
+            break;
+        case 1:  // "16"
+            cd->char_width = 2;
+            break;
+        case 2:  // "32"
+            cd->char_width = 4;
+            break;
+        }
+    }
+    else if ( v.is("endian") )
+    {
+        cd->little_endian = v.get_uint8() == 1;
+    }
+
     return true;
 }
 
@@ -746,7 +852,7 @@ static void mod_dtor(Module* m)
     delete m;
 }
 
-static IpsOption* content_ctor(Module* p, OptTreeNode*)
+static IpsOption* content_ctor(Module* p, IpsInfo&)
 {
     ContentModule* m = (ContentModule*)p;
     ContentData* cd = m->get_data();
@@ -783,15 +889,13 @@ static const IpsApi content_api =
     nullptr
 };
 
-// FIXIT-L need boyer_moore.cc funcs but they
-// aren't otherwise called
-//#ifdef BUILDING_SO
-//SO_PUBLIC const BaseApi* snort_plugins[] =
-//{
-//    &content_api.base,
-//    nullptr
-//};
-//#else
-const BaseApi* ips_content = &content_api.base;
-//#endif
+#ifdef BUILDING_SO
+SO_PUBLIC const BaseApi* snort_plugins[] =
+#else
+const BaseApi* ips_content[] =
+#endif
+{
+    &content_api.base,
+    nullptr
+};
 

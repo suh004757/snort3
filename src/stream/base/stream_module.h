@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -21,11 +21,16 @@
 #ifndef STREAM_MODULE_H
 #define STREAM_MODULE_H
 
+#include <map>
+
 #include "flow/flow_config.h"
 #include "flow/flow_control.h"
+#include "framework/decode_data.h"
 #include "framework/module.h"
 #include "main/analyzer.h"
 #include "main/reload_tuner.h"
+#include "protocols/packet.h"
+#include "time/packet_time.h"
 
 namespace snort
 {
@@ -36,6 +41,15 @@ struct SnortConfig;
 extern THREAD_LOCAL snort::ProfileStats s5PerfStats;
 extern THREAD_LOCAL class FlowControl* flow_con;
 extern THREAD_LOCAL const snort::Trace* stream_trace;
+
+static const std::map<std::string, PktType> protocol_to_type =
+{
+    {"TCP", PktType::TCP},
+    {"UDP", PktType::UDP},
+    {"IP", PktType::IP},
+    {"ICMP", PktType::ICMP},
+};
+
 
 #ifdef DEBUG_MSGS
 enum
@@ -56,12 +70,14 @@ struct BaseStats
 {
      PegCount flows;
      PegCount prunes;
-     PegCount timeout_prunes;
+     PegCount max_flow_prunes;
+     PegCount protocol_timeout_prunes;
      PegCount excess_prunes;
      PegCount uni_prunes;
      PegCount memcap_prunes;
      PegCount ha_prunes;
      PegCount stale_prunes;
+     PegCount closed_prunes;
      PegCount expected_flows;
      PegCount expected_realized;
      PegCount expected_pruned;
@@ -74,8 +90,33 @@ struct BaseStats
      PegCount reload_allowed_flow_deletes;
      PegCount reload_blocked_flow_deletes;
      PegCount reload_offloaded_flow_deletes;
+     PegCount ip_timeout_prunes;
+     PegCount tcp_timeout_prunes;
+     PegCount udp_timeout_prunes;
+     PegCount icmp_timeout_prunes;
+     PegCount user_timeout_prunes;
+     PegCount file_timeout_prunes;
+     PegCount pdu_timeout_prunes;  
+     PegCount ip_memcap_prunes;
+     PegCount tcp_memcap_prunes;
+     PegCount udp_memcap_prunes;
+     PegCount icmp_memcap_prunes;
+     PegCount user_memcap_prunes;
+     PegCount file_memcap_prunes;
+     PegCount pdu_memcap_prunes;
+     PegCount allowlist_memcap_prunes;
+     PegCount ip_eof_prunes;
+     PegCount tcp_eof_prunes;
+     PegCount udp_eof_prunes;
+     PegCount icmp_eof_prunes;
+     PegCount user_eof_prunes;
+     PegCount file_eof_prunes;
+     PegCount pdu_eof_prunes;
+     PegCount allowlist_eof_prunes;
+     PegCount excess_to_allowlist;
 
      // Keep the NOW stats at the bottom as it requires special sum_stats logic
+     PegCount allowlist_flows;
      PegCount current_flows;
      PegCount uni_flows;
      PegCount uni_ip_flows;
@@ -93,7 +134,9 @@ struct StreamModuleConfig
     unsigned footprint = 0;
 #endif
     uint32_t held_packet_timeout = 1000;  // in milliseconds
-
+    int hs_timeout = -1;
+    bool drop_stale_packets = false;
+    
     void show() const;
 };
 
@@ -102,9 +145,13 @@ class StreamReloadResourceManager : public snort::ReloadResourceTuner
 public:
     StreamReloadResourceManager() = default;
 
+    const char* name() const override
+    { return "StreamReloadResourceManager"; }
     bool tinit() override;
     bool tune_packet_context() override;
     bool tune_idle_context() override;
+
+    void report_progress() override;
 
     bool initialize(const StreamModuleConfig&);
 
@@ -121,6 +168,8 @@ public:
     explicit HPQReloadTuner(uint32_t packet_timeout) : held_packet_timeout(packet_timeout) { }
     ~HPQReloadTuner() override = default;
 
+    const char* name() const override
+    { return "HPQReloadTuner"; }
     bool tinit() override;
     bool tune_packet_context() override;
     bool tune_idle_context() override;
@@ -134,9 +183,12 @@ class StreamUnloadReloadResourceManager : public snort::ReloadResourceTuner
 public:
     StreamUnloadReloadResourceManager() = default;
 
+    const char* name() const override
+    { return "StreamUnloadReloadResourceManager"; }
     bool tinit() override;
     bool tune_packet_context() override;
     bool tune_idle_context() override;
+    void report_progress() override;
 
 private:
     bool tune_resources(unsigned work_limit);
@@ -151,6 +203,7 @@ public:
     bool set(const char*, snort::Value&, snort::SnortConfig*) override;
     bool end(const char*, int, snort::SnortConfig*) override;
 
+    const snort::Command* get_commands() const override;
     const PegInfo* get_pegs() const override;
     PegCount* get_counts() const override;
     snort::ProfileStats* get_profile() const override;
@@ -159,9 +212,8 @@ public:
     unsigned get_gid() const override;
     const snort::RuleMap* get_rules() const override;
 
-    void prep_counts() override;
+    void prep_counts(bool dump_stats) override;
     void sum_stats(bool) override;
-    void show_stats() override;
     void reset_stats() override;
 
     bool counts_need_prep() const override
@@ -178,8 +230,6 @@ private:
 };
 
 extern void base_prep();
-extern void base_sum();
-extern void base_stats();
-extern void base_reset(bool reset_all=true);
+extern void base_reset();
 
 #endif

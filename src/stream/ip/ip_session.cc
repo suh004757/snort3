@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -45,7 +45,7 @@ const PegInfo ip_pegs[] =
     { CountType::SUM, "total_bytes", "total number of bytes processed" },
     { CountType::SUM, "total_frags", "total fragments" },
     { CountType::NOW, "current_frags", "current fragments" },
-    { CountType::SUM, "max_frags", "max fragments" },
+    { CountType::MAX, "max_frags", "max fragments" },
     { CountType::SUM, "reassembled", "reassembled datagrams" },
     { CountType::SUM, "discards", "fragments discarded" },
     { CountType::SUM, "frag_timeouts", "datagrams abandoned" },
@@ -79,7 +79,9 @@ static void IpSessionCleanup(Flow* lws, FragTracker* tracker)
         d->cleanup(tracker);
     }
 
-    ip_stats.released++;
+    if ( lws->ssn_state.session_flags & SSNFLAG_SEEN_SENDER )
+        ip_stats.released++;
+
     lws->restart();
 }
 
@@ -172,12 +174,13 @@ bool IpSession::setup(Packet* p)
 
 int IpSession::process(Packet* p)
 {
-    Profile profile(ip_perf_stats);
+    Profile profile(ip_perf_stats); // cppcheck-suppress unreadVariable
 
     if ( Stream::expired_flow(flow, p) )
     {
         ip_stats.timeouts++;
         IpSessionCleanup(flow, &tracker);
+        ip_stats.created++;
 
 #ifdef ENABLE_EXPECTED_IP
         if ( Stream::expected_flow(flow, p) )
@@ -254,29 +257,36 @@ public:
 
 TEST_CASE("IP Session", "[ip_session]")
 {
-    Flow lws;
+    Flow* lws = new Flow();
     Packet p(false);
     DAQ_PktHdr_t dh = {};
     p.pkth = &dh;
+    InspectionPolicy ins;
+    set_inspection_policy(&ins);
+    NetworkPolicy net;
+    set_network_policy(&net);
 
     SECTION("update_session without inspector")
     {
-        lws.ssn_server = nullptr;
+        lws->ssn_server = nullptr;
 
-        update_session(&p, &lws);
-        CHECK(lws.expire_time == 0);
+        update_session(&p, lws);
+        CHECK(lws->expire_time == 0);
     }
 
     SECTION("update_session with inspector")
     {
         StreamIpConfig* sic = new StreamIpConfig;
         sic->session_timeout = 360;
-        lws.set_default_session_timeout(sic->session_timeout, true);
+        lws->set_default_session_timeout(sic->session_timeout, true);
         StreamIp si(sic);
-        lws.ssn_server = &si;
+        lws->ssn_server = &si;
 
-        update_session(&p, &lws);
-        CHECK(lws.expire_time == 360);
+        update_session(&p, lws);
+        CHECK(lws->expire_time == 360);
+        lws->ssn_server = nullptr;
     }
+
+    delete lws;
 }
 #endif

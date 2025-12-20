@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -50,19 +50,23 @@
 
 #include "detection/detection_engine.h"
 #include "detection/rules.h"
+#include "framework/data_bus.h"
 #include "log/log.h"
+#include "packet_io/packet_tracer.h"
 #include "profiler/profiler.h"
 #include "protocols/eth.h"
 #include "pub_sub/intrinsic_event_ids.h"
+#include "pub_sub/stream_event_ids.h"
+#include "stream/stream.h"
 
 #include "stream_tcp.h"
 #include "tcp_ha.h"
 #include "tcp_module.h"
 #include "tcp_normalizers.h"
-#include "tcp_reassemblers.h"
 #include "tcp_segment_node.h"
 #include "tcp_state_machine.h"
 #include "tcp_trace.h"
+#include "trace/trace_api.h"
 
 using namespace snort;
 
@@ -78,13 +82,10 @@ void TcpSession::sterm()
     TcpSegmentNode::clear();
 }
 
-TcpSession::TcpSession(Flow* f) : TcpStreamSession(f)
+TcpSession::TcpSession(Flow* f)
+    : Session(f), client(true), server(false)
 {
     tsm = TcpStateMachine::get_instance();
-    splitter_init = false;
-
-    client.session = this;
-    server.session = this;
     tcpStats.instantiated++;
 }
 
@@ -95,10 +96,9 @@ TcpSession::~TcpSession()
 
 bool TcpSession::setup(Packet*)
 {
-    client.init_tcp_state();
-    server.init_tcp_state();
-    lws_init = tcp_init = false;
-    generate_3whs_alert = true;
+    client.init_tcp_state(this);
+    server.init_tcp_state(this);
+    tcp_init = false;
     cleaning = false;
     splitter_init = false;
 
@@ -111,6 +111,7 @@ bool TcpSession::setup(Packet*)
 
     tcp_config = get_tcp_cfg(flow->ssn_server);
     flow->set_default_session_timeout(tcp_config->session_timeout, false);
+    flow->set_idle_timeout(tcp_config->embryonic_timeout);
     set_os_policy();
 
     SESSION_STATS_ADD(tcpStats)
@@ -118,7 +119,6 @@ bool TcpSession::setup(Packet*)
     return true;
 }
 
-// FIXIT-M once TcpReassembler interface is abstract class move this to base class
 void TcpSession::restart(Packet* p)
 {
     // sanity check since this is called externally
@@ -130,7 +130,7 @@ void TcpSession::restart(Packet* p)
     TcpStreamTracker* talker;
     TcpStreamTracker* listener;
 
-    if (p->is_from_server())
+    if ( p->is_from_server() )
     {
         talker = &server;
         listener = &client;
@@ -144,11 +144,17 @@ void TcpSession::restart(Packet* p)
         listener = &server;
     }
 
-    if (p->dsize > 0)
-        listener->reassembler.flush_on_data_policy(p);
+    if ( talker->midstream_initial_ack_flush )
+    {
+        talker->midstream_initial_ack_flush = false;
+        talker->reassembler->eval_flush_policy_on_data(p);
+    }
 
-    if (p->ptrs.tcph->is_ack())
-        talker->reassembler.flush_on_ack_policy(p);
+    if ( p->dsize > 0 )
+        listener->reassembler->eval_flush_policy_on_data(p);
+
+    if ( p->ptrs.tcph->is_ack() )
+        talker->reassembler->eval_flush_policy_on_ack(p);
 
     tcpStats.restarts++;
 }
@@ -160,55 +166,29 @@ void TcpSession::clear_session(bool free_flow_data, bool flush_segments, bool re
 {
     assert(!p or p->flow == flow);
     if ( !tcp_init )
-    {
-        if ( lws_init )
-            tcpStats.no_pickups++;
         return;
-    }
 
-    lws_init = false;
     tcp_init = false;
     tcpStats.released++;
 
-    if ( flush_segments )
-    {
-        client.reassembler.flush_queued_segments(flow, true, p);
-        server.reassembler.flush_queued_segments(flow, true, p);
-    }
+    if ( is_data_transferred_asymmetrically() and free_flow_data )
+        tcpStats.asymmetric_flows++;
 
-    if ( p )
-    {
-        client.finalize_held_packet(p);
-        server.finalize_held_packet(p);
-    }
-    else
-    {
-        client.finalize_held_packet(flow);
-        server.finalize_held_packet(flow);
-    }
-
-    client.reassembler.purge_segment_list();
-    server.reassembler.purge_segment_list();
-
+    client.clear_tracker(flow, p, flush_segments, restart);
+    server.clear_tracker(flow, p, flush_segments, restart);
     update_perf_base_state(TcpStreamTracker::TCP_CLOSED);
+    tel.log_internal_event(SESSION_EVENT_CLEAR);
 
     if ( restart )
-    {
         flow->restart(free_flow_data);
-        client.reassembler.reset_paf();
-        server.reassembler.reset_paf();
-    }
     else
-    {
         flow->clear(free_flow_data);
-        client.reassembler.clear_paf();
-        server.reassembler.clear_paf();
-    }
+}
 
-    set_splitter(true, nullptr);
-    set_splitter(false, nullptr);
-
-    tel.log_internal_event(SESSION_EVENT_CLEAR);
+bool TcpSession::is_data_transferred_asymmetrically() const
+{
+    return !flow->two_way_traffic()
+        && (client.seglist.data_was_queued() != server.seglist.data_was_queued());
 }
 
 void TcpSession::update_perf_base_state(char newState)
@@ -296,214 +276,44 @@ void TcpSession::update_perf_base_state(char newState)
         DataBus::publish(intrinsic_pub_id, IntrinsicEventIds::FLOW_STATE_CHANGE, nullptr, flow);
 }
 
-bool TcpSession::flow_exceeds_config_thresholds(TcpSegmentDescriptor& tsd)
+void TcpSession::check_flow_missed_3whs()
 {
-    TcpStreamTracker* listener = tsd.get_listener();
-
-    if ( listener->get_flush_policy() == STREAM_FLPOLICY_IGNORE )
-        return true;
-
-    // FIXIT-M any discards must be counted and in many cases alerted as well
-    // (count all but alert at most once per flow)
-    // three cases in this function; look for others
-    if ( ( tcp_config->flags & STREAM_CONFIG_NO_ASYNC_REASSEMBLY ) && !flow->two_way_traffic() )
-        return true;
-
-    if ( tcp_config->max_consec_small_segs )
-    {
-        if ( tsd.get_len() >= tcp_config->max_consec_small_seg_size )
-            listener->small_seg_count = 0;
-
-        else if ( ++listener->small_seg_count == tcp_config->max_consec_small_segs )
-            tel.set_tcp_event(EVENT_MAX_SMALL_SEGS_EXCEEDED);
-    }
-
-    if ( tcp_config->max_queued_bytes )
-    {
-        int32_t space_left =
-            tcp_config->max_queued_bytes - listener->reassembler.get_seg_bytes_total();
-
-        if ( space_left < (int32_t)tsd.get_len() )
-        {
-            tcpStats.exceeded_max_bytes++;
-            bool inline_mode = tsd.is_nap_policy_inline();
-            bool ret_val = true;
-
-            if ( space_left > 0 )
-                ret_val = !inline_mode; // For partial trim, reassemble only if we can force an inject
-            else
-                space_left = 0;
-
-            if ( inline_mode )
-            {
-                if ( listener->max_queue_exceeded == MQ_NONE )
-                {
-                    listener->max_queue_seq_nxt = tsd.get_seq() + space_left;
-                    listener->max_queue_exceeded = MQ_BYTES;
-                }
-                else
-                    (const_cast<tcp::TCPHdr*>(tsd.get_pkt()->ptrs.tcph))->set_seq(listener->max_queue_seq_nxt);
-            }
-            listener->normalizer.trim_win_payload(tsd, space_left, inline_mode);
-            return ret_val;
-        }
-        else if ( listener->max_queue_exceeded == MQ_BYTES )
-            listener->max_queue_exceeded = MQ_NONE;
-    }
-
-    if ( tcp_config->max_queued_segs )
-    {
-        if ( listener->reassembler.get_seg_count() + 1 > tcp_config->max_queued_segs )
-        {
-            tcpStats.exceeded_max_segs++;
-            bool inline_mode = tsd.is_nap_policy_inline();
-
-            if ( inline_mode )
-            {
-                if ( listener->max_queue_exceeded == MQ_NONE )
-                {
-                    listener->max_queue_seq_nxt = tsd.get_seq();
-                    listener->max_queue_exceeded = MQ_SEGS;
-                }
-                else
-                    (const_cast<tcp::TCPHdr*>(tsd.get_pkt()->ptrs.tcph))->set_seq(listener->max_queue_seq_nxt);
-            }
-            listener->normalizer.trim_win_payload(tsd, 0, inline_mode);
-            return true;
-        }
-        else if ( listener->max_queue_exceeded == MQ_SEGS )
-            listener->max_queue_exceeded = MQ_NONE;
-    }
-
-    return false;
-}
-
-void TcpSession::process_tcp_stream(TcpSegmentDescriptor& tsd)
-{
-    if ( tsd.are_packet_flags_set(PKT_IGNORE) )
+    if ( flow->two_way_traffic() )
         return;
 
-    set_packet_header_foo(tsd);
-
-    if ( flow_exceeds_config_thresholds(tsd) )
-        return;
-
-    TcpStreamTracker* listener = tsd.get_listener();
-
-    listener->reassembler.queue_packet_for_reassembly(tsd);
-
-    // Alert if overlap limit exceeded
-    if ( (tcp_config->overlap_limit)
-        && (listener->reassembler.get_overlap_count() > tcp_config->overlap_limit) )
-    {
-        tel.set_tcp_event(EVENT_EXCESSIVE_OVERLAP);
-        listener->reassembler.set_overlap_count(0);
-    }
-}
-
-void TcpSession::update_stream_order(const TcpSegmentDescriptor& tsd, bool aligned)
-{
-    TcpStreamTracker* listener = tsd.get_listener();
-
-    switch ( listener->order )
-    {
-    case 0:
-        if ( aligned )
-            tsd.set_packet_flags(PKT_STREAM_ORDER_OK);
-        else
-            listener->order = 1;
-        break;
-
-    case 1:
-        if ( aligned )
-        {
-            tsd.set_packet_flags(PKT_STREAM_ORDER_OK);
-            listener->order = 2;
-        }
-        break;
-
-    default:
-        if ( aligned )
-            tsd.set_packet_flags(PKT_STREAM_ORDER_OK);
-
-        else
-        {
-            if ( !(flow->get_session_flags() & SSNFLAG_STREAM_ORDER_BAD) )
-                flow->set_session_flags(SSNFLAG_STREAM_ORDER_BAD);
-            tsd.set_packet_flags(PKT_STREAM_ORDER_BAD);
-         }
-    }
-}
-
-int TcpSession::process_tcp_data(TcpSegmentDescriptor& tsd)
-{
-    TcpStreamTracker* listener = tsd.get_listener();
-    const tcp::TCPHdr* tcph = tsd.get_tcph();
-    uint32_t seq = tsd.get_seq();
-
-    if ( tcph->is_syn() )
-        seq++;
-
-    /* we're aligned, so that's nice anyway */
-    if (seq == listener->rcv_nxt)
-    {
-        /* check if we're in the window */
-        if ( tcp_config->policy != StreamPolicy::OS_PROXY
-            and listener->normalizer.get_stream_window(tsd) == 0 )
-        {
-            listener->normalizer.trim_win_payload(tsd);
-            return STREAM_UNALIGNED;
-        }
-
-        /* move the ack boundary up, this is the only way we'll accept data */
-        // FIXIT-L for ips, must move all the way to first hole or right end
-        listener->rcv_nxt = tsd.get_end_seq();
-
-        if ( tsd.is_data_segment() )
-        {
-            update_stream_order(tsd, true);
-            process_tcp_stream(tsd);
-            return STREAM_ALIGNED;
-        }
-    }
-    else
-    {
-        // pkt is out of order, do some target-based shizzle here...
-        // NO, we don't want to simply bail.  Some platforms favor unack'd dup data over the
-        // original data.  Let the reassembly policy decide how to handle the overlapping data.
-        // See HP, Solaris, et al. for those that favor duplicate data over the original in
-        // some cases.
-
-        /* check if we're in the window */
-        if ( tcp_config->policy != StreamPolicy::OS_PROXY
-            and listener->normalizer.get_stream_window(tsd) == 0 )
-        {
-            listener->normalizer.trim_win_payload(tsd);
-            return STREAM_UNALIGNED;
-        }
-        if ( tsd.is_data_segment() )
-        {
-            update_stream_order(tsd, false);
-            process_tcp_stream(tsd);
-        }
-    }
-
-    return STREAM_UNALIGNED;
+    client.normalizer.init(Normalizer::Policy::MISSED_3WHS, this, &client, &server);
+    server.normalizer.init(Normalizer::Policy::MISSED_3WHS, this, &server, &client);
 }
 
 void TcpSession::set_os_policy()
 {
-    StreamPolicy client_os_policy = flow->ssn_policy ?
-        static_cast<StreamPolicy>( flow->ssn_policy ) : tcp_config->policy;
+    assert(tcp_config->policy <= Normalizer::Policy::OS_VISTA);
 
-    StreamPolicy server_os_policy = flow->ssn_policy ?
-        static_cast<StreamPolicy>( flow->ssn_policy ) : tcp_config->policy;
+    Normalizer::Policy client_norm_policy = flow->ssn_policy ?
+        static_cast<Normalizer::Policy>( flow->ssn_policy ) : tcp_config->policy;
 
-    client.normalizer.init(client_os_policy, this, &client, &server);
-    server.normalizer.init(server_os_policy, this, &server, &client);
+    Normalizer::Policy server_norm_policy = flow->ssn_policy ?
+        static_cast<Normalizer::Policy>( flow->ssn_policy ) : tcp_config->policy;
 
-    client.reassembler.init(this, &client, client_os_policy, false);
-    server.reassembler.init(this, &server, server_os_policy, true);
+    client.normalizer.init(client_norm_policy, this, &client, &server);
+    server.normalizer.init(server_norm_policy, this, &server, &client);
+
+    Overlap::Policy client_overlap_policy;
+    Overlap::Policy server_overlap_policy;
+
+    if ( Normalize_GetMode(NORM_TCP_IPS) == NORM_MODE_ON )
+    {
+        client_overlap_policy = Overlap::Policy::FIRST;
+        server_overlap_policy = Overlap::Policy::FIRST;
+    }
+    else
+    {
+        client_overlap_policy =  static_cast<Overlap::Policy>( client_norm_policy );
+        server_overlap_policy =  static_cast<Overlap::Policy>( server_norm_policy );
+    }
+
+    client.seglist.init(this, &client, client_overlap_policy);
+    server.seglist.init(this, &server, server_overlap_policy);
 }
 
 // FIXIT-M this is no longer called (but should be)
@@ -567,8 +377,8 @@ void TcpSession::update_timestamp_tracking(TcpSegmentDescriptor& tsd)
     TcpStreamTracker* talker = tsd.get_talker();
 
     talker->set_tf_flags(listener->normalizer.get_timestamp_flags());
-    if (listener->normalizer.handling_timestamps()
-        && SEQ_EQ(listener->rcv_nxt, tsd.get_seq()))
+    if ( listener->normalizer.handling_timestamps()
+        && SEQ_EQ(listener->rcv_nxt, tsd.get_seq()) )
     {
         talker->set_ts_last_packet(tsd.get_packet_timestamp());
         talker->set_ts_last(tsd.get_timestamp());
@@ -607,24 +417,19 @@ bool TcpSession::handle_syn_on_reset_session(TcpSegmentDescriptor& tsd)
         }
         else if ( tcph->is_syn_only() )
         {
-            flow->ssn_state.direction = FROM_CLIENT;
             flow->set_ttl(tsd.get_pkt(), true);
             init_session_on_syn(tsd);
             tcpStats.resyns++;
-            listener->normalizer.ecn_tracker(tcph, tcp_config->require_3whs());
+            listener->normalizer.ecn_tracker(tcph);
             flow->update_session_flags(SSNFLAG_SEEN_CLIENT);
         }
         else if ( tcph->is_syn_ack() )
         {
-            if ( tcp_config->midstream_allowed(tsd.get_pkt()) )
-            {
-                flow->ssn_state.direction = FROM_SERVER;
-                flow->set_ttl(tsd.get_pkt(), false);
-                init_session_on_synack(tsd);
-                tcpStats.resyns++;
-            }
+            flow->set_ttl(tsd.get_pkt(), false);
+            init_session_on_synack(tsd);
+            tcpStats.resyns++;
 
-            listener->normalizer.ecn_tracker(tcph, tcp_config->require_3whs());
+            listener->normalizer.ecn_tracker(tcph);
             flow->update_session_flags(SSNFLAG_SEEN_SERVER);
         }
     }
@@ -669,34 +474,48 @@ void TcpSession::handle_data_on_syn(TcpSegmentDescriptor& tsd)
 
     if ( !listener->normalizer.trim_syn_payload(tsd) )
     {
+        // skip the byte in sequence space for SYN...data starts at the next byte
+        tsd.update_seq(1);
         handle_data_segment(tsd);
         tel.set_tcp_event(EVENT_DATA_ON_SYN);
     }
 }
 
-void TcpSession::update_session_on_rst(TcpSegmentDescriptor& tsd, bool flush)
+void TcpSession::update_session_on_rst(
+    TcpSegmentDescriptor& tsd, bool flush, TcpStreamTracker::TcpState next_state)
 {
-    Packet* p = tsd.get_pkt();
-
     if ( flush )
     {
+        Packet* p = tsd.get_pkt();
+
         flush_listener(p, true);
         flush_talker(p, true);
         set_splitter(true, nullptr);
         set_splitter(false, nullptr);
     }
+    
+    TcpStreamTracker* listener = tsd.get_listener();
+    listener->normalizer.trim_rst_payload(tsd);
 
+    if ( listener->normalizer.is_tcp_ips_enabled() )
+        listener->set_tcp_state(next_state);
+
+    update_perf_base_state(TcpStreamTracker::TCP_CLOSING);
+    set_pkt_action_flag(ACTION_RST);
+    flow->set_session_flags(SSNFLAG_RESET);
+
+    // RST is valid, update the talker's TCP state 
     tsd.get_talker()->update_on_rst_sent();
 }
 
-void TcpSession::update_paws_timestamps(TcpSegmentDescriptor& tsd)
+void TcpSession::update_paws_timestamps(const TcpSegmentDescriptor& tsd)
 {
     TcpStreamTracker* listener = tsd.get_listener();
     TcpStreamTracker* talker = tsd.get_talker();
 
     if ( no_ack_mode_enabled() )
-    { 
-        talker->set_ts_last(0); 
+    {
+        talker->set_ts_last(0);
     }
     else if ( listener->normalizer.handling_timestamps()
         && SEQ_EQ(listener->r_win_base, tsd.get_seq()) )
@@ -710,12 +529,12 @@ void TcpSession::update_paws_timestamps(TcpSegmentDescriptor& tsd)
     }
 }
 
-void TcpSession::check_for_session_hijack(TcpSegmentDescriptor& tsd)
+void TcpSession::check_for_session_hijack(const TcpSegmentDescriptor& tsd)
 {
     TcpStreamTracker* listener = tsd.get_listener();
     TcpStreamTracker* talker = tsd.get_talker();
 
-    Packet* p = tsd.get_pkt();
+    const Packet* p = tsd.get_pkt();
     if ( !(p->pkth->flags & DAQ_PKT_FLAG_PRE_ROUTING) )
     {
         if ( p->is_eth() )
@@ -755,6 +574,9 @@ void TcpSession::check_for_session_hijack(TcpSegmentDescriptor& tsd)
 
 bool TcpSession::check_for_window_slam(TcpSegmentDescriptor& tsd)
 {
+    if ( Stream::is_midstream(tsd.get_flow()) or !flow->two_way_traffic() )
+        return false;
+
     TcpStreamTracker* listener = tsd.get_listener();
 
     if ( tcp_config->max_window && (tsd.get_wnd() > tcp_config->max_window) )
@@ -767,8 +589,7 @@ bool TcpSession::check_for_window_slam(TcpSegmentDescriptor& tsd)
     }
     else if ( tsd.is_packet_from_client() && (tsd.get_wnd() <= SLAM_MAX)
         && (tsd.get_ack() == listener->get_iss() + 1)
-        && !(tsd.get_tcph()->is_fin() || tsd.get_tcph()->is_rst())
-        && !(flow->get_session_flags() & SSNFLAG_MIDSTREAM))
+        && !(tsd.get_tcph()->is_fin() || tsd.get_tcph()->is_rst()) )
     {
         /* got a window slam alert! */
         tel.set_tcp_event(EVENT_WINDOW_SLAM);
@@ -782,22 +603,139 @@ bool TcpSession::check_for_window_slam(TcpSegmentDescriptor& tsd)
 
 void TcpSession::mark_packet_for_drop(TcpSegmentDescriptor& tsd)
 {
-
     tsd.get_listener()->normalizer.packet_dropper(tsd, NORM_TCP_BLOCK);
     set_pkt_action_flag(ACTION_BAD_PKT);
 }
 
-void TcpSession::handle_data_segment(TcpSegmentDescriptor& tsd)
+bool TcpSession::check_reassembly_queue_thresholds(TcpSegmentDescriptor& tsd, TcpStreamTracker* listener)
+{
+    if ( !listener->seglist.head )
+        return false;
+
+    bool inline_mode = tsd.is_nap_policy_inline();
+
+    if ( tcp_config->max_queued_bytes )
+    {
+        int32_t space_left =
+            tcp_config->max_queued_bytes - listener->seglist.get_seg_bytes_total();
+
+        if ( space_left < (int32_t)tsd.get_len() )
+        {
+            // if this packet fits within the current queue limit window then it's good
+            if ( listener->seglist.segment_within_seglist_window(tsd) )
+                return false;
+
+            tcpStats.exceeded_max_bytes++;
+
+            if ( is_hole_present(listener, tsd.get_pkt()) )
+                tcpStats.max_bytes_exceeded_hole++;
+
+            // if this is an asymmetric flow then skip over any seglist holes
+            // and flush to free up seglist space
+            if ( !tsd.get_pkt()->flow->two_way_traffic() )
+            {
+                space_left = listener->kickstart_asymmetric_flow(tsd, tcp_config->max_queued_bytes);
+                if ( space_left >= (int32_t)tsd.get_len() )
+                    return false;
+            }
+
+            bool ret_val = true;
+
+            if ( space_left > 0 )
+                ret_val = !inline_mode; // For partial trim, reassemble only if we can force an inject
+            else
+                space_left = 0;
+
+            if ( inline_mode || listener->normalizer.get_trim_win() == NORM_MODE_ON )
+            {
+                // FIXIT-M - only alert once per threshold exceeded event
+                tel.set_tcp_event(EVENT_MAX_QUEUED_BYTES_EXCEEDED);
+                listener->seglist.print_stream_state(tsd.get_talker());
+                listener->normalizer.log_drop_reason(tsd, inline_mode, "stream",
+                    "stream_tcp: Flow exceeded the configured max byte threshold (" + std::to_string(tcp_config->max_queued_bytes) +
+                    "). You may want to adjust the 'max_bytes' parameter in the NAP policy"
+                    " to a higher value, or '0' for unlimited.\n");
+            }
+
+            listener->normalizer.trim_win_payload(tsd, space_left, inline_mode);
+            return ret_val;
+        }
+    }
+
+    if ( tcp_config->max_queued_segs )
+    {
+        if ( listener->seglist.get_seg_count() + 1 > tcp_config->max_queued_segs )
+        {
+            // if this packet fits within the current queue limit window then it's good
+            if ( listener->seglist.segment_within_seglist_window(tsd) )
+                return false;
+
+            tcpStats.exceeded_max_segs++;
+
+            if ( is_hole_present(listener, tsd.get_pkt()) )
+                tcpStats.max_segs_exceeded_hole++;
+
+            // if this is an asymmetric flow then skip over any seglist holes
+            // and flush to free up seglist space
+            if ( !tsd.get_pkt()->flow->two_way_traffic() )
+            {
+                listener->kickstart_asymmetric_flow(tsd, tcp_config->max_queued_bytes);
+                if ( listener->seglist.get_seg_count() + 1 <= tcp_config->max_queued_segs )
+                    return false;
+            }
+
+            if ( inline_mode || listener->normalizer.get_trim_win() == NORM_MODE_ON)
+            {
+                // FIXIT-M - only alert once per threshold exceeded event
+                tel.set_tcp_event(EVENT_MAX_QUEUED_SEGS_EXCEEDED);
+                listener->seglist.print_stream_state(tsd.get_talker());
+                listener->normalizer.log_drop_reason(tsd, inline_mode, "stream",
+                    "stream_tcp: Flow exceeded the configured max segment threshold (" + std::to_string(tcp_config->max_queued_segs) +
+                    "). You may want to adjust the 'max_segments' parameter in the NAP policy"
+                    " to a higher value, or '0' for unlimited.\n");
+            }
+
+            listener->normalizer.trim_win_payload(tsd, 0, inline_mode);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool TcpSession::filter_packet_for_reassembly(TcpSegmentDescriptor& tsd, TcpStreamTracker* listener)
+{
+    if ( tsd.are_packet_flags_set(PKT_IGNORE) or listener->get_flush_policy() == STREAM_FLPOLICY_IGNORE )
+    {
+        listener->update_stream_order(tsd, tsd.is_packet_inorder());
+
+        if ( tsd.is_packet_inorder() )
+            listener->set_rcv_nxt(tsd.get_end_seq());
+        else if ( SEQ_GT(listener->r_win_base, listener->rcv_nxt) )
+            listener->set_rcv_nxt(listener->r_win_base); 
+
+        return false;
+    }
+
+    return !check_reassembly_queue_thresholds(tsd, listener);
+}
+
+void TcpSession::check_small_segment_threshold(const TcpSegmentDescriptor &tsd, TcpStreamTracker *listener)
+{
+    // alert if small segments threshold is exceeded
+    if ( tcp_config->max_consec_small_segs )
+    {
+        if ( tsd.get_len() >= tcp_config->max_consec_small_seg_size )
+            listener->small_seg_count = 0;
+        else if ( ++listener->small_seg_count == tcp_config->max_consec_small_segs )
+            tel.set_tcp_event(EVENT_MAX_SMALL_SEGS_EXCEEDED);
+    }
+}
+
+void TcpSession::handle_data_segment(TcpSegmentDescriptor& tsd, bool flush)
 {
     TcpStreamTracker* listener = tsd.get_listener();
-    TcpStreamTracker* talker = tsd.get_talker();
-
-    // if this session started midstream we may need to init the listener's base seq #
-    if ( listener->reinit_seg_base )
-    {
-        listener->reassembler.set_seglist_base_seq(tsd.get_seq());
-        listener->reinit_seg_base = false;
-    }
+    const TcpStreamTracker* talker = tsd.get_talker();
 
     if ( TcpStreamTracker::TCP_CLOSED != talker->get_tcp_state() )
     {
@@ -807,44 +745,57 @@ void TcpSession::handle_data_segment(TcpSegmentDescriptor& tsd)
         else
             server.set_tcp_options_len(tcp_options_len);
 
-        // FIXIT-M move this to normalizer base class, handle OS_PROXY in derived class
-        if ( tcp_config->policy != StreamPolicy::OS_PROXY )
+        tsd.set_packet_inorder(tsd.get_seq() == listener->rcv_nxt );
+
+        int rc =  listener->normalizer.apply_normalizations(tsd, tsd.get_seq(), tsd.is_packet_inorder());
+        switch ( rc )
         {
-            // drop packet if sequence num is invalid
-            if ( !listener->is_segment_seq_valid(tsd) )
+        case TcpNormalizer::NORM_OK:
+            check_small_segment_threshold(tsd, listener);
+
+            // don't queue data if we are ignoring or queue thresholds are exceeded
+            if ( filter_packet_for_reassembly(tsd, listener) )
             {
-                tcpStats.invalid_seq_num++;
-                listener->normalizer.trim_win_payload(tsd);
-                return;
+                set_packet_header_foo(tsd);
+                listener->seglist.queue_reassembly_segment(tsd);
+
+                // Alert if overlap limit exceeded
+                if ( (tcp_config->overlap_limit)
+                    && (listener->seglist.get_overlap_count() > tcp_config->overlap_limit) )
+                {
+                    tel.set_tcp_event(EVENT_EXCESSIVE_OVERLAP);
+                    listener->seglist.set_overlap_count(0);
+                }
+                
+                listener->update_stream_order(tsd, tsd.is_packet_inorder());
             }
 
-            // these normalizations can't be done if we missed setup. and
-            // window is zero in one direction until we've seen both sides.
-            if ( !(flow->get_session_flags() & SSNFLAG_MIDSTREAM) && flow->two_way_traffic() )
-            {
-                // trim to fit in listener's window and mss
-                listener->normalizer.trim_win_payload
-                    (tsd, (listener->r_win_base + listener->get_snd_wnd() - listener->rcv_nxt));
+            break;
 
-                if ( listener->get_mss() )
-                    listener->normalizer.trim_mss_payload(tsd, listener->get_mss());
+        case TcpNormalizer::NORM_TRIMMED:
+            break;
 
-                listener->normalizer.ecn_stripper(tsd);
-            }
+        case TcpNormalizer::NORM_BAD_SEQ:
+            return;
+
+        default:
+            assert(false);
+            break;
         }
-
-        process_tcp_data(tsd);
     }
 
-    listener->reassembler.flush_on_data_policy(tsd.get_pkt());
+    if ( flush )
+        listener->reassembler->eval_flush_policy_on_data(tsd.get_pkt());
+    else
+        listener->reassembler->initialize_paf();
 }
 
-TcpStreamTracker::TcpState TcpSession::get_talker_state(TcpSegmentDescriptor& tsd)
+TcpStreamTracker::TcpState TcpSession::get_talker_state(const TcpSegmentDescriptor& tsd)
 {
     return tsd.get_talker()->get_tcp_state();
 }
 
-TcpStreamTracker::TcpState TcpSession::get_listener_state(TcpSegmentDescriptor& tsd)
+TcpStreamTracker::TcpState TcpSession::get_listener_state(const TcpSegmentDescriptor& tsd)
 {
     return tsd.get_listener()->get_tcp_state();
 }
@@ -852,7 +803,7 @@ TcpStreamTracker::TcpState TcpSession::get_listener_state(TcpSegmentDescriptor& 
 void TcpSession::check_for_repeated_syn(TcpSegmentDescriptor& tsd)
 {
     TcpStreamTracker* listener = tsd.get_listener();
-    TcpStreamTracker* talker = tsd.get_talker();
+    const TcpStreamTracker* talker = tsd.get_talker();
     uint32_t action = ACTION_NOTHING;
 
     if ( !SEQ_EQ(tsd.get_seq(), talker->get_iss()) and
@@ -866,7 +817,7 @@ void TcpSession::check_for_repeated_syn(TcpSegmentDescriptor& tsd)
         action = listener->normalizer.handle_repeated_syn(tsd);
     }
 
-    if (action != ACTION_NOTHING)
+    if ( action != ACTION_NOTHING )
     {
         tel.set_tcp_event(EVENT_SYN_ON_EST);
         pkt_action_mask |= action;
@@ -885,8 +836,8 @@ void TcpSession::flush_server(Packet* p)
         return; // We'll check & clear the TF_FORCE_FLUSH next time through
 
     // Need to convert the addresses to network order
-    if ( server.reassembler.flush_stream(p, PKT_FROM_SERVER) )
-        server.reassembler.purge_flushed_ackd();
+    if ( server.reassembler->flush_stream(p, PKT_FROM_SERVER) )
+        server.reassembler->purge_flushed_ackd();
 
     server.clear_tf_flags(TF_FORCE_FLUSH);
 }
@@ -902,8 +853,8 @@ void TcpSession::flush_client(Packet* p)
     if ( p->packet_flags & PKT_REBUILT_STREAM )
         return;         // TF_FORCE_FLUSH checked & cleared next time through
 
-    if ( client.reassembler.flush_stream(p, PKT_FROM_CLIENT) )
-        client.reassembler.purge_flushed_ackd();
+    if ( client.reassembler->flush_stream(p, PKT_FROM_CLIENT) )
+        client.reassembler->purge_flushed_ackd();
 
     client.clear_tf_flags(TF_FORCE_FLUSH);
 }
@@ -915,8 +866,8 @@ void TcpSession::flush_tracker(
          return;
 
      tracker.set_tf_flags(TF_FORCE_FLUSH);
-     if ( tracker.reassembler.flush_stream(p, dir, final_flush) )
-         tracker.reassembler.purge_flushed_ackd();
+     if ( tracker.reassembler->flush_stream(p, dir, final_flush) )
+         tracker.reassembler->purge_flushed_ackd();
 
      tracker.clear_tf_flags(TF_FORCE_FLUSH);
 }
@@ -946,21 +897,19 @@ void TcpSession::flush()
     if ( !tcp_init )
         return;
 
-    //FIXIT-L Cleanup tcp_init and lws_init as they have some side effect in TcpSession::clear_session
-    lws_init = false;
+    //FIXIT-L Cleanup tcp_init has some side effect in TcpSession::clear_session
     tcp_init = false;
 
-    client.reassembler.flush_queued_segments(flow, true);
-    server.reassembler.flush_queued_segments(flow, true);
+    client.reassembler->flush_queued_segments(flow, true);
+    server.reassembler->flush_queued_segments(flow, true);
 
-    lws_init = true;
     tcp_init = true;
 }
 
 void TcpSession::set_extra_data(Packet* p, uint32_t xid)
 {
     TcpStreamTracker& st = p->ptrs.ip_api.get_src()->equals(flow->client_ip) ? server : client;
-    st.reassembler.set_xtradata_mask(st.reassembler.get_xtradata_mask() | BIT(xid));
+    st.tcp_alerts.set_xtradata_mask(st.tcp_alerts.get_xtradata_mask() | BIT(xid));
 }
 
 static inline void set_window_scale(TcpSegmentDescriptor& tsd)
@@ -1001,29 +950,32 @@ bool TcpSession::ignore_this_packet(Packet* p)
         // Don't need to process a retry packet through stream again,
         // just make sure the retransmit handler is called so that
         // we do things like update file inspection.
-        flow->call_handlers(p, false);
+        flow->call_handlers(p);
         return true;
     }
 
     if ( Stream::blocked_flow(p) )
         return true;
 
-    if ( flow->ssn_state.ignore_direction != SSN_DIR_NONE )
+    if ( flow->ssn_state.ignore_direction == SSN_DIR_BOTH )
     {
-        server.set_flush_policy(STREAM_FLPOLICY_IGNORE);
-        client.set_flush_policy(STREAM_FLPOLICY_IGNORE);
+        server.set_splitter((StreamSplitter*)nullptr);
+        client.set_splitter((StreamSplitter*)nullptr);
         return true;
     }
 
     return false;
 }
 
-void TcpSession::cleanup_session_if_expired(Packet* p)
+bool TcpSession::cleanup_session_if_expired(Packet* p)
 {
     // Check if the session is expired. Should be done before we do something with
     // the packet...Insert a packet, or handle state change SYN, FIN, RST, etc.
     if ( Stream::expired_flow(flow, p) )
     {
+        if ( PacketTracer::is_active() and p and p->ptrs.tcph )
+            PacketTracer::log("Stream TCP session expired with session flags 0x%x, flow state %hhu, and seq %u\n",
+                flow->get_session_flags(), static_cast<uint8_t>(flow->flow_state), p->ptrs.tcph->seq());
         /* Session is timed out, if also reset then restart, otherwise clear */
         if ( flow->get_session_flags() & SSNFLAG_RESET )
             clear_session(true, true, true, p);
@@ -1032,29 +984,35 @@ void TcpSession::cleanup_session_if_expired(Packet* p)
 
         tcpStats.timeouts++;
         TcpHAManager::process_deletion(*flow);
+
+        return true;
     }
+    return false;
 }
 
-void TcpSession::precheck(Packet* p)
+bool TcpSession::precheck(Packet* p)
 {
     // Check if the session is expired. Should be done before we do something with
     // the packet...Insert a packet, or handle state change SYN, FIN, RST, etc.
-    cleanup_session_if_expired(p);
+    return !cleanup_session_if_expired(p);
 }
 
 void TcpSession::init_tcp_packet_analysis(TcpSegmentDescriptor& tsd)
 {
-    if ( !splitter_init and tsd.is_data_segment() and
-        (tcp_init or is_midstream_allowed(tsd)) )
+    if ( !splitter_init and tsd.is_data_segment() )
     {
-        if ( !(tcp_config->flags & STREAM_CONFIG_NO_REASSEMBLY) )
+        if ( !(tcp_config->flags & STREAM_CONFIG_NO_REASSEMBLY) and
+                !(tsd.get_flow()->flags.disable_reassembly_by_ips) )
         {
             client.set_splitter(tsd.get_flow());
             server.set_splitter(tsd.get_flow());
 
-            client.init_flush_policy();
-            server.init_flush_policy();
+            if ( tsd.is_packet_from_client() ) // Important if the 3-way handshake's ACK contains data
+                flow->set_session_flags(SSNFLAG_SEEN_CLIENT);
+            else
+                flow->set_session_flags(SSNFLAG_SEEN_SERVER);
 
+            check_flow_missed_3whs();
             set_no_ack(tcp_config->no_ack);
         }
 
@@ -1110,14 +1068,15 @@ int TcpSession::process_tcp_packet(TcpSegmentDescriptor& tsd, const Packet* p)
     tsm->eval(tsd);
     check_events_and_actions(tsd);
 
-    S5TraceTCP(tsd, p);
+    if ( stream_tcp_trace_enabled )
+        S5TraceTCP(tsd, p);
 
     return ACTION_NOTHING;
 }
 
 int TcpSession::process(Packet* p)
 {
-    Profile profile(s5TcpPerfStats);
+    Profile profile(s5TcpPerfStats);    // cppcheck-suppress unreadVariable
     assert(flow->ssn_server && flow->pkt_type == PktType::TCP);
 
     if ( ignore_this_packet(p) )
@@ -1128,10 +1087,13 @@ int TcpSession::process(Packet* p)
 
     // check for and process meta-ack info first if present, the current listener is the
     // talker for the meta-ack...
-    DAQ_PktTcpAckData_t* tcp_mack = (DAQ_PktTcpAckData_t*)p->daq_msg->meta[DAQ_PKT_META_TCP_ACK_DATA];
+    const DAQ_PktTcpAckData_t* tcp_mack = (DAQ_PktTcpAckData_t*)p->daq_msg->meta[DAQ_PKT_META_TCP_ACK_DATA];
     if ( tcp_mack )
     {
         TcpSegmentDescriptor ma_tsd(flow, p, tcp_mack->tcp_ack_seq_num, tcp_mack->tcp_window_size);
+        assert( ma_tsd.get_pkt()->daq_msg and ma_tsd.get_pkt()->daq_msg == p->daq_msg );
+        assert( ma_tsd.get_pkt()->daq_instance and ma_tsd.get_pkt()->daq_instance == p->daq_instance );
+
         init_tcp_packet_analysis(ma_tsd);
         process_tcp_packet(ma_tsd, p);
         tcpStats.meta_acks++;
@@ -1145,4 +1107,392 @@ int TcpSession::process(Packet* p)
         return ACTION_NOTHING;
 
     return process_tcp_packet(tsd, p);
+}
+
+void TcpSession::init_new_tcp_session(const TcpSegmentDescriptor& tsd)
+{
+    const Packet* p = tsd.get_pkt();
+
+    flow->pkt_type = p->type();
+    flow->ip_proto = (uint8_t)p->get_ip_proto_next();
+
+    /* New session, previous was marked as reset.  Clear the reset flag. */
+    flow->clear_session_flags(SSNFLAG_RESET);
+
+    flow->set_expire(p, flow->default_session_timeout);
+
+    update_perf_base_state(TcpStreamTracker::TCP_SYN_SENT);
+
+    tcp_init = true;
+}
+
+void TcpSession::update_session_on_server_packet(TcpSegmentDescriptor& tsd)
+{
+    flow->set_session_flags(SSNFLAG_SEEN_SERVER);
+    tsd.set_talker(server);
+    tsd.set_listener(client);
+
+    if ( !flow->inner_server_ttl && !tsd.is_meta_ack_packet() )
+        flow->set_ttl(tsd.get_pkt(), false);
+}
+
+void TcpSession::update_session_on_client_packet(TcpSegmentDescriptor& tsd)
+{
+    /* if we got here we have seen the SYN already... */
+    flow->set_session_flags(SSNFLAG_SEEN_CLIENT);
+    tsd.set_talker(client);
+    tsd.set_listener(server);
+
+    if ( !flow->inner_client_ttl && !tsd.is_meta_ack_packet() )
+        flow->set_ttl(tsd.get_pkt(), true);
+}
+
+bool TcpSession::can_set_no_ack()
+{
+    return ( server.get_flush_policy() == STREAM_FLPOLICY_ON_DATA and
+         client.get_flush_policy() == STREAM_FLPOLICY_ON_DATA );
+}
+
+bool TcpSession::set_no_ack(bool b)
+{
+    if ( can_set_no_ack() )
+    {
+        no_ack = b;
+        return true;
+    }
+    else
+        return false;
+}
+
+void TcpSession::disable_reassembly(Flow* f)
+{
+    client.disable_reassembly(f);
+    server.disable_reassembly(f);
+}
+
+bool TcpSession::is_sequenced(uint8_t dir) const
+{
+    if ( dir & SSN_DIR_FROM_CLIENT )
+    {
+        if ( server.get_tf_flags() & ( TF_MISSING_PREV_PKT | TF_PKT_MISSED ) )
+            return false;
+    }
+
+    if ( dir & SSN_DIR_FROM_SERVER )
+    {
+        if ( client.get_tf_flags() & ( TF_MISSING_PREV_PKT | TF_PKT_MISSED ) )
+            return false;
+    }
+
+    return true;
+}
+
+/* This will falsely return SSN_MISSING_BEFORE on the first reassembled
+ * packet if reassembly for this direction was set mid-session */
+uint8_t TcpSession::missing_in_reassembled(uint8_t dir) const
+{
+    if ( dir & SSN_DIR_FROM_CLIENT )
+    {
+        if ( (server.get_tf_flags() & TF_MISSING_PKT)
+            && (server.get_tf_flags() & TF_MISSING_PREV_PKT) )
+            return SSN_MISSING_BOTH;
+        else if ( server.get_tf_flags() & TF_MISSING_PREV_PKT )
+            return SSN_MISSING_BEFORE;
+        else if ( server.get_tf_flags() & TF_MISSING_PKT )
+            return SSN_MISSING_AFTER;
+    }
+    else if ( dir & SSN_DIR_FROM_SERVER )
+    {
+        if ( (client.get_tf_flags() & TF_MISSING_PKT)
+            && (client.get_tf_flags() & TF_MISSING_PREV_PKT) )
+            return SSN_MISSING_BOTH;
+        else if ( client.get_tf_flags() & TF_MISSING_PREV_PKT )
+            return SSN_MISSING_BEFORE;
+        else if ( client.get_tf_flags() & TF_MISSING_PKT )
+            return SSN_MISSING_AFTER;
+    }
+
+    return SSN_MISSING_NONE;
+}
+
+bool TcpSession::are_packets_missing(uint8_t dir) const
+{
+    if ( dir & SSN_DIR_FROM_CLIENT )
+    {
+        if ( server.get_tf_flags() & TF_PKT_MISSED )
+            return true;
+    }
+
+    if ( dir & SSN_DIR_FROM_SERVER )
+    {
+        if ( client.get_tf_flags() & TF_PKT_MISSED )
+            return true;
+    }
+
+    return false;
+}
+
+bool TcpSession::are_client_segments_queued() const
+{
+    return client.seglist.is_segment_pending_flush();
+}
+
+bool TcpSession::add_alert(Packet* p, uint32_t gid, uint32_t sid)
+{
+    TcpStreamTracker& trk = p->ptrs.ip_api.get_src()->equals(flow->client_ip) ?
+        server : client;
+
+    return trk.tcp_alerts.add_alert(gid, sid);
+}
+
+bool TcpSession::check_alerted(Packet* p, uint32_t gid, uint32_t sid)
+{
+    // only check for alert on wire packet, skip this when processing a rebuilt packet
+    if ( !(p->packet_flags & PKT_REBUILT_STREAM) )
+        return false;
+
+    TcpStreamTracker& trk = p->ptrs.ip_api.get_src()->equals(flow->client_ip) ?
+          server : client;
+
+    return trk.tcp_alerts.check_alerted(gid, sid);
+}
+
+int TcpSession::update_alert(Packet* p, uint32_t gid, uint32_t sid,
+    uint32_t event_id, uint32_t event_second)
+{
+      TcpStreamTracker& trk = p->ptrs.ip_api.get_src()->equals(flow->client_ip) ?
+            server : client;
+
+    return trk.tcp_alerts.update_alert(gid, sid, event_id, event_second);
+}
+
+bool TcpSession::set_packet_action_to_hold(Packet* p)
+{
+    if ( p->is_from_client() )
+    {
+        held_packet_dir = SSN_DIR_FROM_CLIENT;
+        return server.set_held_packet(p);
+    }
+    else
+    {
+        held_packet_dir = SSN_DIR_FROM_SERVER;
+        return client.set_held_packet(p);
+    }
+}
+
+void TcpSession::set_packet_header_foo(const TcpSegmentDescriptor& tsd)
+{
+    const Packet* p = tsd.get_pkt();
+
+    if ( tsd.is_packet_from_client() || (p->pkth->egress_index == DAQ_PKTHDR_UNKNOWN
+         && p->pkth->egress_group == DAQ_PKTHDR_UNKNOWN) )
+    {
+        ingress_index = p->pkth->ingress_index;
+        ingress_group = p->pkth->ingress_group;
+        // ssn egress may be unknown, but will be correct
+        egress_index = p->pkth->egress_index;
+        egress_group = p->pkth->egress_group;
+    }
+    else
+    {
+        egress_index = p->pkth->ingress_index;
+        egress_group = p->pkth->ingress_group;
+        ingress_index = p->pkth->egress_index;
+        ingress_group = p->pkth->egress_group;
+    }
+
+    daq_flags = p->pkth->flags;
+    address_space_id = p->pkth->address_space_id;
+}
+
+void TcpSession::get_packet_header_foo(DAQ_PktHdr_t* pkth, const DAQ_PktHdr_t* orig, uint32_t dir)
+{
+    if ( (dir & PKT_FROM_CLIENT) || (egress_index == DAQ_PKTHDR_UNKNOWN &&
+         egress_group == DAQ_PKTHDR_UNKNOWN) )
+    {
+        pkth->ingress_index = ingress_index;
+        pkth->ingress_group = ingress_group;
+        pkth->egress_index = egress_index;
+        pkth->egress_group = egress_group;
+    }
+    else
+    {
+        pkth->ingress_index = egress_index;
+        pkth->ingress_group = egress_group;
+        pkth->egress_index = ingress_index;
+        pkth->egress_group = ingress_group;
+    }
+    pkth->opaque = 0;
+    pkth->flags = daq_flags;
+    pkth->address_space_id = address_space_id;
+    pkth->tenant_id = orig->tenant_id;
+}
+
+void TcpSession::reset()
+{
+    if ( tcp_init )
+        clear_session(true, false, false );
+}
+
+void TcpSession::cleanup(Packet* p)
+{
+    if ( cleaning )
+        return;
+
+    cleaning = true;
+    clear_session(true, true, false, p);
+    client.reset();
+    server.reset();
+    cleaning = false;
+}
+
+void TcpSession::clear()
+{
+    if ( tcp_init )
+        clear_session( true, false, false );
+
+    TcpHAManager::process_deletion(*flow);
+}
+
+void TcpSession::set_splitter(bool to_server, StreamSplitter* ss)
+{
+    TcpStreamTracker& trk = ( to_server ) ? server : client;
+
+    trk.set_splitter(ss);
+}
+
+uint16_t TcpSession::get_mss(bool to_server) const
+{
+    const TcpStreamTracker& trk = (to_server) ? client : server;
+
+    return trk.get_mss();
+}
+
+uint8_t TcpSession::get_tcp_options_len(bool to_server) const
+{
+    const TcpStreamTracker& trk = (to_server) ? client : server;
+
+    return trk.get_tcp_options_len();
+}
+
+StreamSplitter* TcpSession::get_splitter(bool to_server)
+{
+    if ( to_server )
+        return server.get_splitter();
+    else
+        return client.get_splitter();
+}
+
+void TcpSession::start_proxy()
+{
+    client.normalizer.init(Normalizer::Policy::PROXY, this, &client, &server);
+    server.normalizer.init(Normalizer::Policy::PROXY, this, &server, &client);
+    ++tcpStats.proxy_mode_flows;
+}
+
+void TcpSession::set_established(const TcpSegmentDescriptor& tsd)
+{
+    update_perf_base_state(TcpStreamTracker::TCP_ESTABLISHED);
+    flow->session_state |= STREAM_STATE_ESTABLISHED;
+    flow->set_idle_timeout(this->tcp_config->idle_timeout);
+    if ( SSNFLAG_ESTABLISHED != (SSNFLAG_ESTABLISHED & flow->get_session_flags()) )
+    {
+        flow->set_session_flags(SSNFLAG_ESTABLISHED);
+        // Only send 1 event
+        if ( SSNFLAG_TCP_PSEUDO_EST != (SSNFLAG_TCP_PSEUDO_EST & flow->get_session_flags()) )
+            DataBus::publish(Stream::get_pub_id(), StreamEventIds::TCP_ESTABLISHED, tsd.get_pkt());
+    }
+}
+
+void TcpSession::set_pseudo_established(Packet* p)
+{
+    p->flow->ssn_state.session_flags |= SSNFLAG_TCP_PSEUDO_EST;
+    DataBus::publish(Stream::get_pub_id(), StreamEventIds::TCP_ESTABLISHED, p);
+}
+
+bool TcpSession::check_for_one_sided_session(Packet* p)
+{
+    const Flow& flow = *p->flow;
+    if ( 0 == ( (SSNFLAG_ESTABLISHED | SSNFLAG_TCP_PSEUDO_EST) & flow.ssn_state.session_flags )
+        && p->is_from_client_originally() )
+    {
+        uint64_t initiator_packets;
+        uint64_t responder_packets;
+        if ( flow.flags.client_initiated )
+        {
+            initiator_packets = flow.flowstats.client_pkts;
+            responder_packets = flow.flowstats.server_pkts;
+        }
+        else
+        {
+            initiator_packets = flow.flowstats.server_pkts;
+            responder_packets = flow.flowstats.client_pkts;
+        }
+
+        if ( !responder_packets )
+        {
+            // handle case where traffic is only in one direction, but the sequence numbers
+            // are changing indicating an asynchronous session
+            uint32_t watermark = p->ptrs.tcph->seq() + p->ptrs.tcph->ack();
+            if ( 1 == initiator_packets )
+                initiator_watermark = watermark;
+            else if ( initiator_watermark != watermark )
+            {
+                set_pseudo_established(p);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TcpSession::check_for_pseudo_established(Packet* p)
+{
+    const Flow& flow = *p->flow;
+    if ( 0 == ( (SSNFLAG_ESTABLISHED | SSNFLAG_TCP_PSEUDO_EST) & flow.ssn_state.session_flags ) )
+    {
+        if ( check_for_one_sided_session(p) )
+            return;
+        if ( 0 < flow.flowstats.client_pkts && 0 < flow.flowstats.server_pkts )
+            set_pseudo_established(p);
+    }
+}
+
+bool TcpSession::is_hole_present(TcpStreamTracker* listener, snort::Packet* pkt)
+{
+    // This function logs detection of hole in IPS mode
+    if ( listener->get_flush_policy() != STREAM_FLPOLICY_ON_DATA )
+        return false;
+
+    auto log_hole_detection = [pkt](const uint32_t leftmost_hole, const uint32_t hole_size)
+    {
+        if ( hole_size )
+        {
+            if ( PacketTracer::is_active() )
+                PacketTracer::log("stream_tcp: Hole detected at seq %u of size %u bytes\n", \
+                                  leftmost_hole, hole_size);
+
+            if ( stream_tcp_trace_enabled && pkt )
+                trace_logf(TRACE_WARNING_LEVEL, stream_tcp_trace, DEFAULT_TRACE_OPTION_ID, pkt, \
+                          "stream_tcp: Hole detected at seq %u of size %u bytes\n", leftmost_hole, hole_size);
+            return true;
+        }
+        return false;
+    };
+
+    // Check for hole at the beginning of seglist
+    if ( SEQ_LT(listener->rcv_nxt, listener->seglist.head->start_seq()) )
+    {
+        auto hole_size = listener->seglist.head->start_seq() - listener->rcv_nxt;
+        return log_hole_detection(listener->rcv_nxt, hole_size);
+    }
+
+    if ( listener->seglist.cur_sseg && listener->seglist.cur_sseg->next )
+    {
+        auto leftmost_hole = listener->seglist.cur_sseg->next_seq();
+        auto hole_size = listener->seglist.cur_sseg->next->start_seq() - \
+                         listener->seglist.cur_sseg->next_seq();
+        return log_hole_detection(leftmost_hole, hole_size);
+    }
+    return false;
 }

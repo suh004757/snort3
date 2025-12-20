@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2005-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -22,8 +22,9 @@
 #ifndef APPID_SESSION_API_H
 #define APPID_SESSION_API_H
 
+#include <map>
+
 #include "flow/flow.h"
-#include "flow/stash_item.h"
 #include "main/snort_types.h"
 #include "pub_sub/appid_events.h"
 #include "sfip/sf_ip.h"
@@ -92,6 +93,8 @@ namespace snort
 #define APPID_SESSION_HTTP_TUNNEL           (1ULL << 43)
 #define APPID_SESSION_OPPORTUNISTIC_TLS     (1ULL << 44)
 #define APPID_SESSION_FIRST_PKT_CACHE_MATCHED    (1ULL << 45)
+#define APPID_SESSION_DO_NOT_DECRYPT        (1ULL << 46)
+#define APPID_SESSION_WAIT_FOR_EXTERNAL       (1ULL << 47)
 #define APPID_SESSION_IGNORE_ID_FLAGS \
     (APPID_SESSION_FUTURE_FLOW | \
     APPID_SESSION_NOT_A_SERVICE | \
@@ -124,11 +127,14 @@ public:
     uint16_t get_service_port() const;
     const AppIdDnsSession* get_dns_session() const;
     const AppIdHttpSession* get_http_session(uint32_t stream_index = 0) const;
+    const AppIdHttpSession* get_matching_http_session(int64_t stream_id) const;
     const char* get_tls_host() const;
+    uint16_t get_tls_version() const;
     bool is_http_inspection_done() const;
     const char* get_netbios_name() const;
     const char* get_netbios_domain() const;
     ClientAppDetectType get_client_app_detect_type() const;
+    bool is_service_over_quic() const;
 
     // For protocols such as HTTP2/HTTP3 which can have multiple streams within a single flow,
     // get_first_stream_* methods return the appids in the first stream seen in a packet.
@@ -154,6 +160,8 @@ public:
 
     void clear_user_logged_in() { flags.user_logged_in = false; }
 
+    const char* get_tls_sni() const { return tls_sni; }
+
 protected:
     AppIdSessionApi(const AppIdSession* asd, const SfIp& ip);
 
@@ -168,11 +176,13 @@ private:
         bool finished : 1;
         bool user_logged_in : 1;
     } flags = {};
-    std::vector<AppIdHttpSession*> hsessions;
-    AppIdDnsSession* dsession = nullptr;
+    std::vector<std::unique_ptr<AppIdHttpSession>> hsessions;
+    std::map<int64_t, AppIdDnsSession*> dsessions; // for multi stream DNS like DoH2/DoH3/DoQ
+    AppIdDnsSession* dsession = nullptr; // for DNS over TCP/UDP
     snort::SfIp initiator_ip;
     ServiceAppDescriptor service;
     char* tls_host = nullptr;
+    char* tls_sni = nullptr;
     char* netbios_name = nullptr;
     char* netbios_domain = nullptr;
     std::string session_id;
@@ -183,8 +193,6 @@ private:
     ClientAppDescriptor client;
     PayloadAppDescriptor payload;
 
-    static THREAD_LOCAL uint32_t appid_flow_data_id;
-
     void set_ss_application_ids(AppId service, AppId client, AppId payload, AppId misc,
         AppId referred, AppidChangeBits& change_bits, Flow& flow);
     void set_ss_application_ids(AppId client, AppId payload, AppidChangeBits& change_bits, Flow& flow);
@@ -192,6 +200,7 @@ private:
     void set_application_ids_service(AppId service_id, AppidChangeBits& change_bits, Flow& flow);
     void set_netbios_name(AppidChangeBits& change_bits, const char* name);
     void set_netbios_domain(AppidChangeBits& change_bits, const char* domain);
+    bool prefer_eve_client_over_appid_http_client() const;
 
     AppIdHttpSession* get_hsession(uint32_t stream_index = 0) const;
 
@@ -199,15 +208,22 @@ private:
     {
         delete_all_http_sessions();
         snort_free(tls_host);
+        tls_host = nullptr;
         snort_free(netbios_name);
+        netbios_name = nullptr;
         snort_free(netbios_domain);
+        netbios_domain = nullptr;
+        snort_free(tls_sni);
+        tls_sni = nullptr;
+        for (auto& pair : dsessions)
+            delete pair.second;
+        dsessions.clear();
         delete dsession;
+        dsession = nullptr;
     }
 
     void delete_all_http_sessions()
     {
-        for (auto hsession : hsessions)
-            delete hsession;
         hsessions.clear();
     }
 
@@ -215,9 +231,17 @@ private:
     {
         if (host)
         {
-            if (tls_host)
-                snort_free(tls_host);
+            snort_free(tls_host);
             tls_host = snort_strdup(host);
+        }
+    }
+
+    void set_tls_sni(const char* sni)
+    {
+        if (sni and sni != tls_sni)
+        {
+            snort_free(tls_sni);
+            tls_sni = snort_strdup(sni);
         }
     }
 

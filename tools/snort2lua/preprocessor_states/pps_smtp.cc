@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2015-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2015-2025 Cisco and/or its affiliates. All rights reserved.
 //
 // This program is free software; you can redistribute it and/or modify it
 // under the terms of the GNU General Public License Version 2 as published
@@ -86,7 +86,7 @@ bool Smtp::parse_alt_max_cmd(std::istringstream& stream)
             Command c;
             c.name = std::string(elem);
             c.length = len;
-            commands.push_back(c);
+            commands.push_back(std::move(c));
         }
         else
         {
@@ -339,7 +339,7 @@ bool Smtp::convert(std::istringstream& data_stream)
     {
         table_api.open_table("alt_max_command_line_len");
 
-        for (auto c : commands)
+        for (const auto& c : commands)
         {
             table_api.open_table();
             bool tmpval1 = table_api.add_option("command", c.name);

@@ -1,5 +1,5 @@
 //--------------------------------------------------------------------------
-// Copyright (C) 2014-2023 Cisco and/or its affiliates. All rights reserved.
+// Copyright (C) 2014-2025 Cisco and/or its affiliates. All rights reserved.
 // Copyright (C) 2013-2013 Sourcefire, Inc.
 //
 // This program is free software; you can redistribute it and/or modify it
@@ -27,15 +27,14 @@
 
 using namespace snort;
 
+extern const BaseApi* sin_dns[];
 extern const BaseApi* sin_file[];
 extern const BaseApi* sin_http[];
 extern const BaseApi* sin_http2[];
 extern const BaseApi* sin_sip[];
-extern const BaseApi* sin_ssl[];
 
 #ifdef STATIC_INSPECTORS
 extern const BaseApi* sin_bo;
-extern const BaseApi* sin_dns;
 extern const BaseApi* sin_ftp_client;
 extern const BaseApi* sin_ftp_server;
 extern const BaseApi* sin_ftp_data;
@@ -44,6 +43,7 @@ extern const BaseApi* sin_pop;
 extern const BaseApi* sin_rpc_decode;
 extern const BaseApi* sin_smtp;
 extern const BaseApi* sin_ssh;
+extern const BaseApi* sin_tlv_pdu;
 extern const BaseApi* sin_telnet;
 extern const BaseApi* sin_wizard;
 
@@ -56,14 +56,15 @@ extern const BaseApi* sin_iec104[];
 extern const BaseApi* sin_mms[];
 extern const BaseApi* sin_modbus[];
 extern const BaseApi* sin_netflow[];
+extern const BaseApi* sin_opcua[];
 extern const BaseApi* sin_s7commplus[];
+extern const BaseApi* sin_ssl[];
 #endif
 
 const BaseApi* service_inspectors[] =
 {
 #ifdef STATIC_INSPECTORS
     sin_bo,
-    sin_dns,
     sin_ftp_client,
     sin_ftp_server,
     sin_ftp_data,
@@ -72,6 +73,7 @@ const BaseApi* service_inspectors[] =
     sin_rpc_decode,
     sin_smtp,
     sin_ssh,
+    sin_tlv_pdu,
     sin_telnet,
     sin_wizard,
 #endif
@@ -83,11 +85,11 @@ void load_service_inspectors()
 {
     PluginManager::load_plugins(service_inspectors);
 
+    PluginManager::load_plugins(sin_dns);
     PluginManager::load_plugins(sin_file);
     PluginManager::load_plugins(sin_http);
     PluginManager::load_plugins(sin_http2);
     PluginManager::load_plugins(sin_sip);
-    PluginManager::load_plugins(sin_ssl);
 
 #ifdef STATIC_INSPECTORS
     PluginManager::load_plugins(sin_cip);
@@ -98,7 +100,9 @@ void load_service_inspectors()
     PluginManager::load_plugins(sin_mms);
     PluginManager::load_plugins(sin_modbus);
     PluginManager::load_plugins(sin_netflow);
+    PluginManager::load_plugins(sin_opcua);
     PluginManager::load_plugins(sin_s7commplus);
+    PluginManager::load_plugins(sin_ssl);
 #endif
 }
 

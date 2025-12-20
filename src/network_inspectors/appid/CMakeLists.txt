@@ -10,6 +10,8 @@ set (APPID_INCLUDES
     tp_appid_module_api.h
     tp_appid_session_api.h
     tp_appid_types.h
+    ../../framework/mp_data_bus.h
+    ../../framework/mp_data_bus.cc
 )
 
 set ( APPID_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR} )
@@ -129,8 +131,8 @@ set ( DP_APPID_SOURCES
     detector_plugins/sip_patterns.h
     detector_plugins/ssh_patterns.cc
     detector_plugins/ssh_patterns.h
-    detector_plugins/ssl_patterns.cc
-    detector_plugins/ssl_patterns.h
+    detector_plugins/host_patterns.cc
+    detector_plugins/host_patterns.h
 )
 
 set ( UTIL_APPID_SOURCES
@@ -148,6 +150,7 @@ set ( APPID_SOURCES
     appid_config.h
     appid_cip_event_handler.cc
     appid_cip_event_handler.h
+    appid_data_decrypt_event_handler.cc
     appid_data_decrypt_event_handler.h
     appid_debug.cc
     appid_debug.h
@@ -158,6 +161,7 @@ set ( APPID_SOURCES
     appid_dns_session.h
     appid_eve_process_event_handler.cc
     appid_eve_process_event_handler.h
+    appid_flow_data.h
     appid_ha.cc
     appid_ha.h
     appid_http_session.cc
@@ -203,6 +207,15 @@ set ( APPID_SOURCES
     tp_lib_handler.cc
     tp_lib_handler.h
     tp_appid_types.h
+    tp_appid_session_api.h
+    tp_appid_module_api.h
+    tp_appid_module_api.cc
+    appid_cpu_profile_table.cc 
+    appid_cpu_profile_table.h
+    user_data_map.h
+    user_data_map.cc
+    appid_dns_payload_event_handler.cc
+    appid_dns_payload_event_handler.h
 )
 
 #if (STATIC_INSPECTORS)
