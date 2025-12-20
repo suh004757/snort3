@@ -30,37 +30,37 @@ By combining the high-performance detection of Snort3 with a modern, determinist
 
 ## Architecture (Snort3 + Ops Layer)
 
-```mermaid
 graph TD
-    subgraph Network
-        Switch[Switch / Router]
-    end
+  subgraph Network
+    Switch[Switch / Router]
+  end
 
-    subgraph Snort3 Core
-        SPAN(SPAN / Mirror)
-        Snort[Snort3]
-    end
+  subgraph Snort3_Core
+    SPAN[SPAN or Mirror]
+    Snort[Snort3]
+  end
 
-    subgraph ops/ Layer (Control Plane)
-        Collector[Event Collector]
-        Policy[Policy Engine]
-        Enforcer[Firewall Enforcer]
-        nftables[nftables set]
-    end
+  subgraph Ops_Layer_Control_Plane
+    Collector[Event Collector]
+    Policy[Policy Engine]
+    Enforcer[Firewall Enforcer]
+    nftables[nftables set]
+  end
 
-    subgraph Local LLM Advisor (Optional Plugin)
-        LLM[Local LLM]
-    end
+  subgraph Local_LLM_Advisor_Optional
+    LLM[Local LLM]
+  end
 
-    Switch --> |SPAN| SPAN
-    SPAN --> Snort
-    Snort --> |alert_json| Collector
-    Collector --> Policy
-    Policy --> Enforcer
-    Enforcer --> nftables
+  Switch -->|SPAN| SPAN
+  SPAN --> Snort
+  Snort -->|alert_json| Collector
+  Collector --> Policy
+  Policy --> Enforcer
+  Enforcer --> nftables
 
-    Collector -.-> |Events + optional metrics| LLM
-    LLM -.-> |Recommendations only| Policy
+  Collector -.->|Events and optional metrics| LLM
+  LLM -.->|Recommendations only| Policy
+
 ```
 
 ---
