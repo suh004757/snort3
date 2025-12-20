@@ -84,6 +84,12 @@ snort3/
 
 ---
 
+## Branching Model
+- `upstream-master`: tracks upstream Snort3 (no Ops changes).
+- `snortops-main`: product branch that adds the `ops/` layer (installer + self-healing agent + optional local LLM advisor).
+
+---
+
 ## Roadmap
 
 *   **Phase 1 — The Foundation**: Snort3 + `ops/agent` (deterministic) + `ops/installer`.

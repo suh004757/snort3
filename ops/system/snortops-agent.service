@@ -1,0 +1,14 @@
+[Unit]
+Description=Snort3 Ops Self-Healing Agent
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/usr/local/snort/ops
+ExecStart=/usr/bin/python3 -m ops.agent.main --config /usr/local/snort/ops/agent/config.yaml
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
